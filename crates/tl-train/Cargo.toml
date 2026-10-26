@@ -1,0 +1,11 @@
+[package]
+name = "tl-train"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tl-tensor = { path = "../tl-tensor" }
+tl-nn = { path = "../tl-nn" }
+tl-tokenizer = { path = "../tl-tokenizer" }
+tl-model = { path = "../tl-model" }
+serde_json = "1"

@@ -1,0 +1,7 @@
+[package]
+name = "tl-nn"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tl-tensor = { path = "../tl-tensor" }

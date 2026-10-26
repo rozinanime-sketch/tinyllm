@@ -1,0 +1,156 @@
+//! tl-rag: ответы на вопросы по собранным текстам (retrieval-augmented generation).
+//!
+//! 1. `Index::rebuild` режет документы на фрагменты и считает статистику BM25.
+//! 2. `Index::search` находит фрагменты, подходящие к вопросу.
+//! 3. `build_prompt` собирает из них нумерованные источники для LLM.
+//! 4. `Generator` (сейчас — OpenAI-совместимый сервер) пишет ответ со ссылками [1], [2]...
+
+pub mod chunk;
+pub mod index;
+pub mod llm;
+pub mod names;
+pub mod own;
+pub mod qa;
+
+pub use chunk::{chunk_document, ChunkConfig};
+pub use index::{Hit, Index};
+pub use llm::{Generator, OpenAiCompatible};
+pub use names::Names;
+pub use own::OwnModel;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub const SYSTEM_PROMPT: &str = "\
+You are a lore assistant for the game Arknights. Answer the question using only the numbered \
+sources provided. Cite the sources you rely on like [1] or [2][3]. Sources marked (fan) are fan \
+opinions or theories, not canon: say so when you use them. If the sources do not contain the \
+answer, say that you do not know instead of guessing. Answer in the same language as the question.";
+
+/// Сообщение пользователя для LLM: источники, затем вопрос. Источников берётся столько,
+/// сколько влезает в `max_chars` (контекст маленьких локальных моделей ограничен).
+pub fn build_prompt(question: &str, hits: &[Hit], max_chars: usize) -> (String, usize) {
+    let mut sources = String::new();
+    let mut used = 0;
+    for (i, h) in hits.iter().enumerate() {
+        let kind = if h.canon { "canon" } else { "fan" };
+        let block = format!("[{}] ({kind}) {}\n\n", i + 1, h.text.trim());
+        if used > 0 && sources.len() + block.len() > max_chars {
+            break;
+        }
+        sources.push_str(&block);
+        used += 1;
+    }
+    (format!("Sources:\n\n{sources}Question: {question}"), used)
+}
+
+/// Кто пишет ответ по найденным фрагментам: своя модель или внешняя LLM.
+pub trait Answerer {
+    fn name(&self) -> String;
+    /// Промпт и источники, которые в него вошли (в порядке их номеров [1], [2], ...).
+    fn prompt(&self, question: &str, query: &str, hits: &[Hit]) -> (String, Vec<Hit>);
+    fn complete(&self, prompt: &str) -> Result<String>;
+}
+
+/// Внешняя LLM с OpenAI-совместимым API: все найденные источники, системная инструкция.
+pub struct ExternalLlm(pub OpenAiCompatible);
+
+impl Answerer for ExternalLlm {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+
+    fn prompt(&self, question: &str, _query: &str, hits: &[Hit]) -> (String, Vec<Hit>) {
+        let (prompt, used) = build_prompt(question, hits, 12_000);
+        (format!("{SYSTEM_PROMPT}\n\n{prompt}"), hits[..used].to_vec())
+    }
+
+    fn complete(&self, prompt: &str) -> Result<String> {
+        // системная инструкция уже в начале промпта, отделяем её обратно
+        let user = prompt.strip_prefix(SYSTEM_PROMPT).unwrap_or(prompt).trim_start();
+        self.0.chat(SYSTEM_PROMPT, user, 700)
+    }
+}
+
+/// Русские слова из вопросов -> английские слова, которыми то же самое написано в текстах игры.
+/// Поиск и сжатие источников работают по английским словам; имена пока нужно писать латиницей.
+const RU_GLOSSARY: &[(&[&str], &str)] = &[
+    (&["раса", "расы", "расе", "расу", "расой"], "race"),
+    (&["рост", "ростом", "роста"], "height tall"),
+    (&["рождения", "рождение"], "birth"),
+    (&["родился", "родилась", "родина", "родины", "родом"], "born birth place"),
+    (&["класс", "класса", "классу"], "class"),
+    (&["пол"], "gender"),
+    (&["опыт", "опыта"], "combat experience"),
+    (&["говорит", "сказал", "сказала", "говорил", "говорила", "реплика", "реплику"], "says"),
+    (&["происходит", "перескажи", "пересказ"], "happens"),
+];
+
+/// Дописывает к русскому вопросу английские слова из словаря: «Какая раса у Amiya?» ->
+/// «Какая раса у Amiya? race». Английский вопрос возвращается как есть.
+pub fn expand_query(question: &str) -> String {
+    let mut extra: Vec<&str> = Vec::new();
+    for w in question.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase) {
+        for (forms, en) in RU_GLOSSARY {
+            if forms.contains(&w.as_str()) && !extra.contains(en) {
+                extra.push(en);
+            }
+        }
+    }
+    if extra.is_empty() {
+        question.to_string()
+    } else {
+        format!("{question} {}", extra.join(" "))
+    }
+}
+
+/// Есть ли в тексте кириллица (тогда для поиска по английским текстам вопрос надо перевести).
+pub fn needs_translation(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+/// Просит LLM перевести вопрос на английский — поиск идёт по английским текстам игры.
+pub fn translate_query(llm: &dyn Generator, question: &str) -> Result<String> {
+    llm.chat(
+        "Translate the user's question about the game Arknights into English. Keep character and \
+         place names in their official English spelling. Output only the translation.",
+        question,
+        200,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(text: &str, canon: bool) -> Hit {
+        Hit { chunk_id: 0, title: String::new(), canon, text: text.into(), score: 1.0 }
+    }
+
+    #[test]
+    fn prompt_numbers_sources_and_respects_budget() {
+        let hits = [hit("Amiya leads Rhodes Island.", true), hit("Theory: X.", false), hit(&"z".repeat(500), true)];
+        let (p, used) = build_prompt("Who is Amiya?", &hits, 120);
+        assert_eq!(used, 2);
+        assert!(p.contains("[1] (canon) Amiya leads Rhodes Island."));
+        assert!(p.contains("[2] (fan) Theory: X."));
+        assert!(!p.contains("[3]"));
+        assert!(p.ends_with("Question: Who is Amiya?"));
+        // первый источник берётся всегда, даже если он больше бюджета
+        assert_eq!(build_prompt("q", &hits[2..], 10).1, 1);
+    }
+
+    #[test]
+    fn glossary_adds_english_words() {
+        assert_eq!(expand_query("Какая раса у Amiya?"), "Какая раса у Amiya? race");
+        assert_eq!(expand_query("Какой рост и класс у Texas?"), "Какой рост и класс у Texas? height tall class");
+        // «расскажи» не путается с «раса»: сравниваются целые слова
+        assert_eq!(expand_query("Расскажи про Amiya"), "Расскажи про Amiya");
+        assert_eq!(expand_query("What is Amiya's race?"), "What is Amiya's race?");
+    }
+
+    #[test]
+    fn detects_cyrillic() {
+        assert!(needs_translation("Кто такая Кельтсия?"));
+        assert!(!needs_translation("Who is Kal'tsit?"));
+    }
+}

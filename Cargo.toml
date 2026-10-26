@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/tl-tensor", "crates/tl-nn", "crates/tl-data", "crates/tl-tokenizer", "crates/tl-model", "crates/tl-train", "crates/tl-rag", "crates/tl-web-api", "crates/tl-web"]
+exclude = ["crates/tl-web-ui"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

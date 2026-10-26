@@ -1,0 +1,194 @@
+# tinyllm
+
+Языковая модель с нуля на Rust и RAG по лору Arknights.
+
+| Крейт | Что делает | Статус |
+|---|---|---|
+| `tl-tensor` | тензоры и автоград | ✅ |
+| `tl-nn` | Linear, LayerNorm, RMSNorm, SwiGLU, RoPE, Embedding, AdamW | ✅ |
+| `tl-data` | сбор текстов в PostgreSQL | ✅ (данные игры Arknights) |
+| `tl-tokenizer` | byte-level BPE-токенизатор | ✅ |
+| `tl-model` | мини-Llama (RMSNorm, RoPE, SwiGLU), веса в формате .tlm | ✅ |
+| `tl-train` | подготовка данных, обучение, генерация (temperature, top-k, top-p) | ✅ |
+| `tl-web`, `tl-web-ui` | веб-интерфейс: общий чат, обучение и логи, модели, данные | ✅ |
+| `tl-rag` | нарезка, поиск BM25, ответы LLM со ссылками на источники | ✅ (нужна LLM: Ollama) |
+
+## База данных
+
+PostgreSQL 17 с pgvector в Docker, порт **5434** (5433 занят `lesson_postgres`):
+
+```sh
+docker run -d --name tinyllm-pg --restart unless-stopped \
+  -e POSTGRES_USER=tinyllm -e POSTGRES_PASSWORD=tinyllm -e POSTGRES_DB=tinyllm \
+  -p 127.0.0.1:5434:5432 -v tinyllm-pgdata:/var/lib/postgresql/data \
+  pgvector/pgvector:pg17
+```
+
+Другую базу (например, облачную) можно указать через `DATABASE_URL`.
+
+## Сбор данных Arknights
+
+```sh
+# тексты игры (только сюжет и нужные таблицы, ~85 МБ)
+git clone --depth 1 --filter=blob:none --sparse \
+  https://github.com/Kengxxiao/ArknightsGameData_YoStar data/raw/arknights-gamedata
+git -C data/raw/arknights-gamedata sparse-checkout set --no-cone \
+  'en_US/gamedata/story/' \
+  '/en_US/gamedata/excel/character_table.json' \
+  '/en_US/gamedata/excel/handbook_info_table.json' \
+  '/en_US/gamedata/excel/story_review_table.json'
+
+cargo run --release -p tl-data -- ingest arknights data/raw/arknights-gamedata/en_US/gamedata
+cargo run --release -p tl-data -- stats
+cargo run --release -p tl-data -- search arknights "Kal'tsit Babel"
+cargo run --release -p tl-data -- export arknights data/arknights_corpus.txt   # корпус для обучения
+```
+
+Тексты игры принадлежат Hypergryph / Yostar: собранные данные и корпус только для личного использования, не публикуйте их.
+
+## Токенизатор
+
+```sh
+cargo run --release -p tl-tokenizer -- train data/arknights_corpus.txt data/models/arknights-4k.bpe 4096
+cargo run --release -p tl-tokenizer -- stats data/models/arknights-4k.bpe data/arknights_corpus.txt
+cargo run --release -p tl-tokenizer -- encode data/models/arknights-4k.bpe "Kal'tsit: Doctor, Rhodes Island needs you."
+```
+
+Спецтокены: `<|endoftext|>`, `<|user|>`, `<|assistant|>`, `<|context|>` — ids сразу после слияний.
+
+## Модель
+
+| Конфиг | D | слоёв | голов | d_ff | контекст | параметров (V=4096) |
+|---|---|---|---|---|---|---|
+| `Config::debug` | 128 | 2 | 4 | 352 | 64 | ~0.93M |
+| `Config::small` | 256 | 4 | 4 | 704 | 256 | 4.26M |
+
+```sh
+cargo run --release -p tl-model --example bench_step small 8 256   # скорость шага обучения
+```
+
+## Обучение и генерация
+
+```sh
+# один раз: токенизировать корпус (каждый 20-й документ уходит в val)
+cargo run --release -p tl-train -- prepare data/arknights_corpus.txt data/models/arknights-4k.bpe data/tokens
+
+# обучение: каждые --eval-every шагов val loss, пример текста и сохранение last.tlm / best.tlm
+cargo run --release -p tl-train -- train --data data/tokens --tokenizer data/models/arknights-4k.bpe \
+    --config debug --steps 8000 --out data/models/debug
+
+# генерация
+cargo run --release -p tl-train -- generate data/models/debug/best.tlm data/models/arknights-4k.bpe \
+    --prompt "Kal'tsit:" --temperature 0.8 --top-k 40 --top-p 0.95
+```
+
+Продолжить с сохранённых весов: `--init data/models/debug/last.tlm` (состояние AdamW начинается заново).
+
+## Вопросы по лору (RAG)
+
+```sh
+cargo run --release -p tl-rag -- index                                   # нарезать документы на фрагменты (~36k)
+cargo run --release -p tl-rag -- search "Who is Theresa and what happened to Babel?"
+cargo run --release -p tl-rag -- ask "What is Amiya's race?" --dry-run   # только источники и промпт
+cargo run --release -p tl-rag -- ask "Какая раса у Amiya?"               # отвечает своя модель
+cargo run --release -p tl-rag -- ask "Кто такая Тереза?" --backend openai  # внешняя LLM
+```
+
+Своя модель — вариант по умолчанию: `--model` (`data/models/sft/best.tlm`) и `--tokenizer`
+(`data/models/arknights-ru-4k.bpe`), или переменные `TL_MODEL`, `TL_TOKENIZER`. Промпт строится так же,
+как в обучающих парах: 3 сжатых источника. К русскому вопросу дописываются английские слова из словаря
+(раса → race, рост → height, ...), а русские имена заменяются английскими по словарю из русской вики
+(«Какая раса у Амии?» → «Какая раса у Amiya?», падежи учитываются). `--show-prompt` показывает промпт.
+
+Словарь имён (операторы, персонажи, фракции, места, расы) с arknights.wiki.gg/ru, сверенный с нашими данными:
+
+```sh
+cargo run --release -p tl-data -- aliases   # ~1 минута, около 20 запросов к вики с паузой
+```
+
+LLM — любой OpenAI-совместимый сервер. По умолчанию Ollama:
+
+```sh
+sudo pacman -S ollama-cuda && sudo systemctl enable --now ollama
+ollama pull qwen2.5:3b
+```
+
+Другой сервер или модель: `--llm-url`, `--llm-model` или переменные `TL_LLM_URL`, `TL_LLM_MODEL`, `TL_LLM_API_KEY`.
+Русские вопросы сначала переводятся на английский этой же LLM: тексты игры английские, поиск по словам иначе ничего не найдёт.
+
+## Скорость
+
+Сборка идёт под процессор этой машины (`.cargo/config.toml`, AVX2 + FMA). Если бинарник нужен для другого CPU — удалите этот файл.
+
+| | было (1 поток) | стало |
+|---|---|---|
+| шаг обучения `small` (8 × 256 токенов) | 4,2 с, 485 ток/с | 1,2 с, ~1740 ток/с |
+| генерация `small` (промпт 128) | ~24 ток/с | ~570 ток/с (KV-кэш) |
+
+- `TL_THREADS=N` — число потоков (по умолчанию все ядра).
+- `TL_PROFILE=1` — время обратного прохода по операциям (`tl_tensor::profile_report()`).
+- Бенчмарки: `cargo run --release -p tl-tensor --example bench_ops`, `-p tl-model --example bench_step`, `-p tl-model --example bench_generate`.
+
+## Обучающие пары для своей модели
+
+```sh
+cargo run --release -p tl-rag -- make-qa data/sft   # -> data/sft/train.jsonl, data/sft/eval.jsonl
+```
+
+Около 14,7 тыс. примеров (EN + RU): поля досье (раса, рост, место и дата рождения, пол, боевой опыт, класс),
+краткие содержания сцен, «кто говорит эту реплику». В каждом примере 3 сжатых источника, нужный — на случайном
+месте среди похожих отвлекающих; ~15% примеров без нужного источника (ответ «в источниках нет ответа»).
+Персонажи и сцены из eval не встречаются в train — оценка проверяет чтение источников, а не память.
+
+## SFT: дообучение отвечать по источникам
+
+```sh
+# loss только по токенам ответа; при каждой оценке модель отвечает на --eval-qa вопросов из eval
+cargo run --release -p tl-train -- sft --init data/models/small/best.tlm --tokenizer data/models/arknights-4k.bpe \
+    --data data/sft --steps 2000 --out data/models/sft
+
+# метрики: точный ответ, правильная ссылка на источник, «нет ответа» там, где его нет
+cargo run --release -p tl-train -- eval-qa data/models/sft/best.tlm data/models/arknights-4k.bpe data/sft/eval.jsonl --n 200
+```
+
+Новую модель с другим контекстом можно создать флагом `--ctx`: `train --config small --ctx 512`.
+
+## Токенизатор с русским (основной для small и SFT)
+
+```sh
+# корпус + вопросы и ответы из SFT-пар (весь русский текст проекта)
+python3 scripts/extract_qa_text.py data/sft/train.jsonl data/tokenizer_extra_qa.txt
+cat data/arknights_corpus.txt data/tokenizer_extra_qa.txt > data/tokenizer_corpus_ru.txt
+cargo run --release -p tl-tokenizer -- train data/tokenizer_corpus_ru.txt data/models/arknights-ru-4k.bpe 4096
+cargo run --release -p tl-train -- prepare data/arknights_corpus.txt data/models/arknights-ru-4k.bpe data/tokens-ru
+```
+
+Русские вопросы и ответы стали в ~3,6 раза короче, сжатие английского не изменилось.
+`arknights-4k.bpe` (без русского) остался только для старой debug-модели.
+
+Предобучение small:
+
+```sh
+cargo run --release -p tl-train -- train --data data/tokens-ru --tokenizer data/models/arknights-ru-4k.bpe \
+    --config small --ctx 512 --batch 4 --accum 2 --steps 3000 --lr 6e-4 --warmup 200 --eval-every 250 --out data/models/small
+```
+
+## Веб-интерфейс
+
+Сервер `tl-web` (axum) и страница `tl-web-ui` (Leptos, WebAssembly) — всё на Rust.
+
+```sh
+rustup target add wasm32-unknown-unknown && cargo install trunk --locked   # один раз
+(cd crates/tl-web-ui && trunk build --release)                              # собрать страницу
+cargo run --release -p tl-web                                               # http://127.0.0.1:3030
+```
+
+- **Чат** общий для всех открытых окон: вопрос из одного окна и ответ (по мере генерации) видны во всех.
+  Ссылки `[n]` в ответе ведут к источникам, можно посмотреть промпт модели.
+- **Обучение**: запуски из `data/models/*/log.csv`, график train и val loss, живой лог `data/models/<имя>-train.log`.
+- **Модели**: чекпоинты `.tlm`, выбор модели для чата, оценка на 100 вопросах из `data/sft/eval.jsonl`.
+- **Данные**: статистика базы, поиск по фрагментам, словарь русских имён.
+
+Порт 3030 (8080 занят Airflow). Сервер слушает только localhost. Модель по умолчанию — `data/models/sft/best.tlm`,
+если её нет — `data/models/small/best.tlm`. Токенизатор — `arknights-ru-4k.bpe`, поэтому старые debug-модели
+(обучены на `arknights-4k.bpe`) в чате отвечают бессмыслицей.

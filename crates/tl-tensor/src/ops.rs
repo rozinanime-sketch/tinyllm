@@ -1,0 +1,656 @@
+//! Операции над тензорами: прямой проход и правила обратного прохода.
+
+use std::ops::{Add, Div, Mul, Neg, Sub};
+
+use crate::gemm::{gemm, gemm_batched};
+use crate::par::par_rows;
+
+/// Цель «не учитывать эту позицию» для [`Tensor::cross_entropy`].
+pub const IGNORE: usize = usize::MAX;
+use crate::shape::{broadcast_index_map, broadcast_shape, numel};
+use crate::tensor::{Op, Tensor};
+
+// ---------------------------------------------------------------------------
+// broadcasting для бинарных операций
+// ---------------------------------------------------------------------------
+
+/// Как индекс элемента результата переводится в индекс входа при broadcasting.
+enum Index {
+    /// Формы совпадают.
+    Same,
+    /// Вход совпадает с хвостом формы результата (маска [T, T] при [B, H, T, T], gamma [D]):
+    /// индекс входа идёт по кругу длины `len`.
+    Tail(usize),
+    /// Вход — это результат с последней осью 1 ([B, T, 1] при [B, T, D]):
+    /// индекс входа растёт раз в `d` элементов.
+    Row(usize),
+    /// Общий случай: таблица индексов.
+    Map(Vec<usize>),
+}
+
+impl Index {
+    fn new(src: &[usize], out: &[usize]) -> Index {
+        if src == out {
+            return Index::Same;
+        }
+        let first = src.iter().position(|&d| d != 1).unwrap_or(src.len());
+        let core = &src[first..];
+        if out.ends_with(core) {
+            return Index::Tail(numel(core));
+        }
+        let nd = out.len();
+        if src.len() == nd && src[nd - 1] == 1 && src[..nd - 1] == out[..nd - 1] {
+            return Index::Row(out[nd - 1]);
+        }
+        Index::Map(broadcast_index_map(src, out))
+    }
+
+    fn at(&self, i: usize) -> usize {
+        match self {
+            Index::Same => i,
+            Index::Tail(len) => i % len,
+            Index::Row(d) => i / d,
+            Index::Map(m) => m[i],
+        }
+    }
+}
+
+/// Вызывает `f(i, ja, jb)` для каждого элемента результата: i — индекс в результате,
+/// ja и jb — во входах. Частые сочетания идут простыми вложенными циклами без делений.
+#[inline]
+fn for_each_pair(ia: &Index, ib: &Index, n: usize, mut f: impl FnMut(usize, usize, usize)) {
+    use Index::*;
+    match (ia, ib) {
+        (Same, Same) => (0..n).for_each(|i| f(i, i, i)),
+        (Same, Tail(l)) => {
+            for i0 in (0..n).step_by(*l) {
+                (0..*l).for_each(|j| f(i0 + j, i0 + j, j));
+            }
+        }
+        (Tail(l), Same) => {
+            for i0 in (0..n).step_by(*l) {
+                (0..*l).for_each(|j| f(i0 + j, j, i0 + j));
+            }
+        }
+        (Same, Row(d)) => {
+            for r in 0..n / d {
+                (r * d..(r + 1) * d).for_each(|i| f(i, i, r));
+            }
+        }
+        (Row(d), Same) => {
+            for r in 0..n / d {
+                (r * d..(r + 1) * d).for_each(|i| f(i, r, i));
+            }
+        }
+        _ => (0..n).for_each(|i| f(i, ia.at(i), ib.at(i))),
+    }
+}
+
+fn binary_forward(a: &Tensor, b: &Tensor, f: impl Fn(f32, f32) -> f32) -> (Vec<f32>, Vec<usize>) {
+    let out_shape = broadcast_shape(a.shape(), b.shape());
+    let (ia, ib) = (Index::new(a.shape(), &out_shape), Index::new(b.shape(), &out_shape));
+    let ad = a.0.data.borrow();
+    let bd = b.0.data.borrow();
+    let n = numel(&out_shape);
+    let mut out = vec![0.0f32; n];
+    for_each_pair(&ia, &ib, n, |i, ja, jb| out[i] = f(ad[ja], bd[jb]));
+    (out, out_shape)
+}
+
+/// Обратный проход бинарной поэлементной операции с broadcasting:
+/// градиент «сворачивается» (суммируется) по растянутым осям.
+fn binary_backward(
+    a: &Tensor,
+    b: &Tensor,
+    g: &[f32],
+    fa: impl Fn(f32, f32, f32) -> f32,
+    fb: impl Fn(f32, f32, f32) -> f32,
+) {
+    let out_shape = broadcast_shape(a.shape(), b.shape());
+    let (ia, ib) = (Index::new(a.shape(), &out_shape), Index::new(b.shape(), &out_shape));
+    let ad = a.0.data.borrow();
+    let bd = b.0.data.borrow();
+    if a.requires_grad() {
+        let mut ga = vec![0.0f32; a.numel()];
+        for_each_pair(&ia, &ib, g.len(), |i, ja, jb| ga[ja] += fa(g[i], ad[ja], bd[jb]));
+        a.accum_grad(&ga);
+    }
+    if b.requires_grad() {
+        let mut gb = vec![0.0f32; b.numel()];
+        for_each_pair(&ia, &ib, g.len(), |i, ja, jb| gb[jb] += fb(g[i], ad[ja], bd[jb]));
+        b.accum_grad(&gb);
+    }
+}
+
+/// Обратный проход поэлементной унарной операции: f(g, x, y) -> dx.
+fn unary_backward(a: &Tensor, y: &[f32], g: &[f32], f: impl Fn(f32, f32, f32) -> f32) {
+    if !a.requires_grad() {
+        return;
+    }
+    let x = a.0.data.borrow();
+    let ga: Vec<f32> = (0..g.len()).map(|i| f(g[i], x[i], y[i])).collect();
+    a.accum_grad(&ga);
+}
+
+/// Транспонирование двух последних измерений плоского буфера формы `shape`.
+fn transpose_last2(src: &[f32], shape: &[usize]) -> Vec<f32> {
+    let nd = shape.len();
+    let (r, c) = (shape[nd - 2], shape[nd - 1]);
+    let batch = numel(&shape[..nd - 2]);
+    let mut out = vec![0.0f32; src.len()];
+    for b in 0..batch {
+        let base = b * r * c;
+        for i in 0..r {
+            for j in 0..c {
+                out[base + j * r + i] = src[base + i * c + j];
+            }
+        }
+    }
+    out
+}
+
+/// Перестановка осей плоского буфера: ось i результата — это ось perm[i] источника.
+fn permute_data(src: &[f32], shape: &[usize], perm: &[usize]) -> (Vec<f32>, Vec<usize>) {
+    let nd = shape.len();
+    let mut src_strides = vec![1usize; nd];
+    for i in (0..nd.saturating_sub(1)).rev() {
+        src_strides[i] = src_strides[i + 1] * shape[i + 1];
+    }
+    let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
+    // при движении по результату шаг по оси i соответствует шагу по оси perm[i] источника
+    let strides: Vec<usize> = perm.iter().map(|&p| src_strides[p]).collect();
+    let mut out = Vec::with_capacity(src.len());
+    let mut counter = vec![0usize; nd];
+    let mut cur = 0usize;
+    for _ in 0..src.len() {
+        out.push(src[cur]);
+        for d in (0..nd).rev() {
+            counter[d] += 1;
+            cur += strides[d];
+            if counter[d] < out_shape[d] {
+                break;
+            }
+            cur -= strides[d] * out_shape[d];
+            counter[d] = 0;
+        }
+    }
+    (out, out_shape)
+}
+
+// ---------------------------------------------------------------------------
+// прямой проход
+// ---------------------------------------------------------------------------
+
+impl Tensor {
+    fn unary(&self, f: impl Fn(f32) -> f32, op: Op) -> Tensor {
+        let out: Vec<f32> = self.0.data.borrow().iter().map(|&x| f(x)).collect();
+        Tensor::from_op(out, self.shape().to_vec(), op)
+    }
+
+    pub fn add(&self, other: &Tensor) -> Tensor {
+        let (d, s) = binary_forward(self, other, |x, y| x + y);
+        Tensor::from_op(d, s, Op::Add(self.clone(), other.clone()))
+    }
+
+    pub fn sub(&self, other: &Tensor) -> Tensor {
+        let (d, s) = binary_forward(self, other, |x, y| x - y);
+        Tensor::from_op(d, s, Op::Sub(self.clone(), other.clone()))
+    }
+
+    pub fn mul(&self, other: &Tensor) -> Tensor {
+        let (d, s) = binary_forward(self, other, |x, y| x * y);
+        Tensor::from_op(d, s, Op::Mul(self.clone(), other.clone()))
+    }
+
+    pub fn div(&self, other: &Tensor) -> Tensor {
+        let (d, s) = binary_forward(self, other, |x, y| x / y);
+        Tensor::from_op(d, s, Op::Div(self.clone(), other.clone()))
+    }
+
+    pub fn neg(&self) -> Tensor {
+        self.unary(|x| -x, Op::Neg(self.clone()))
+    }
+
+    pub fn mul_scalar(&self, s: f32) -> Tensor {
+        self.unary(move |x| x * s, Op::MulScalar(self.clone(), s))
+    }
+
+    pub fn add_scalar(&self, s: f32) -> Tensor {
+        self.unary(move |x| x + s, Op::AddScalar(self.clone()))
+    }
+
+    pub fn powf(&self, p: f32) -> Tensor {
+        self.unary(move |x| x.powf(p), Op::Pow(self.clone(), p))
+    }
+
+    pub fn sqrt(&self) -> Tensor {
+        self.powf(0.5)
+    }
+
+    pub fn exp(&self) -> Tensor {
+        self.unary(f32::exp, Op::Exp(self.clone()))
+    }
+
+    pub fn log(&self) -> Tensor {
+        self.unary(f32::ln, Op::Log(self.clone()))
+    }
+
+    pub fn tanh(&self) -> Tensor {
+        self.unary(f32::tanh, Op::Tanh(self.clone()))
+    }
+
+    pub fn relu(&self) -> Tensor {
+        self.unary(|x| if x > 0.0 { x } else { 0.0 }, Op::Relu(self.clone()))
+    }
+
+    /// GELU (приближение через tanh, как в GPT-2).
+    pub fn gelu(&self) -> Tensor {
+        self.unary(gelu_fwd, Op::Gelu(self.clone()))
+    }
+
+    /// SiLU (она же swish): x · sigmoid(x). Используется в SwiGLU.
+    pub fn silu(&self) -> Tensor {
+        self.unary(|x| x * sigmoid(x), Op::Silu(self.clone()))
+    }
+
+    /// Умножение матриц. Формы: [.., m, k] × [k, n] или [B.., m, k] × [B.., k, n].
+    pub fn matmul(&self, other: &Tensor) -> Tensor {
+        let (sa, sb) = (self.shape(), other.shape());
+        assert!(sa.len() >= 2 && sb.len() >= 2, "matmul needs at least 2D tensors");
+        let (na, nb) = (sa.len(), sb.len());
+        let (m, k) = (sa[na - 2], sa[na - 1]);
+        let (kb, n) = (sb[nb - 2], sb[nb - 1]);
+        assert_eq!(k, kb, "matmul inner dims differ: {:?} x {:?}", sa, sb);
+        let batch = numel(&sa[..na - 2]);
+        let b_batch = numel(&sb[..nb - 2]);
+        assert!(
+            b_batch == 1 || sb[..nb - 2] == sa[..na - 2],
+            "matmul batch dims mismatch: {:?} x {:?}",
+            sa,
+            sb
+        );
+
+        let mut out = vec![0.0f32; batch * m * n];
+        {
+            let ad = self.0.data.borrow();
+            let bd = other.0.data.borrow();
+            if b_batch == 1 {
+                // B общая (веса слоя): весь батч — одна большая матрица [batch·m, k]
+                gemm(&ad, false, &bd, false, &mut out, batch * m, k, n);
+            } else {
+                gemm_batched(&ad, false, &bd, false, &mut out, batch, m, k, n);
+            }
+        }
+        let mut shape = sa[..na - 2].to_vec();
+        shape.extend([m, n]);
+        Tensor::from_op(out, shape, Op::MatMul(self.clone(), other.clone()))
+    }
+
+    /// Транспонирование двух последних измерений.
+    pub fn transpose(&self) -> Tensor {
+        assert!(self.ndim() >= 2, "transpose needs at least 2D");
+        let data = transpose_last2(&self.0.data.borrow(), self.shape());
+        let mut shape = self.shape().to_vec();
+        let nd = shape.len();
+        shape.swap(nd - 2, nd - 1);
+        Tensor::from_op(data, shape, Op::Transpose(self.clone()))
+    }
+
+    pub fn reshape(&self, shape: &[usize]) -> Tensor {
+        assert_eq!(
+            numel(shape),
+            self.numel(),
+            "cannot reshape {:?} into {:?}",
+            self.shape(),
+            shape
+        );
+        Tensor::from_op(self.to_vec(), shape.to_vec(), Op::Reshape(self.clone()))
+    }
+
+    /// Перестановка осей, как `permute` в PyTorch: `x.permute(&[0, 2, 1, 3])`
+    /// превращает [B, T, H, D] в [B, H, T, D].
+    pub fn permute(&self, perm: &[usize]) -> Tensor {
+        let nd = self.ndim();
+        let mut seen = vec![false; nd];
+        assert!(
+            perm.len() == nd && perm.iter().all(|&p| p < nd && !std::mem::replace(&mut seen[p], true)),
+            "permute {:?} is not a permutation of {} axes",
+            perm,
+            nd
+        );
+        let (data, shape) = permute_data(&self.0.data.borrow(), self.shape(), perm);
+        Tensor::from_op(data, shape, Op::Permute(self.clone(), perm.to_vec()))
+    }
+
+    /// Сумма всех элементов (результат формы [1]).
+    pub fn sum(&self) -> Tensor {
+        let s: f32 = self.0.data.borrow().iter().sum();
+        Tensor::from_op(vec![s], vec![1], Op::Sum(self.clone()))
+    }
+
+    pub fn mean(&self) -> Tensor {
+        self.sum().mul_scalar(1.0 / self.numel() as f32)
+    }
+
+    /// Сумма по последнему измерению, ось сохраняется: [.., d] -> [.., 1].
+    pub fn sum_last(&self) -> Tensor {
+        let d = *self.shape().last().expect("sum_last on a 0-dim tensor");
+        let rows = self.numel() / d;
+        let data = self.0.data.borrow();
+        let out: Vec<f32> = (0..rows).map(|r| data[r * d..(r + 1) * d].iter().sum()).collect();
+        let mut shape = self.shape().to_vec();
+        *shape.last_mut().unwrap() = 1;
+        Tensor::from_op(out, shape, Op::SumLast(self.clone()))
+    }
+
+    pub fn mean_last(&self) -> Tensor {
+        let d = *self.shape().last().unwrap();
+        self.sum_last().mul_scalar(1.0 / d as f32)
+    }
+
+    /// Softmax по последнему измерению (численно устойчивый).
+    pub fn softmax(&self) -> Tensor {
+        let d = *self.shape().last().expect("softmax on a 0-dim tensor");
+        let data = self.0.data.borrow();
+        let mut out = vec![0.0f32; data.len()];
+        let src: &[f32] = &data; // в потоки передаём срез, а не стража RefCell
+        par_rows(&mut out, d, d, |r, orow| {
+            let row = &src[r * d..(r + 1) * d];
+            let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for (o, &x) in orow.iter_mut().zip(row) {
+                *o = (x - max).exp();
+                sum += *o;
+            }
+            for o in orow.iter_mut() {
+                *o /= sum;
+            }
+        });
+        drop(data);
+        Tensor::from_op(out, self.shape().to_vec(), Op::Softmax(self.clone()))
+    }
+
+    /// Средняя кросс-энтропия. `self` — логиты формы [N, V], `targets` — N индексов классов.
+    /// Позиции с целью [`IGNORE`] не учитываются (например, вопрос при обучении на ответах).
+    pub fn cross_entropy(&self, targets: &[usize]) -> Tensor {
+        assert_eq!(self.ndim(), 2, "cross_entropy expects logits of shape [N, V]");
+        let (n, v) = (self.shape()[0], self.shape()[1]);
+        assert_eq!(targets.len(), n, "targets length must equal N");
+        if let Some(&t) = targets.iter().find(|&&t| t >= v && t != IGNORE) {
+            panic!("target {t} out of range for {v} classes");
+        }
+        let counted = targets.iter().filter(|&&t| t != IGNORE).count();
+        let data = self.0.data.borrow();
+        // log-sum-exp каждой строки (по одному числу на строку, поэтому row = 1)
+        let mut lse = vec![0.0f32; n];
+        let src: &[f32] = &data;
+        par_rows(&mut lse, 1, v, |r, out| {
+            if targets[r] == IGNORE {
+                return;
+            }
+            let row = &src[r * v..(r + 1) * v];
+            let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            out[0] = max + row.iter().map(|&x| (x - max).exp()).sum::<f32>().ln();
+        });
+        let total: f32 = targets
+            .iter()
+            .enumerate()
+            .filter(|(_, &t)| t != IGNORE)
+            .map(|(r, &t)| lse[r] - data[r * v + t])
+            .sum();
+        drop(data);
+        Tensor::from_op(
+            vec![total / counted.max(1) as f32],
+            vec![1],
+            Op::CrossEntropy(self.clone(), targets.to_vec(), lse),
+        )
+    }
+
+    /// Таблица эмбеддингов: `self` — веса [V, D], результат — [ids.len(), D].
+    pub fn embedding(&self, ids: &[usize]) -> Tensor {
+        assert_eq!(self.ndim(), 2, "embedding weight must be [V, D]");
+        let (v, d) = (self.shape()[0], self.shape()[1]);
+        let data = self.0.data.borrow();
+        let mut out = Vec::with_capacity(ids.len() * d);
+        for &id in ids {
+            assert!(id < v, "token id {} out of range for vocab {}", id, v);
+            out.extend_from_slice(&data[id * d..(id + 1) * d]);
+        }
+        drop(data);
+        Tensor::from_op(out, vec![ids.len(), d], Op::Embedding(self.clone(), ids.to_vec()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GELU
+// ---------------------------------------------------------------------------
+
+const GELU_C: f32 = 0.797_884_6; // sqrt(2 / pi)
+const GELU_A: f32 = 0.044_715;
+
+fn gelu_fwd(x: f32) -> f32 {
+    0.5 * x * (1.0 + (GELU_C * (x + GELU_A * x * x * x)).tanh())
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn gelu_grad(x: f32) -> f32 {
+    let u = GELU_C * (x + GELU_A * x * x * x);
+    let t = u.tanh();
+    0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * GELU_C * (1.0 + 3.0 * GELU_A * x * x)
+}
+
+// ---------------------------------------------------------------------------
+// обратный проход
+// ---------------------------------------------------------------------------
+
+impl Tensor {
+    pub(crate) fn backward_step(&self) {
+        let gb = self.0.grad.borrow();
+        let g: &[f32] = match gb.as_ref() {
+            Some(g) => g,
+            None => return,
+        };
+        let y = self.0.data.borrow();
+
+        match &self.0.op {
+            Op::Leaf => {}
+            Op::Add(a, b) => binary_backward(a, b, g, |g, _, _| g, |g, _, _| g),
+            Op::Sub(a, b) => binary_backward(a, b, g, |g, _, _| g, |g, _, _| -g),
+            Op::Mul(a, b) => binary_backward(a, b, g, |g, _, bv| g * bv, |g, av, _| g * av),
+            Op::Div(a, b) => binary_backward(
+                a,
+                b,
+                g,
+                |g, _, bv| g / bv,
+                |g, av, bv| -g * av / (bv * bv),
+            ),
+            Op::Neg(a) => unary_backward(a, &y, g, |g, _, _| -g),
+            Op::MulScalar(a, s) => {
+                let s = *s;
+                unary_backward(a, &y, g, move |g, _, _| g * s)
+            }
+            Op::AddScalar(a) => unary_backward(a, &y, g, |g, _, _| g),
+            Op::Pow(a, p) => {
+                let p = *p;
+                unary_backward(a, &y, g, move |g, x, _| g * p * x.powf(p - 1.0))
+            }
+            Op::Exp(a) => unary_backward(a, &y, g, |g, _, y| g * y),
+            Op::Log(a) => unary_backward(a, &y, g, |g, x, _| g / x),
+            Op::Tanh(a) => unary_backward(a, &y, g, |g, _, y| g * (1.0 - y * y)),
+            Op::Relu(a) => unary_backward(a, &y, g, |g, x, _| if x > 0.0 { g } else { 0.0 }),
+            Op::Gelu(a) => unary_backward(a, &y, g, |g, x, _| g * gelu_grad(x)),
+            Op::Silu(a) => unary_backward(a, &y, g, |g, x, _| {
+                let s = sigmoid(x);
+                g * s * (1.0 + x * (1.0 - s))
+            }),
+
+            Op::MatMul(a, b) => {
+                let (sa, sb) = (a.shape(), b.shape());
+                let (na, nb) = (sa.len(), sb.len());
+                let (m, k) = (sa[na - 2], sa[na - 1]);
+                let n = sb[nb - 1];
+                let batch = numel(&sa[..na - 2]);
+                let b_batch = numel(&sb[..nb - 2]);
+                let ad = a.0.data.borrow();
+                let bd = b.0.data.borrow();
+                if a.requires_grad() {
+                    // dA = dC · Bᵀ
+                    let mut ga = vec![0.0f32; a.numel()];
+                    if b_batch == 1 {
+                        gemm(g, false, &bd, true, &mut ga, batch * m, n, k);
+                    } else {
+                        gemm_batched(g, false, &bd, true, &mut ga, batch, m, n, k);
+                    }
+                    a.accum_grad(&ga);
+                }
+                if b.requires_grad() {
+                    // dB = Aᵀ · dC. Если B общая для батча, её градиент — сумма по батчу,
+                    // и это ровно одно умножение склеенной [batch·m, k]ᵀ на [batch·m, n].
+                    let mut gbuf = vec![0.0f32; b.numel()];
+                    if b_batch == 1 {
+                        gemm(&ad, true, g, false, &mut gbuf, k, batch * m, n);
+                    } else {
+                        gemm_batched(&ad, true, g, false, &mut gbuf, batch, k, m, n);
+                    }
+                    b.accum_grad(&gbuf);
+                }
+            }
+
+            Op::Transpose(a) => {
+                if a.requires_grad() {
+                    a.accum_grad(&transpose_last2(g, self.shape()));
+                }
+            }
+            Op::Reshape(a) => a.accum_grad(g),
+            Op::Permute(a, perm) => {
+                if a.requires_grad() {
+                    // градиент переставляем обратной перестановкой
+                    let mut inv = vec![0usize; perm.len()];
+                    for (i, &p) in perm.iter().enumerate() {
+                        inv[p] = i;
+                    }
+                    a.accum_grad(&permute_data(g, self.shape(), &inv).0);
+                }
+            }
+            Op::Sum(a) => {
+                if a.requires_grad() {
+                    a.accum_grad(&vec![g[0]; a.numel()]);
+                }
+            }
+            Op::SumLast(a) => {
+                if a.requires_grad() {
+                    let d = *a.shape().last().unwrap();
+                    let mut ga = vec![0.0f32; a.numel()];
+                    for (r, row) in ga.chunks_mut(d).enumerate() {
+                        row.fill(g[r]);
+                    }
+                    a.accum_grad(&ga);
+                }
+            }
+            Op::Softmax(a) => {
+                if a.requires_grad() {
+                    let d = *a.shape().last().unwrap();
+                    let mut ga = vec![0.0f32; a.numel()];
+                    let ys: &[f32] = &y;
+                    par_rows(&mut ga, d, d, |r, orow| {
+                        let (grow, yrow) = (&g[r * d..(r + 1) * d], &ys[r * d..(r + 1) * d]);
+                        let dot: f32 = grow.iter().zip(yrow).map(|(a, b)| a * b).sum();
+                        for j in 0..d {
+                            orow[j] = yrow[j] * (grow[j] - dot);
+                        }
+                    });
+                    a.accum_grad(&ga);
+                }
+            }
+            Op::CrossEntropy(a, targets, lse) => {
+                if a.requires_grad() {
+                    let v = a.shape()[1];
+                    let counted = targets.iter().filter(|&&t| t != IGNORE).count();
+                    let x = a.0.data.borrow();
+                    let mut ga = vec![0.0f32; a.numel()];
+                    let scale = g[0] / counted.max(1) as f32;
+                    // d/dx = (softmax(x) - one_hot(t)) / N, softmax через сохранённый log-sum-exp
+                    let xs: &[f32] = &x;
+                    par_rows(&mut ga, v, v, |r, grow| {
+                        if targets[r] == IGNORE {
+                            return; // строка не учитывается: градиент 0
+                        }
+                        let row = &xs[r * v..(r + 1) * v];
+                        for (o, &z) in grow.iter_mut().zip(row) {
+                            *o = (z - lse[r]).exp() * scale;
+                        }
+                        grow[targets[r]] -= scale;
+                    });
+                    a.accum_grad(&ga);
+                }
+            }
+            Op::Embedding(w, ids) => {
+                if w.requires_grad() {
+                    let d = w.shape()[1];
+                    let mut gw = vec![0.0f32; w.numel()];
+                    for (r, &id) in ids.iter().enumerate() {
+                        for j in 0..d {
+                            gw[id * d + j] += g[r * d + j];
+                        }
+                    }
+                    w.accum_grad(&gw);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// операторы +, -, *, /, унарный минус
+// ---------------------------------------------------------------------------
+
+macro_rules! impl_binop {
+    ($trait:ident, $method:ident) => {
+        impl $trait<&Tensor> for &Tensor {
+            type Output = Tensor;
+            fn $method(self, rhs: &Tensor) -> Tensor {
+                Tensor::$method(self, rhs)
+            }
+        }
+        impl $trait<Tensor> for Tensor {
+            type Output = Tensor;
+            fn $method(self, rhs: Tensor) -> Tensor {
+                Tensor::$method(&self, &rhs)
+            }
+        }
+        impl $trait<&Tensor> for Tensor {
+            type Output = Tensor;
+            fn $method(self, rhs: &Tensor) -> Tensor {
+                Tensor::$method(&self, rhs)
+            }
+        }
+        impl $trait<Tensor> for &Tensor {
+            type Output = Tensor;
+            fn $method(self, rhs: Tensor) -> Tensor {
+                Tensor::$method(self, &rhs)
+            }
+        }
+    };
+}
+
+impl_binop!(Add, add);
+impl_binop!(Sub, sub);
+impl_binop!(Mul, mul);
+impl_binop!(Div, div);
+
+impl Neg for &Tensor {
+    type Output = Tensor;
+    fn neg(self) -> Tensor {
+        Tensor::neg(self)
+    }
+}
+
+impl Neg for Tensor {
+    type Output = Tensor;
+    fn neg(self) -> Tensor {
+        Tensor::neg(&self)
+    }
+}

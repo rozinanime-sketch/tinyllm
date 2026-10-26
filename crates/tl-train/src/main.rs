@@ -1,0 +1,264 @@
+//! CLI обучения и генерации.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::str::FromStr;
+
+use tl_model::{Config, Model};
+use tl_tensor::Rng;
+use tl_tokenizer::Tokenizer;
+use tl_train::{
+    eval_qa, generate, load_jsonl, prepare, train, Result, Sampler, SftData, TokenData, TrainConfig, Windows,
+};
+
+const USAGE: &str = "usage:
+  tl-train prepare <corpus.txt> <tokenizer.bpe> <data_dir>
+  tl-train train --data <data_dir> --tokenizer <tok.bpe> [options]
+      --config debug|small (debug)  --ctx N (context of the config)  --init <model.tlm> continue from weights
+      --steps N (2000)  --batch N (16)  --seq N (context of the model)  --accum N (1)
+      --lr F (1e-3)  --min-lr F (lr/10)  --warmup N (100)  --wd F (0.1)  --clip F (1.0)
+      --log-every N (10)  --eval-every N (200)  --eval-batches N (20)
+      --prompt TEXT (\"Amiya:\")  --sample-tokens N (60)  --out DIR (data/models/run)  --seed N (1)
+  tl-train sft --init <model.tlm> --tokenizer <tok.bpe> [--data DIR (data/sft)] [--eval-qa N (100)]
+      same training options; defaults: --steps 2000 --batch 8 --lr 3e-4 --warmup 50 --eval-every 250
+  tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)]
+  tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
+      [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N]";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--ключ значение` и позиционные аргументы. Неизвестные ключи — ошибка, а не тихое игнорирование.
+struct Args {
+    positional: Vec<String>,
+    flags: HashMap<String, String>,
+}
+
+impl Args {
+    fn parse(args: Vec<String>) -> Result<Args> {
+        let mut positional = Vec::new();
+        let mut flags = HashMap::new();
+        let mut it = args.into_iter();
+        while let Some(a) = it.next() {
+            match a.strip_prefix("--") {
+                Some(key) => {
+                    let value = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
+                    flags.insert(key.to_string(), value);
+                }
+                None => positional.push(a),
+            }
+        }
+        Ok(Args { positional, flags })
+    }
+
+    fn get<T: FromStr>(&mut self, key: &str, default: T) -> Result<T> {
+        match self.flags.remove(key) {
+            Some(v) => v.parse().map_err(|_| format!("bad value for --{key}: '{v}'").into()),
+            None => Ok(default),
+        }
+    }
+
+    fn opt(&mut self, key: &str) -> Option<String> {
+        self.flags.remove(key)
+    }
+
+    fn finish(self) -> Result<()> {
+        match self.flags.keys().next() {
+            Some(k) => Err(format!("unknown option --{k}\n{USAGE}").into()),
+            None => Ok(()),
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> Result<()> {
+    let mut a = Args::parse(args)?;
+    let pos: Vec<String> = a.positional.clone();
+    let pos: Vec<&str> = pos.iter().map(String::as_str).collect();
+    match pos.as_slice() {
+        ["prepare", corpus, tok_path, out] => {
+            a.finish()?;
+            let tok = Tokenizer::load(tok_path)?;
+            let text = std::fs::read_to_string(corpus).map_err(|e| format!("{corpus}: {e}"))?;
+            let (tr, va) = prepare(&text, &tok)?;
+            std::fs::create_dir_all(out)?;
+            tr.save(PathBuf::from(out).join("train.bin"))?;
+            va.save(PathBuf::from(out).join("val.bin"))?;
+            println!("train: {} tokens, val: {} tokens -> {out}", tr.len(), va.len());
+        }
+        ["train"] => {
+            let data_dir = PathBuf::from(a.opt("data").ok_or("--data is required")?);
+            let tok = Tokenizer::load(a.opt("tokenizer").ok_or("--tokenizer is required")?)?;
+            let train_data = TokenData::load(data_dir.join("train.bin"))?;
+            let val_data = TokenData::load(data_dir.join("val.bin"))?;
+            let model = model_from_args(&mut a, &tok)?;
+            let seq = a.get("seq", model.cfg.max_seq_len)?;
+            if seq > model.cfg.max_seq_len {
+                return Err(format!("--seq {seq} exceeds the model context {}", model.cfg.max_seq_len).into());
+            }
+            let cfg = train_config(&mut a, TrainConfig::default())?;
+            a.finish()?;
+            let (tr, va) = (Windows { data: &train_data, seq_len: seq }, Windows { data: &val_data, seq_len: seq });
+            train(&model, &tok, &tr, &va, &cfg, &mut |_| String::new())?;
+        }
+        ["sft"] => {
+            let data_dir = PathBuf::from(a.get("data", "data/sft".to_string())?);
+            let tok = Tokenizer::load(a.opt("tokenizer").ok_or("--tokenizer is required")?)?;
+            let model = model_from_args(&mut a, &tok)?;
+            let train_ex = load_jsonl(&data_dir.join("train.jsonl").display().to_string())?;
+            let eval_ex = load_jsonl(&data_dir.join("eval.jsonl").display().to_string())?;
+            let tr = SftData::new(&train_ex, &tok, model.cfg.max_seq_len)?;
+            let va = SftData::new(&eval_ex, &tok, model.cfg.max_seq_len)?;
+            if tr.skipped + va.skipped > 0 {
+                println!("skipped {} train / {} eval examples longer than the context", tr.skipped, va.skipped);
+            }
+            let qa_n = a.get("eval-qa", 100usize)?;
+            let defaults = TrainConfig {
+                steps: 2000,
+                batch: 8,
+                lr: 3e-4,
+                warmup: 50,
+                eval_every: 250,
+                sample_tokens: 0,
+                out_dir: PathBuf::from("data/models/sft"),
+                ..TrainConfig::default()
+            };
+            let cfg = train_config(&mut a, defaults)?;
+            a.finish()?;
+            let mut on_eval =
+                |m: &Model| if qa_n == 0 { String::new() } else { eval_qa(m, &tok, &eval_ex, qa_n, 0).report() };
+            train(&model, &tok, &tr, &va, &cfg, &mut on_eval)?;
+        }
+        ["eval-qa", model_path, tok_path, file] => {
+            let n = a.get("n", 200usize)?;
+            let show = a.get("show", 5usize)?;
+            a.finish()?;
+            let model = Model::load(model_path)?;
+            let tok = Tokenizer::load(tok_path)?;
+            let examples = load_jsonl(file)?;
+            let m = eval_qa(&model, &tok, &examples, n, show);
+            print!("{}", m.report());
+            for (q, want, got) in &m.mistakes {
+                println!("\nQ: {q}\n   expected: {want}\n   got:      {got}");
+            }
+        }
+        ["generate", model_path, tok_path] => {
+            let prompt = a.get("prompt", "Amiya:".to_string())?;
+            let max_new = a.get("max-tokens", 200usize)?;
+            let d = Sampler::default();
+            let sampler = Sampler {
+                temperature: a.get("temperature", d.temperature)?,
+                top_k: a.get("top-k", d.top_k)?,
+                top_p: a.get("top-p", d.top_p)?,
+            };
+            let seed = a.get("seed", Rng::new(0).next_u64() ^ now_nanos())?;
+            a.finish()?;
+            let model = Model::load(model_path)?;
+            let tok = Tokenizer::load(tok_path)?;
+
+            let mut prompt_ids: Vec<usize> = tok.encode(&prompt).into_iter().map(|t| t as usize).collect();
+            if prompt_ids.is_empty() {
+                // пустой промпт: начинаем «с начала документа»
+                prompt_ids.push(tok.special_id("<|endoftext|>").ok_or("no <|endoftext|> token")? as usize);
+            } else {
+                print!("{prompt}");
+            }
+            let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
+            let mut out = Utf8Stream::default();
+            generate(&model, &prompt_ids, max_new, &sampler, eot, &mut Rng::new(seed), |id| {
+                out.push(tok.token_bytes(id as u32));
+            });
+            out.flush();
+            println!();
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+/// Модель из `--init` или новая по `--config` (debug | small), с `--ctx` вместо стандартного контекста.
+fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
+    let model = match a.opt("init") {
+        Some(path) => {
+            let m = Model::load(&path)?;
+            println!("continuing from {path} (optimizer state starts fresh)");
+            m
+        }
+        None => {
+            let mut cfg = match a.get("config", "debug".to_string())?.as_str() {
+                "debug" => Config::debug(tok.vocab_size()),
+                "small" => Config::small(tok.vocab_size()),
+                other => return Err(format!("unknown --config '{other}' (debug or small)").into()),
+            };
+            cfg.max_seq_len = a.get("ctx", cfg.max_seq_len)?;
+            let seed = a.get("seed", 1u64)?;
+            a.flags.insert("seed".into(), seed.to_string()); // нужен и ниже, для батчей
+            Model::new(cfg, &mut Rng::new(seed))
+        }
+    };
+    if model.cfg.vocab_size != tok.vocab_size() {
+        return Err("model and tokenizer vocab sizes differ".into());
+    }
+    Ok(model)
+}
+
+/// Общие флаги цикла обучения; `d` — значения по умолчанию для этого режима.
+fn train_config(a: &mut Args, d: TrainConfig) -> Result<TrainConfig> {
+    let lr = a.get("lr", d.lr)?;
+    Ok(TrainConfig {
+        steps: a.get("steps", d.steps)?,
+        batch: a.get("batch", d.batch)?,
+        accum: a.get("accum", d.accum)?,
+        lr,
+        min_lr: a.get("min-lr", lr / 10.0)?,
+        warmup: a.get("warmup", d.warmup)?,
+        weight_decay: a.get("wd", d.weight_decay)?,
+        clip: a.get("clip", d.clip)?,
+        log_every: a.get("log-every", d.log_every)?,
+        eval_every: a.get("eval-every", d.eval_every)?,
+        eval_batches: a.get("eval-batches", d.eval_batches)?,
+        sample_prompt: a.get("prompt", d.sample_prompt)?,
+        sample_tokens: a.get("sample-tokens", d.sample_tokens)?,
+        out_dir: PathBuf::from(a.get("out", d.out_dir.display().to_string())?),
+        seed: a.get("seed", d.seed)?,
+    })
+}
+
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+/// Печатает байты токенов по мере появления. Токен может закончиться посреди
+/// UTF-8-символа, поэтому неполный хвост придерживаем до следующего токена.
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(s) => s.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(), // хвост просто ещё не дописан
+            Err(_) => self.pending.len(),                         // настоящий мусор: печатаем как есть
+        };
+        print!("{}", String::from_utf8_lossy(&self.pending[..valid]));
+        let _ = std::io::stdout().flush();
+        self.pending.drain(..valid);
+    }
+
+    fn flush(&mut self) {
+        print!("{}", String::from_utf8_lossy(&self.pending));
+        self.pending.clear();
+    }
+}

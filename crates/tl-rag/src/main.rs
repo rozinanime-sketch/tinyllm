@@ -1,0 +1,187 @@
+//! CLI: индексация, поиск и вопросы по лору.
+//!
+//!   tl-rag index [коллекция]
+//!   tl-rag search <запрос...>
+//!   tl-rag make-qa [каталог]
+//!   tl-rag ask <вопрос...> [--dry-run] [--k N] [--collection C] [--llm-url URL] [--llm-model M]
+//!
+//! База — DATABASE_URL (по умолчанию контейнер tinyllm-pg на 5434).
+//! Отвечает своя модель (TL_MODEL, TL_TOKENIZER) или, с `--backend openai`, внешняя LLM:
+//! TL_LLM_URL (http://localhost:11434/v1, это Ollama), TL_LLM_MODEL (qwen2.5:3b), TL_LLM_API_KEY.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use tl_rag::{
+    expand_query, needs_translation, qa, translate_query, Answerer, ChunkConfig, ExternalLlm, Index, OpenAiCompatible,
+    OwnModel, Result,
+};
+
+const DEFAULT_DB: &str = "postgresql://tinyllm:tinyllm@localhost:5434/tinyllm";
+const USAGE: &str = "usage:
+  tl-rag index [collection=arknights]
+  tl-rag search <query...> [--collection C] [--k N]
+  tl-rag ask <question...> [--dry-run] [--show-prompt] [--k N (6)] [--collection C]
+      --backend own|openai (own)
+      own:    --model M.tlm (data/models/sft/best.tlm)  --tokenizer T.bpe (data/models/arknights-ru-4k.bpe)
+      openai: --llm-url URL  --llm-model M
+  tl-rag make-qa [out_dir=data/sft]   training pairs for the own model (train.jsonl, eval.jsonl)";
+
+fn main() -> ExitCode {
+    match run(std::env::args().skip(1).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            let mut cause = e.source();
+            while let Some(c) = cause {
+                eprintln!("  caused by: {c}");
+                cause = c.source();
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn run(args: Vec<String>) -> Result<()> {
+    // флаги: --dry-run без значения, остальные --ключ значение; всё прочее — слова запроса
+    let mut words = Vec::new();
+    let mut dry_run = false;
+    let mut show_prompt = false;
+    let mut backend = env_or("TL_BACKEND", "own");
+    let mut model_path = env_or("TL_MODEL", "data/models/sft/best.tlm");
+    let mut tokenizer_path = env_or("TL_TOKENIZER", "data/models/arknights-ru-4k.bpe");
+    let mut k: i64 = 6;
+    let mut collection = "arknights".to_string();
+    let mut llm_url = env_or("TL_LLM_URL", "http://localhost:11434/v1");
+    let mut llm_model = env_or("TL_LLM_MODEL", "qwen2.5:3b");
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match a.as_str() {
+            "--dry-run" => dry_run = true,
+            "--show-prompt" => show_prompt = true,
+            "--backend" => backend = value("--backend")?,
+            "--model" => model_path = value("--model")?,
+            "--tokenizer" => tokenizer_path = value("--tokenizer")?,
+            "--k" => k = value("--k")?.parse().map_err(|_| "bad --k")?,
+            "--collection" => collection = value("--collection")?,
+            "--llm-url" => llm_url = value("--llm-url")?,
+            "--llm-model" => llm_model = value("--llm-model")?,
+            s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}").into()),
+            _ => words.push(a),
+        }
+    }
+    let Some((cmd, rest)) = words.split_first() else { return Err(USAGE.into()) };
+    let text = rest.join(" ");
+    let mut index = Index::connect(&env_or("DATABASE_URL", DEFAULT_DB))?;
+
+    match cmd.as_str() {
+        "index" => {
+            let coll = if text.is_empty() { collection } else { text };
+            let t0 = Instant::now();
+            let (docs, chunks) = index.rebuild(&coll, &ChunkConfig::default())?;
+            println!("{coll}: {docs} documents -> {chunks} chunks in {:.1}s", t0.elapsed().as_secs_f32());
+        }
+        "search" if !text.is_empty() => {
+            for (i, h) in index.search(&collection, &text, k)?.iter().enumerate() {
+                let body: String = h.text.lines().skip(1).collect::<Vec<_>>().join(" ");
+                let snippet: String = body.chars().take(240).collect();
+                println!("[{}] {:.2}  {}\n    {snippet}...\n", i + 1, h.score, h.title);
+            }
+        }
+        "ask" if !text.is_empty() => {
+            let openai = || OpenAiCompatible {
+                base_url: llm_url.clone(),
+                model: llm_model.clone(),
+                api_key: std::env::var("TL_LLM_API_KEY").ok(),
+                temperature: 0.2,
+            };
+            let answerer: Box<dyn Answerer> = match backend.as_str() {
+                "own" => Box::new(OwnModel::load(&model_path, &tokenizer_path)?),
+                "openai" => Box::new(ExternalLlm(openai())),
+                other => return Err(format!("unknown --backend '{other}' (own or openai)\n{USAGE}").into()),
+            };
+
+            // тексты игры английские. Внешняя LLM переводит русский вопрос сама; для своей
+            // модели русские имена заменяются английскими (так она и обучалась), а к вопросу
+            // для поиска дописываются английские слова из словаря
+            let text = if backend == "own" {
+                let normalized = index.names(&collection)?.normalize(&text);
+                if normalized != text {
+                    eprintln!("question: {normalized}");
+                }
+                normalized
+            } else {
+                text
+            };
+            let query = match (&*backend, needs_translation(&text), dry_run) {
+                ("openai", true, false) => translate_query(&openai(), &text)?,
+                _ => expand_query(&text),
+            };
+            if query != text {
+                eprintln!("search query: {query}");
+            }
+
+            let hits = index.search(&collection, &query, k)?;
+            if hits.is_empty() {
+                println!("Nothing relevant found in '{collection}'.");
+                return Ok(());
+            }
+            let (prompt, used) = answerer.prompt(&text, &query, &hits);
+
+            if dry_run || show_prompt {
+                println!("=== prompt for {} ===\n{prompt}\n=== end of prompt ===\n", answerer.name());
+            }
+            if !dry_run {
+                eprintln!("asking {}...", answerer.name());
+                let t0 = Instant::now();
+                let answer = answerer.complete(&prompt)?;
+                println!("{answer}\n");
+                eprintln!("({:.1}s)", t0.elapsed().as_secs_f32());
+            }
+            println!("Sources:");
+            for (i, h) in used.iter().enumerate() {
+                println!("  [{}] {}{}", i + 1, h.title, if h.canon { "" } else { " (fan)" });
+            }
+        }
+        "make-qa" => {
+            let out_dir = std::path::PathBuf::from(if text.is_empty() { "data/sft" } else { text.as_str() });
+            let docs = index.documents(&collection)?;
+            let examples = qa::generate(&docs, &qa::QaConfig::default(), &mut tl_tensor::Rng::new(1));
+            std::fs::create_dir_all(&out_dir)?;
+            let mut train = BufWriter::new(File::create(out_dir.join("train.jsonl"))?);
+            let mut eval = BufWriter::new(File::create(out_dir.join("eval.jsonl"))?);
+            let mut counts: BTreeMap<(String, &str, bool), usize> = BTreeMap::new();
+            for e in &examples {
+                let is_eval = qa::is_eval(&e.entity, 20);
+                let line = serde_json::json!({
+                    "kind": e.kind, "lang": e.lang, "entity": e.entity, "gold": e.gold,
+                    "prompt": e.prompt(), "answer": e.answer,
+                });
+                writeln!(if is_eval { &mut eval } else { &mut train }, "{line}")?;
+                let kind = e.kind.split(':').next().unwrap_or("").to_string();
+                *counts.entry((kind, e.lang, is_eval)).or_default() += 1;
+            }
+            train.flush()?;
+            eval.flush()?;
+
+            println!("{:<10} {:<4} {:>7} {:>6}", "kind", "lang", "train", "eval");
+            let keys: std::collections::BTreeSet<(String, &str)> = counts.keys().map(|(k, l, _)| (k.clone(), *l)).collect();
+            for (k, l) in keys {
+                let get = |ev: bool| counts.get(&(k.clone(), l, ev)).copied().unwrap_or(0);
+                println!("{k:<10} {l:<4} {:>7} {:>6}", get(false), get(true));
+            }
+            let negatives = examples.iter().filter(|e| e.gold == 0).count();
+            println!("total {} examples, {negatives} without an answer in the sources -> {}", examples.len(), out_dir.display());
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}

@@ -1,0 +1,599 @@
+//! Обучающие пары «источники + вопрос → ответ со ссылкой» для дообучения своей модели.
+//!
+//! Пары строятся из уже собранных документов по шаблонам: поля досье оперативников,
+//! краткие содержания сцен, реплики персонажей. Нужный источник стоит среди отвлекающих
+//! того же вида (у всех досье есть поле [Race]), так что модель учится находить
+//! источник про нужного персонажа, а не копировать первое попавшееся значение.
+//! Часть примеров вообще без нужного источника — модель учится говорить «не знаю».
+
+use std::collections::HashSet;
+
+use tl_tensor::Rng;
+
+use crate::chunk::{chunk_document, ChunkConfig};
+
+/// Документ из базы.
+pub struct Doc {
+    pub title: String,
+    /// "story" или "operator_file" (metadata.kind из tl-data).
+    pub kind: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QaExample {
+    /// "field:race", "summary", "who_said", ...
+    pub kind: String,
+    pub lang: &'static str,
+    /// Персонаж или сцена, о которых вопрос: по ним делится train/eval.
+    pub entity: String,
+    pub sources: Vec<String>,
+    pub question: String,
+    pub answer: String,
+    /// Номер нужного источника (с 1) или 0, если ответа в источниках нет.
+    pub gold: usize,
+}
+
+impl QaExample {
+    pub fn prompt(&self) -> String {
+        format_prompt(&self.sources, &self.question)
+    }
+}
+
+/// Формат запроса к своей модели. Один и тот же при обучении и при ответе на вопросы.
+pub fn format_prompt(sources: &[String], question: &str) -> String {
+    let mut s = String::from("<|context|>\n");
+    for (i, src) in sources.iter().enumerate() {
+        s += &format!("[{}] {}\n", i + 1, src);
+    }
+    s += &format!("<|user|>\n{question}\n<|assistant|>\n");
+    s
+}
+
+pub const NO_ANSWER_EN: &str = "The sources do not contain the answer to this question.";
+pub const NO_ANSWER_RU: &str = "В источниках нет ответа на этот вопрос.";
+
+// ---------------------------------------------------------------------------
+// сжатие источника
+// ---------------------------------------------------------------------------
+
+const STOPWORDS: &[&str] = &[
+    "what", "is", "the", "a", "an", "of", "in", "does", "do", "did", "who", "whom", "says", "say", "said",
+    "how", "much", "many", "which", "where", "when", "was", "were", "to", "and", "for", "about", "happens",
+    "has", "have", "from", "it", "this", "that", "with", "s", "are", "be", "belong", "summarize", "tell",
+    "me", "you", "i", "on", "at", "or", "by", "as", "long", "been",
+];
+
+/// Слова вопроса, которые в источнике пишутся иначе: «How tall» ищет строку [Height].
+const EXPANSIONS: &[(&str, &[&str])] = &[
+    ("tall", &["height"]),
+    ("born", &["birth"]),
+    ("birthday", &["birth", "date"]),
+    ("from", &["birth", "place"]),
+    ("fighting", &["combat", "experience"]),
+    ("male", &["gender"]),
+    ("female", &["gender"]),
+];
+
+fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
+
+/// Оставляет заголовок фрагмента (первую строку) и строки, больше всего похожие на запрос,
+/// в исходном порядке, не больше `max_words` слов. Если похожих строк нет — первые строки.
+pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
+    let mut lines = chunk.lines();
+    let heading = lines.next().unwrap_or("").to_string();
+    let lines: Vec<&str> = lines.filter(|l| !l.trim().is_empty()).collect();
+    let mut terms: HashSet<String> = HashSet::new();
+    for w in words(query) {
+        if let Some((_, extra)) = EXPANSIONS.iter().find(|(k, _)| *k == w) {
+            terms.extend(extra.iter().map(|e| e.to_string()));
+        }
+        if !STOPWORDS.contains(&w.as_str()) {
+            terms.insert(w);
+        }
+    }
+
+    let score = |l: &str| words(l).collect::<HashSet<_>>().intersection(&terms).count();
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    // сначала самые похожие строки; при равенстве — более ранние
+    order.sort_by_key(|&i| (std::cmp::Reverse(score(lines[i])), i));
+
+    let mut keep = vec![false; lines.len()];
+    let mut budget = max_words;
+    for &i in &order {
+        let w = lines[i].split_whitespace().count();
+        if w <= budget {
+            keep[i] = true;
+            budget -= w;
+        }
+    }
+    let body: Vec<&str> = lines.iter().zip(&keep).filter(|(_, &k)| k).map(|(l, _)| *l).collect();
+    format!("{heading}\n{}", body.join("\n"))
+}
+
+// ---------------------------------------------------------------------------
+// разбор документов
+// ---------------------------------------------------------------------------
+
+/// Поля из раздела [Basic Info] досье и класс из заголовка.
+pub struct Operator {
+    pub name: String,
+    pub class: Option<String>,
+    pub fields: Vec<(String, String)>,
+    /// Первый фрагмент досье (тот, что найдёт поиск по вопросу о базовой информации).
+    pub chunk: String,
+}
+
+pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
+    let name = doc.title.strip_prefix("Operator file: ")?.to_string();
+    let lines: Vec<&str> = doc.body.lines().map(str::trim).collect();
+    let class = lines
+        .first()
+        .and_then(|h| h.split_once('(').map(|(_, r)| r))
+        .and_then(|r| r.split([',', ')']).next())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(String::from);
+
+    let start = lines.iter().position(|l| *l == "[Basic Info]")?;
+    let mut fields = Vec::new();
+    let mut i = start + 1;
+    while i < lines.len() {
+        let l = lines[i];
+        let Some((key, rest)) = l.strip_prefix('[').and_then(|r| r.split_once(']')) else {
+            i += 1;
+            continue;
+        };
+        let mut value = rest.trim().to_string();
+        if value.is_empty() {
+            match lines.get(i + 1) {
+                // значение на следующей строке, как у [Infection Status]
+                Some(n) if !n.is_empty() && !n.starts_with('[') => {
+                    value = n.to_string();
+                    i += 1;
+                }
+                // за пустым [Ключом] сразу идут поля — это заголовок следующего раздела
+                _ => break,
+            }
+        }
+        if !value.is_empty() && !value.contains('■') {
+            fields.push((key.to_string(), value));
+        }
+        i += 1;
+    }
+    let chunk = chunk_document(&doc.title, &doc.body, chunk_cfg).into_iter().next()?;
+    Some(Operator { name, class, fields, chunk })
+}
+
+/// Сцена: название без группы, краткое содержание и фрагменты.
+pub struct Scene {
+    pub title: String,
+    /// «0-1 Collapse (Before Operation)» — как сцену назовёт человек.
+    pub short: String,
+    pub summary: Option<String>,
+    pub chunks: Vec<String>,
+}
+
+pub fn parse_scene(doc: &Doc, chunk_cfg: &ChunkConfig) -> Scene {
+    let short = doc.title.split_once(" — ").map_or(doc.title.as_str(), |(_, r)| r).to_string();
+    // tl-data кладёт краткое содержание сразу после заголовка, одной строкой без «Имя: »
+    let summary = doc
+        .body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .nth(1)
+        .filter(|l| !is_dialogue(l) && l.split_whitespace().count() >= 8)
+        .map(String::from);
+    Scene { title: doc.title.clone(), short, summary, chunks: chunk_document(&doc.title, &doc.body, chunk_cfg) }
+}
+
+/// «Amiya: Doctor...» -> Some(("Amiya", "Doctor...")). Говорящий — до трёх слов.
+fn dialogue(line: &str) -> Option<(&str, &str)> {
+    let (who, text) = line.split_once(": ")?;
+    (!who.is_empty() && who.split_whitespace().count() <= 3 && !who.contains('[')).then_some((who, text))
+}
+
+fn is_dialogue(line: &str) -> bool {
+    dialogue(line).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// шаблоны
+// ---------------------------------------------------------------------------
+
+/// Вопросы и ответы для поля досье: (поле, вопросы EN, вопросы RU, ответ EN, ответ RU).
+/// В ответе `{n}` — имя, `{v}` — значение, `{i}` — номер источника.
+const FIELD_TEMPLATES: &[(&str, &[&str], &[&str], &str, &str)] = &[
+    (
+        "Race",
+        &["What is {n}'s race?", "What race is {n}?", "Which race does {n} belong to?"],
+        &["Какая раса у {n}?", "К какой расе относится {n}?", "{n} — какой расы?"],
+        "{n}'s race is {v} [{i}].",
+        "Раса {n}: {v} [{i}].",
+    ),
+    (
+        "Place of Birth",
+        &["Where was {n} born?", "What is {n}'s place of birth?", "Where is {n} from?"],
+        &["Где родина {n}?", "Какое место рождения у {n}?", "Откуда родом {n}?"],
+        "{n} was born in {v} [{i}].",
+        "Место рождения {n}: {v} [{i}].",
+    ),
+    (
+        "Date of Birth",
+        &["When is {n}'s birthday?", "What is {n}'s date of birth?", "When was {n} born?"],
+        &["Когда день рождения у {n}?", "Какая дата рождения у {n}?"],
+        "{n}'s birthday is {v} [{i}].",
+        "День рождения {n}: {v} [{i}].",
+    ),
+    (
+        "Height",
+        &["How tall is {n}?", "What is {n}'s height?"],
+        &["Какой рост у {n}?", "Сколько ростом {n}?"],
+        "{n} is {v} tall [{i}].",
+        "Рост {n}: {v} [{i}].",
+    ),
+    (
+        "Combat Experience",
+        &["How much combat experience does {n} have?", "How long has {n} been fighting?"],
+        &["Какой боевой опыт у {n}?", "Сколько лет боевого опыта у {n}?"],
+        "{n} has {v} of combat experience [{i}].",
+        "Боевой опыт {n}: {v} [{i}].",
+    ),
+    (
+        "Gender",
+        &["What is {n}'s gender?", "Is {n} male or female?"],
+        &["Какой пол у {n}?"],
+        "{n}'s gender is {v} [{i}].",
+        "Пол {n}: {v} [{i}].",
+    ),
+];
+
+const CLASS_EN: &[&str] = &["What class is {n}?", "What is {n}'s operator class?", "Which class does {n} belong to?"];
+const CLASS_RU: &[&str] = &["Какой класс у {n}?", "К какому классу относится {n}?"];
+const SUMMARY_EN: &[&str] = &["What happens in {s}?", "What is {s} about?", "Summarize {s}."];
+const SUMMARY_RU: &[&str] = &["Что происходит в {s}?", "О чём сцена {s}?", "Кратко перескажи {s}."];
+const WHO_EN: &[&str] = &["Who says \"{q}\"?", "Who said: \"{q}\"", "In {s}, who says \"{q}\"?"];
+const WHO_RU: &[&str] = &["Кто говорит «{q}»?", "Чья это реплика: «{q}»?", "Кто в сцене {s} говорит «{q}»?"];
+
+fn fill(t: &str, pairs: &[(&str, &str)]) -> String {
+    pairs.iter().fold(t.to_string(), |acc, (k, v)| acc.replace(k, v))
+}
+
+fn pick<'a>(rng: &mut Rng, xs: &'a [&'a str]) -> &'a str {
+    xs[rng.gen_range(xs.len())]
+}
+
+// ---------------------------------------------------------------------------
+// генерация
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct QaConfig {
+    pub n_sources: usize,
+    pub source_words: usize,
+    /// Доля примеров без нужного источника.
+    pub negative_rate: f32,
+    /// Сколько вопросов «кто говорит» брать из одной сцены.
+    pub quotes_per_scene: usize,
+    pub langs: Vec<&'static str>,
+    pub chunk: ChunkConfig,
+}
+
+impl Default for QaConfig {
+    fn default() -> Self {
+        QaConfig {
+            n_sources: 3,
+            source_words: 45,
+            negative_rate: 0.15,
+            quotes_per_scene: 2,
+            langs: vec!["en", "ru"],
+            chunk: ChunkConfig::default(),
+        }
+    }
+}
+
+/// Черновик примера: вопрос на английском нужен для сжатия источников
+/// (поиск и сжатие работают по английским словам), вопрос на нужном языке — для модели.
+struct Draft {
+    kind: String,
+    lang: &'static str,
+    entity: String,
+    query_en: String,
+    question: String,
+    answer: String,
+    gold_chunk: String,
+    /// Что обязано остаться в сжатом нужном источнике (значение поля, реплика...).
+    must_contain: String,
+    /// Откуда брать отвлекающие источники.
+    pool: Pool,
+}
+
+#[derive(Clone, Copy)]
+enum Pool {
+    Operators,
+    Summaries,
+    Lines,
+}
+
+pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
+    let operators: Vec<Operator> =
+        docs.iter().filter(|d| d.kind == "operator_file").filter_map(|d| parse_operator(d, &cfg.chunk)).collect();
+    let scenes: Vec<Scene> = docs.iter().filter(|d| d.kind == "story").map(|d| parse_scene(d, &cfg.chunk)).collect();
+
+    // пулы отвлекающих источников: (сущность, фрагмент)
+    let op_pool: Vec<(&str, &str)> = operators.iter().map(|o| (o.name.as_str(), o.chunk.as_str())).collect();
+    let sum_pool: Vec<(&str, &str)> = scenes
+        .iter()
+        .filter(|s| s.summary.is_some())
+        .filter_map(|s| s.chunks.first().map(|c| (s.title.as_str(), c.as_str())))
+        .collect();
+    let line_pool: Vec<(&str, &str)> =
+        scenes.iter().flat_map(|s| s.chunks.iter().map(move |c| (s.title.as_str(), c.as_str()))).collect();
+
+    let mut drafts = Vec::new();
+    for op in &operators {
+        let n = op.name.as_str();
+        let mut facts: Vec<(&str, &[&str], &[&str], String, String, String)> = Vec::new();
+        for (field, en_q, ru_q, en_a, ru_a) in FIELD_TEMPLATES {
+            if let Some((_, v)) = op.fields.iter().find(|(k, _)| k == field) {
+                let en = fill(en_a, &[("{n}", n), ("{v}", v)]);
+                let ru = fill(ru_a, &[("{n}", n), ("{v}", &russian_value(v))]);
+                facts.push((field, en_q, ru_q, en, ru, format!("[{field}] {v}")));
+            }
+        }
+        if let Some(c) = &op.class {
+            let (en, ru) = (format!("{n} is a {c} [{{i}}]."), format!("Класс {n}: {c} [{{i}}]."));
+            facts.push(("Class", CLASS_EN, CLASS_RU, en, ru, format!("({c}")));
+        }
+        for (field, en_q, ru_q, en_a, ru_a, must) in facts {
+            let query_en = fill(pick(rng, en_q), &[("{n}", n)]);
+            for &lang in &cfg.langs {
+                let (question, answer) = match lang {
+                    "ru" => (fill(pick(rng, ru_q), &[("{n}", n)]), ru_a.clone()),
+                    _ => (fill(pick(rng, en_q), &[("{n}", n)]), en_a.clone()),
+                };
+                drafts.push(Draft {
+                    kind: format!("field:{}", field.to_lowercase().replace(' ', "_")),
+                    lang,
+                    entity: op.name.clone(),
+                    query_en: query_en.clone(),
+                    question,
+                    answer,
+                    gold_chunk: op.chunk.clone(),
+                    must_contain: must.clone(),
+                    pool: Pool::Operators,
+                });
+            }
+        }
+    }
+
+    for sc in &scenes {
+        let s = sc.short.as_str();
+        if let (Some(summary), Some(first)) = (&sc.summary, sc.chunks.first()) {
+            let query_en = fill(pick(rng, SUMMARY_EN), &[("{s}", s)]);
+            for &lang in &cfg.langs {
+                let (question, answer) = match lang {
+                    "ru" => (fill(pick(rng, SUMMARY_RU), &[("{s}", s)]), format!("Кратко: {summary} [{{i}}]")),
+                    _ => (fill(pick(rng, SUMMARY_EN), &[("{s}", s)]), format!("{summary} [{{i}}]")),
+                };
+                drafts.push(Draft {
+                    kind: "summary".into(),
+                    lang,
+                    entity: sc.title.clone(),
+                    query_en: query_en.clone(),
+                    question,
+                    answer,
+                    gold_chunk: first.clone(),
+                    must_contain: summary.clone(),
+                    pool: Pool::Summaries,
+                });
+            }
+        }
+
+        // реплики средней длины с понятным говорящим
+        let mut quotes: Vec<(&str, &str, &str)> = Vec::new(); // (говорящий, текст, фрагмент)
+        for chunk in &sc.chunks {
+            for line in chunk.lines().skip(1) {
+                if let Some((who, text)) = dialogue(line) {
+                    let w = text.split_whitespace().count();
+                    if (6..=20).contains(&w) && who != "Doctor" && !who.contains('?') {
+                        quotes.push((who, text, chunk));
+                    }
+                }
+            }
+        }
+        for _ in 0..cfg.quotes_per_scene.min(quotes.len()) {
+            let (who, text, chunk) = quotes.swap_remove(rng.gen_range(quotes.len()));
+            let query_en = fill(WHO_EN[0], &[("{q}", text)]);
+            for &lang in &cfg.langs {
+                let (question, answer) = match lang {
+                    "ru" => (fill(pick(rng, WHO_RU), &[("{q}", text), ("{s}", s)]), format!("Это говорит {who} [{{i}}].")),
+                    _ => (fill(pick(rng, WHO_EN), &[("{q}", text), ("{s}", s)]), format!("{who} says this [{{i}}].")),
+                };
+                drafts.push(Draft {
+                    kind: "who_said".into(),
+                    lang,
+                    entity: sc.title.clone(),
+                    query_en: query_en.clone(),
+                    question,
+                    answer,
+                    gold_chunk: chunk.to_string(),
+                    must_contain: format!("{who}: {text}"),
+                    pool: Pool::Lines,
+                });
+            }
+        }
+    }
+
+    let n_drafts = drafts.len();
+    let mut dropped: std::collections::BTreeMap<String, usize> = Default::default();
+    let examples: Vec<QaExample> = drafts
+        .into_iter()
+        .filter_map(|d| {
+            let kind = d.kind.clone();
+            let pool = match d.pool {
+                Pool::Operators => &op_pool,
+                Pool::Summaries => &sum_pool,
+                Pool::Lines => &line_pool,
+            };
+            let ex = assemble(d, pool, cfg, rng);
+            if ex.is_none() {
+                *dropped.entry(kind).or_default() += 1;
+            }
+            ex
+        })
+        .collect();
+    if !dropped.is_empty() {
+        eprintln!("qa: dropped {} of {n_drafts} drafts whose answer did not survive compression: {dropped:?}", n_drafts - examples.len());
+    }
+    examples
+}
+
+/// Значения досье для русского ответа: пол переводим, остальное оставляем как в игре.
+fn russian_value(v: &str) -> String {
+    match v {
+        "Female" => "женский".into(),
+        "Male" => "мужской".into(),
+        _ => v.into(),
+    }
+}
+
+/// Собирает пример. `None`, если после сжатия в нужном источнике не осталось ответа:
+/// такой пример учил бы модель выдумывать.
+fn assemble(d: Draft, pool: &[(&str, &str)], cfg: &QaConfig, rng: &mut Rng) -> Option<QaExample> {
+    let negative = rng.next_f32() < cfg.negative_rate;
+    let n_distract = if negative { cfg.n_sources } else { cfg.n_sources - 1 };
+
+    // отвлекающие источники — о других сущностях (и не тот же фрагмент)
+    let mut distract: Vec<&str> = Vec::new();
+    let mut tries = 0;
+    while distract.len() < n_distract && tries < 100 {
+        tries += 1;
+        let (entity, chunk) = pool[rng.gen_range(pool.len())];
+        if entity != d.entity && chunk != d.gold_chunk && !distract.contains(&chunk) {
+            distract.push(chunk);
+        }
+    }
+    let mut sources: Vec<String> = distract.iter().map(|c| compress(&d.query_en, c, cfg.source_words)).collect();
+
+    let (gold, answer) = if negative {
+        let no = if d.lang == "ru" { NO_ANSWER_RU } else { NO_ANSWER_EN };
+        (0, no.to_string())
+    } else {
+        let gold_src = compress(&d.query_en, &d.gold_chunk, cfg.source_words);
+        if !gold_src.contains(&d.must_contain) {
+            return None;
+        }
+        let pos = rng.gen_range(sources.len() + 1);
+        sources.insert(pos, gold_src);
+        (pos + 1, d.answer.replace("{i}", &(pos + 1).to_string()))
+    };
+    Some(QaExample { kind: d.kind, lang: d.lang, entity: d.entity, sources, question: d.question, answer, gold })
+}
+
+/// Делит по сущностям: все вопросы об одном персонаже или сцене попадают в одну часть.
+/// Так оценка проверяет умение читать источники, а не память о конкретных ответах.
+pub fn is_eval(entity: &str, every: u64) -> bool {
+    // FNV-1a: стабильный хэш, не зависящий от версии Rust
+    let h = entity.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    h % every == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op_doc(name: &str, race: &str) -> Doc {
+        Doc {
+            title: format!("Operator file: {name}"),
+            kind: "operator_file".into(),
+            body: format!(
+                "Operator file: {name} (Caster, rhodes)\nKeep going.\n\n[Basic Info]\n[Code Name] {name}\n[Gender] Female\n\
+                 [Race] {race}\n[Height] 150cm\n[Infection Status]\nInfected.\n\n[Physical Exam]\n[Mobility] Standard\n\
+                 [Originium Arts Assimilation]■■"
+            ),
+        }
+    }
+
+    fn scene_doc(title: &str) -> Doc {
+        Doc {
+            title: format!("Group — {title}"),
+            kind: "story".into(),
+            body: format!(
+                "Group — {title}\n\nThe city falls and everyone must choose a side before the night is over.\n\n\
+                 Amiya: We need to move before the guards arrive at the gate.\nKal'tsit: Stay close and keep your weapons ready at all times."
+            ),
+        }
+    }
+
+    #[test]
+    fn parses_operator_fields() {
+        let op = parse_operator(&op_doc("Amiya", "Cautus/Chimera"), &ChunkConfig::default()).unwrap();
+        assert_eq!(op.class.as_deref(), Some("Caster"));
+        let get = |k: &str| op.fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Race"), Some("Cautus/Chimera"));
+        assert_eq!(get("Height"), Some("150cm"));
+        assert_eq!(get("Infection Status"), Some("Infected."));
+        // раздел медосмотра и «■■» в поля не попадают
+        assert_eq!(get("Mobility"), None);
+    }
+
+    #[test]
+    fn compress_keeps_heading_and_relevant_lines() {
+        let chunk = "Operator file: Amiya (Caster)\n[Code Name] Amiya\n[Gender] Female\n[Race] Cautus/Chimera\n[Height] 142cm";
+        // бюджет 5 слов: две совпавшие строки (3 + 2 слова), остальное не влезает
+        let c = compress("What is Amiya's race?", chunk, 5);
+        assert_eq!(c, "Operator file: Amiya (Caster)\n[Code Name] Amiya\n[Race] Cautus/Chimera");
+    }
+
+    #[test]
+    fn compress_understands_synonyms() {
+        let chunk = "Op: X\nA very long description line that takes almost the whole budget here\n[Gender] Female\n[Height] 150cm";
+        assert!(compress("How tall is X?", chunk, 3).contains("[Height] 150cm"));
+    }
+
+    #[test]
+    fn examples_cite_the_right_source() {
+        let docs = vec![
+            op_doc("Amiya", "Cautus/Chimera"),
+            op_doc("Exusiai", "Sankta"),
+            op_doc("Texas", "Vouivre"),
+            op_doc("Lappland", "Lupo"),
+            scene_doc("1-1 First Step"),
+            scene_doc("1-2 Second Step"),
+            scene_doc("1-3 Third Step"),
+            scene_doc("1-4 Fourth Step"),
+        ];
+        let cfg = QaConfig { negative_rate: 0.3, ..QaConfig::default() };
+        let ex = generate(&docs, &cfg, &mut Rng::new(1));
+        assert!(ex.iter().any(|e| e.kind == "field:race"));
+        assert!(ex.iter().any(|e| e.kind == "summary"));
+        assert!(ex.iter().any(|e| e.kind == "who_said"));
+        assert!(ex.iter().any(|e| e.gold == 0) && ex.iter().any(|e| e.gold > 0));
+
+        for e in &ex {
+            assert_eq!(e.sources.len(), 3, "{e:?}");
+            if e.gold == 0 {
+                assert!(e.answer == NO_ANSWER_EN || e.answer == NO_ANSWER_RU);
+                // среди источников нет ничего о спрашиваемой сущности
+                assert!(e.sources.iter().all(|s| !s.lines().next().unwrap().contains(e.entity.as_str())), "{e:?}");
+            } else {
+                assert!(e.answer.contains(&format!("[{}]", e.gold)), "{e:?}");
+                assert!(e.sources[e.gold - 1].lines().next().unwrap().contains(e.entity.split(" — ").next().unwrap()));
+            }
+        }
+        let race = ex.iter().find(|e| e.kind == "field:race" && e.gold > 0 && e.lang == "en").unwrap();
+        let value = race.answer.split(" is ").nth(1).unwrap().split(" [").next().unwrap();
+        assert!(race.sources[race.gold - 1].contains(value), "{race:?}");
+    }
+
+    #[test]
+    fn split_is_stable_and_by_entity() {
+        assert_eq!(is_eval("Amiya", 20), is_eval("Amiya", 20));
+        let n = (0..1000).filter(|i| is_eval(&format!("entity {i}"), 20)).count();
+        assert!((25..80).contains(&n), "{n} of 1000 in eval");
+    }
+}

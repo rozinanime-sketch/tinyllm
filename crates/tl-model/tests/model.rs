@@ -1,0 +1,198 @@
+use tl_model::{causal_mask, Config, Model};
+use tl_nn::{AdamW, AdamWConfig, Module};
+use tl_tensor::{Rng, Tensor};
+
+/// Совсем маленькая модель: быстрые тесты даже в debug-сборке.
+fn tiny() -> Config {
+    Config {
+        vocab_size: 11,
+        d_model: 8,
+        n_layers: 2,
+        n_heads: 2,
+        d_ff: 12,
+        max_seq_len: 6,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+    }
+}
+
+#[test]
+fn parameter_count_matches_formula() {
+    let cfg = Config::small(4096);
+    let model = Model::new(cfg.clone(), &mut Rng::new(0));
+    let (v, d, f, l) = (cfg.vocab_size, cfg.d_model, cfg.d_ff, cfg.n_layers);
+    let per_block = 4 * d * d + 3 * d * f + 2 * d;
+    assert_eq!(model.num_params(), v * d + l * per_block + d);
+    assert_eq!(cfg.num_params(), model.num_params());
+    println!("small(4096): {} parameters", model.num_params());
+    assert!((4_000_000..4_500_000).contains(&model.num_params()));
+}
+
+#[test]
+fn forward_shape_and_initial_loss() {
+    let cfg = Config::debug(256);
+    let model = Model::new(cfg.clone(), &mut Rng::new(1));
+    let mut rng = Rng::new(2);
+    let ids: Vec<usize> = (0..2 * 16).map(|_| rng.gen_range(256)).collect();
+    assert_eq!(model.forward(&ids, 2).shape(), &[2, 16, 256]);
+
+    // до обучения модель почти равномерно «не знает» ничего: loss ≈ ln(V)
+    let targets: Vec<usize> = (0..ids.len()).map(|_| rng.gen_range(256)).collect();
+    let loss = model.loss(&ids, &targets, 2).item();
+    let expected = (256f32).ln();
+    assert!((loss - expected).abs() < 0.1, "initial loss {loss}, expected ≈ {expected}");
+}
+
+#[test]
+fn mask_hides_the_future() {
+    let m = causal_mask(3).to_vec();
+    let inf = f32::NEG_INFINITY;
+    assert_eq!(m, vec![0.0, inf, inf, 0.0, 0.0, inf, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn model_is_causal() {
+    // замена токена на позиции 3 не должна менять логиты на позициях 0..3
+    let model = Model::new(tiny(), &mut Rng::new(3));
+    let v = model.cfg.vocab_size;
+    let a = model.forward(&[1, 2, 3, 4, 5, 6], 1).to_vec();
+    let b = model.forward(&[1, 2, 3, 9, 5, 6], 1).to_vec();
+    assert_eq!(&a[..3 * v], &b[..3 * v], "past positions changed");
+    assert_ne!(&a[3 * v..], &b[3 * v..], "the changed position must matter");
+}
+
+#[test]
+fn batch_items_are_independent() {
+    let model = Model::new(tiny(), &mut Rng::new(4));
+    let single = model.forward(&[1, 2, 3, 4], 1).to_vec();
+    let batched = model.forward(&[1, 2, 3, 4, 7, 7, 7, 7], 2).to_vec();
+    for (x, y) in single.iter().zip(&batched[..single.len()]) {
+        assert!((x - y).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn whole_model_gradcheck() {
+    let model = Model::new(tiny(), &mut Rng::new(5));
+    // при стандартной инициализации 0.02 градиенты слишком малы для численных разностей во f32
+    let mut rng = Rng::new(6);
+    for p in model.parameters() {
+        if p.ndim() >= 2 {
+            p.set_data(Tensor::randn(p.shape(), 0.4, &mut rng).to_vec());
+        }
+    }
+    let ids = [1, 4, 2, 8, 5, 7, 0, 3];
+    let targets = [4, 2, 8, 5, 7, 0, 3, 10];
+    let loss_fn = || model.loss(&ids, &targets, 2);
+
+    let params = model.named_parameters();
+    for (_, p) in &params {
+        p.zero_grad();
+    }
+    loss_fn().backward();
+
+    let eps = 1e-2f32;
+    for (name, p) in &params {
+        let analytic = p.grad().unwrap_or_else(|| panic!("{name}: no grad"));
+        let base = p.to_vec();
+        for i in 0..base.len() {
+            let mut d = base.clone();
+            d[i] = base[i] + eps;
+            p.set_data(d.clone());
+            let lp = loss_fn().item();
+            d[i] = base[i] - eps;
+            p.set_data(d);
+            let lm = loss_fn().item();
+            p.set_data(base.clone());
+            let numeric = (lp - lm) / (2.0 * eps);
+            let tol = 2e-2 * (1.0 + numeric.abs());
+            assert!(
+                (analytic[i] - numeric).abs() <= tol,
+                "{name}[{i}]: analytic {} vs numeric {numeric}",
+                analytic[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn memorizes_a_sequence_and_generates_it() {
+    let cfg = Config { d_model: 16, n_heads: 2, d_ff: 32, max_seq_len: 8, ..tiny() };
+    let model = Model::new(cfg, &mut Rng::new(7));
+    let seq = [3usize, 1, 4, 1, 5, 9, 2, 6, 5];
+    let (ids, targets) = (&seq[..8], &seq[1..]);
+
+    let cfg = AdamWConfig { lr: 1e-2, weight_decay: 0.0, ..AdamWConfig::default() };
+    let mut opt = AdamW::new(model.parameters(), cfg);
+    let mut loss = f32::MAX;
+    for _ in 0..300 {
+        let l = model.loss(ids, targets, 1);
+        opt.zero_grad();
+        l.backward();
+        opt.step();
+        loss = l.item();
+    }
+    assert!(loss < 0.05, "loss after training: {loss}");
+
+    // жадная генерация с первого токена воспроизводит заученное
+    let mut out = vec![seq[0]];
+    while out.len() < seq.len() {
+        let logits = model.next_token_logits(&out);
+        let next = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap();
+        out.push(next);
+    }
+    assert_eq!(out, seq);
+}
+
+#[test]
+fn save_and_load_roundtrip() {
+    let model = Model::new(tiny(), &mut Rng::new(8));
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("roundtrip.tlm");
+    model.save(&path).unwrap();
+    let loaded = Model::load(&path).unwrap();
+    assert_eq!(loaded.cfg, model.cfg);
+    assert_eq!(Model::read_config(&path).unwrap(), model.cfg);
+    let ids = [1, 2, 3, 4];
+    assert_eq!(loaded.forward(&ids, 1).to_vec(), model.forward(&ids, 1).to_vec());
+
+    std::fs::write(&path, b"not a model").unwrap();
+    assert!(Model::load(&path).is_err());
+}
+
+#[test]
+fn kv_cache_matches_full_forward() {
+    let model = Model::new(tiny(), &mut Rng::new(9));
+    for p in model.parameters() {
+        // крупнее стандартных весов, чтобы расхождение было заметно, если оно есть
+        p.set_data(Tensor::randn(p.shape(), 0.3, &mut Rng::new(p.numel() as u64)).to_vec());
+    }
+    let ids = [3, 1, 4, 1, 5, 9];
+    // кормим кусками разной длины: 3, затем 2, затем 1
+    let mut cache = tl_model::KvCache::new(&model.cfg);
+    let mut fed = 0;
+    for chunk in [&ids[..3], &ids[3..5], &ids[5..]] {
+        let cached = model.forward_cached(chunk, &mut cache);
+        fed += chunk.len();
+        let full = model.next_token_logits(&ids[..fed]);
+        for (a, b) in cached.iter().zip(&full) {
+            assert!((a - b).abs() < 1e-4, "after {fed} tokens: {a} vs {b}");
+        }
+    }
+    assert_eq!(cache.len(), 6);
+}
+
+#[test]
+fn session_survives_context_overflow() {
+    let model = Model::new(tiny(), &mut Rng::new(10)); // max_seq_len = 6
+    let mut s = tl_model::Session::new(&model);
+    let mut logits = s.feed(&[1, 2, 3]);
+    for t in 0..10 {
+        logits = s.feed(&[t % 11]);
+    }
+    assert_eq!(s.tokens().len(), 13);
+    // окно 6: кэш перестраивается по последним 3/4 окна (4 токена) на 7-м, 10-м и 13-м токене,
+    // так что последние логиты — ровно свежий проход по последним 4 токенам
+    let window = &s.tokens()[s.tokens().len() - 4..];
+    let mut cache = tl_model::KvCache::new(&model.cfg);
+    assert_eq!(logits, model.forward_cached(window, &mut cache));
+}

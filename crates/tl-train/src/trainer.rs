@@ -1,0 +1,191 @@
+//! Цикл обучения: батчи, AdamW, расписание lr, оценка на val, примеры текста, чекпоинты.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use tl_model::Model;
+use tl_nn::{clip_grad_norm, cosine_lr, AdamW, AdamWConfig, Module};
+use tl_tensor::Rng;
+use tl_tokenizer::Tokenizer;
+
+use crate::data::Batches;
+use crate::sample::{generate, Sampler};
+use crate::Result;
+
+#[derive(Clone, Debug)]
+pub struct TrainConfig {
+    pub steps: usize,
+    pub batch: usize,
+    /// Сколько батчей складывать в один шаг оптимизатора (эффективный батч = batch · accum).
+    pub accum: usize,
+    pub lr: f32,
+    pub min_lr: f32,
+    pub warmup: usize,
+    pub weight_decay: f32,
+    /// Максимальная норма градиента (0 — без отсечения).
+    pub clip: f32,
+    pub log_every: usize,
+    /// Как часто считать val loss, показывать пример текста и сохранять веса.
+    pub eval_every: usize,
+    pub eval_batches: usize,
+    pub sample_prompt: String,
+    pub sample_tokens: usize,
+    pub out_dir: PathBuf,
+    pub seed: u64,
+}
+
+impl Default for TrainConfig {
+    fn default() -> Self {
+        TrainConfig {
+            steps: 2000,
+            batch: 16,
+            accum: 1,
+            lr: 1e-3,
+            min_lr: 1e-4,
+            warmup: 100,
+            weight_decay: 0.1,
+            clip: 1.0,
+            log_every: 10,
+            eval_every: 200,
+            eval_batches: 20,
+            sample_prompt: "Amiya:".into(),
+            sample_tokens: 60,
+            out_dir: PathBuf::from("data/models/run"),
+            seed: 1,
+        }
+    }
+}
+
+/// Средний loss на `n` батчах val. Батчи всегда одни и те же, чтобы оценки были сравнимы между собой.
+pub fn evaluate(model: &Model, data: &dyn Batches, batch: usize, n: usize) -> f32 {
+    let mut rng = Rng::new(0xE7A1);
+    let mut total = 0.0;
+    for _ in 0..n {
+        let b = data.sample(batch, &mut rng);
+        total += tl_tensor::no_grad(|| model.loss(&b.ids, &b.targets, b.batch).item());
+    }
+    total / n as f32
+}
+
+/// Обучает `model` на месте. Возвращает лучший val loss.
+/// `on_eval` вызывается при каждой оценке и может вернуть строки для лога (метрики SFT и т. п.).
+pub fn train(
+    model: &Model,
+    tok: &Tokenizer,
+    train_data: &dyn Batches,
+    val_data: &dyn Batches,
+    cfg: &TrainConfig,
+    on_eval: &mut dyn FnMut(&Model) -> String,
+) -> Result<f32> {
+    fs::create_dir_all(&cfg.out_dir)?;
+    let mut log = File::create(cfg.out_dir.join("log.csv"))?;
+    writeln!(log, "step,lr,train_loss,val_loss,grad_norm,tokens_per_s")?;
+
+    let opt_cfg = AdamWConfig { lr: cfg.lr, weight_decay: cfg.weight_decay, ..AdamWConfig::default() };
+    let mut opt = AdamW::new(model.parameters(), opt_cfg);
+    let mut rng = Rng::new(cfg.seed);
+    let mut sample_rng = Rng::new(cfg.seed ^ 0x5A);
+    let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
+
+    println!(
+        "model: {} params | data: {} train / {} val | batch {} × accum {} | {} steps",
+        model.num_params(),
+        train_data.describe(),
+        val_data.describe(),
+        cfg.batch,
+        cfg.accum,
+        cfg.steps
+    );
+
+    let started = Instant::now();
+    let mut window_start = Instant::now();
+    let mut window_loss = 0.0f32;
+    let mut window_steps = 0usize;
+    let mut window_tokens = 0usize;
+    let mut best_val = f32::INFINITY;
+
+    for step in 0..cfg.steps {
+        let lr = cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr);
+        opt.set_lr(lr);
+        opt.zero_grad();
+
+        // градиенты нескольких батчей складываются сами: accum_grad их суммирует
+        let mut step_loss = 0.0;
+        for _ in 0..cfg.accum {
+            let b = train_data.sample(cfg.batch, &mut rng);
+            window_tokens += b.ids.len();
+            let loss = model.loss(&b.ids, &b.targets, b.batch).mul_scalar(1.0 / cfg.accum as f32);
+            loss.backward();
+            step_loss += loss.item();
+        }
+        let grad_norm = if cfg.clip > 0.0 { clip_grad_norm(opt.params(), cfg.clip) } else { 0.0 };
+        opt.step();
+
+        window_loss += step_loss;
+        window_steps += 1;
+        let done = step + 1;
+        let is_last = done == cfg.steps;
+
+        if done % cfg.log_every == 0 || is_last {
+            let secs = window_start.elapsed().as_secs_f32();
+            let tps = window_tokens as f32 / secs;
+            let avg = window_loss / window_steps as f32;
+            let eta = started.elapsed().as_secs_f32() / done as f32 * (cfg.steps - done) as f32;
+            println!(
+                "step {done:>6}/{} | loss {avg:.4} | lr {lr:.2e} | grad {grad_norm:.2} | {tps:.0} tok/s | ETA {}",
+                cfg.steps,
+                fmt_duration(eta)
+            );
+            writeln!(log, "{done},{lr},{avg},,{grad_norm},{tps}")?;
+            window_start = Instant::now();
+            window_loss = 0.0;
+            window_steps = 0;
+            window_tokens = 0;
+        }
+
+        if done % cfg.eval_every == 0 || is_last {
+            let t0 = Instant::now();
+            let val = evaluate(model, val_data, cfg.batch, cfg.eval_batches);
+            model.save(cfg.out_dir.join("last.tlm"))?;
+            let improved = val < best_val;
+            if improved {
+                best_val = val;
+                model.save(cfg.out_dir.join("best.tlm"))?;
+            }
+            writeln!(log, "{done},{lr},,{val},,")?;
+            log.flush()?;
+            println!(
+                "──── eval step {done}: val loss {val:.4} (perplexity {:.1}){}",
+                val.exp(),
+                if improved { ", saved best.tlm" } else { "" }
+            );
+
+            if cfg.sample_tokens > 0 {
+                let prompt: Vec<usize> = tok.encode(&cfg.sample_prompt).into_iter().map(|t| t as usize).collect();
+                let out = generate(model, &prompt, cfg.sample_tokens, &Sampler::default(), eot, &mut sample_rng, |_| {});
+                let text: Vec<u32> = prompt.iter().chain(&out).map(|&t| t as u32).collect();
+                println!("──── sample: {}", tok.decode(&text).replace('\n', "\n             "));
+            }
+            let extra = on_eval(model);
+            if !extra.is_empty() {
+                println!("──── {}", extra.trim_end().replace('\n', "\n     "));
+            }
+            println!("──── eval took {:.1}s", t0.elapsed().as_secs_f32());
+            // время оценки не должно портить подсчёт скорости обучения
+            window_start = Instant::now();
+        }
+    }
+    println!("done in {}, best val loss {best_val:.4}", fmt_duration(started.elapsed().as_secs_f32()));
+    Ok(best_val)
+}
+
+fn fmt_duration(secs: f32) -> String {
+    let s = secs.max(0.0) as u64;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}

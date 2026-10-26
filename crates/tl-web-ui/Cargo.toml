@@ -1,0 +1,22 @@
+[package]
+name = "tl-web-ui"
+version = "0.1.0"
+edition = "2021"
+
+# Страница tinyllm: Leptos, собирается в WebAssembly через trunk (`trunk build --release`).
+# Вне общего workspace: собирается под wasm32, а не под процессор машины.
+
+[dependencies]
+tl-web-api = { path = "../tl-web-api" }
+leptos = { version = "0.7", features = ["csr"] }
+gloo-net = { version = "0.6", features = ["http", "json", "eventsource"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

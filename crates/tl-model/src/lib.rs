@@ -1,0 +1,406 @@
+//! tl-model: мини-Llama — декодер-трансформер в духе современных открытых моделей.
+//!
+//! ```text
+//! ids [B, T]
+//!   → tok_emb                                   [B, T, D]
+//!   → N × Block:
+//!        x = x + Attention(RMSNorm(x))          causal, RoPE на q и k
+//!        x = x + SwiGLU(RMSNorm(x))
+//!   → RMSNorm → x · tok_embᵀ                    [B, T, V]  (веса эмбеддингов общие с выходом)
+//! ```
+//!
+//! Смещений (bias) нет нигде, позиции кодируются только через RoPE.
+
+mod checkpoint;
+
+use tl_nn::{Embedding, Linear, Module, RMSNorm, Rope, SwiGLU};
+use tl_tensor::{Rng, Tensor};
+
+pub use checkpoint::CheckpointError;
+
+const INIT_STD: f32 = 0.02;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub vocab_size: usize,
+    /// Размер вектора токена (D).
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    /// Скрытый размер SwiGLU.
+    pub d_ff: usize,
+    /// Максимальная длина контекста в токенах.
+    pub max_seq_len: usize,
+    pub rope_base: f32,
+    pub norm_eps: f32,
+}
+
+impl Config {
+    /// ~0.5M параметров при словаре 1024: для отладки, учится за минуты.
+    pub fn debug(vocab_size: usize) -> Config {
+        Config {
+            vocab_size,
+            d_model: 128,
+            n_layers: 2,
+            n_heads: 4,
+            d_ff: 352,
+            max_seq_len: 64,
+            rope_base: 10000.0,
+            norm_eps: 1e-5,
+        }
+    }
+
+    /// ~4.3M параметров при словаре 4096: основная модель для CPU.
+    pub fn small(vocab_size: usize) -> Config {
+        Config {
+            vocab_size,
+            d_model: 256,
+            n_layers: 4,
+            n_heads: 4,
+            // ≈ 8/3 · D, округлено до кратного 32: столько же параметров, сколько у обычного MLP 4D
+            d_ff: 704,
+            max_seq_len: 256,
+            rope_base: 10000.0,
+            norm_eps: 1e-5,
+        }
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.d_model / self.n_heads
+    }
+
+    /// Число параметров модели с этим конфигом (без её создания).
+    pub fn num_params(&self) -> usize {
+        let (v, d, f) = (self.vocab_size, self.d_model, self.d_ff);
+        let per_block = 4 * d * d + 3 * d * f + 2 * d;
+        v * d + self.n_layers * per_block + d
+    }
+
+    pub fn validate(&self) {
+        assert!(self.vocab_size > 0 && self.n_layers > 0, "empty model config: {self:?}");
+        assert!(
+            self.d_model % self.n_heads == 0,
+            "d_model {} is not divisible by n_heads {}",
+            self.d_model,
+            self.n_heads
+        );
+        assert!(self.head_dim() % 2 == 0, "head_dim must be even for RoPE");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// внимание
+// ---------------------------------------------------------------------------
+
+pub struct Attention {
+    pub wq: Linear,
+    pub wk: Linear,
+    pub wv: Linear,
+    pub wo: Linear,
+    n_heads: usize,
+}
+
+impl Attention {
+    fn new(cfg: &Config, out_std: f32, rng: &mut Rng) -> Attention {
+        let d = cfg.d_model;
+        let lin = |std: f32, rng: &mut Rng| Linear::with_init(d, d, false, std, rng);
+        Attention {
+            wq: lin(INIT_STD, rng),
+            wk: lin(INIT_STD, rng),
+            wv: lin(INIT_STD, rng),
+            wo: lin(out_std, rng),
+            n_heads: cfg.n_heads,
+        }
+    }
+
+    /// x [B, T, D] -> [B, T, D]. `mask` — [T, T] с -inf над диагональю.
+    fn forward(&self, x: &Tensor, rope: &Rope, mask: &Tensor) -> Tensor {
+        let (b, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2]);
+        let (h, dh) = (self.n_heads, d / self.n_heads);
+        // [B, T, D] -> [B, T, H, Dh] -> [B, H, T, Dh]: каждая голова смотрит на свою часть вектора
+        let heads = |y: Tensor| y.reshape(&[b, t, h, dh]).permute(&[0, 2, 1, 3]);
+        let q = rope.apply(&heads(self.wq.forward(x)), 0);
+        let k = rope.apply(&heads(self.wk.forward(x)), 0);
+        let v = heads(self.wv.forward(x));
+
+        // [B, H, T, T]: насколько токен i «смотрит» на токен j; будущее закрыто маской
+        let scores = &q.matmul(&k.transpose()).mul_scalar(1.0 / (dh as f32).sqrt()) + mask;
+        let out = scores.softmax().matmul(&v); // [B, H, T, Dh]
+        let merged = out.permute(&[0, 2, 1, 3]).reshape(&[b, t, d]);
+        self.wo.forward(&merged)
+    }
+
+    /// То же для генерации: x [1, t, D] — только новые токены. Их ключи и значения
+    /// дописываются в `cache`, а запросы смотрят на все ключи кэша.
+    fn forward_cached(&self, x: &Tensor, rope: &Rope, cache: &mut LayerCache) -> Tensor {
+        let (t, d) = (x.shape()[1], x.shape()[2]);
+        let (h, dh) = (self.n_heads, d / self.n_heads);
+        let start = cache.len;
+        let heads = |y: Tensor| y.reshape(&[1, t, h, dh]).permute(&[0, 2, 1, 3]);
+        let q = rope.apply(&heads(self.wq.forward(x)), start);
+        let k = rope.apply(&heads(self.wk.forward(x)), start);
+        let v = heads(self.wv.forward(x));
+        cache.append(&k.data(), &v.data(), t);
+        let (keys, values) = cache.tensors();
+        let total = cache.len;
+
+        // новый токен i стоит на позиции start + i и видит ключи 0..=start + i
+        let mask: Vec<f32> = (0..t * total)
+            .map(|idx| if idx % total > start + idx / total { f32::NEG_INFINITY } else { 0.0 })
+            .collect();
+        let mask = Tensor::from_vec(mask, &[t, total]);
+        let scores = &q.matmul(&keys.transpose()).mul_scalar(1.0 / (dh as f32).sqrt()) + &mask;
+        let out = scores.softmax().matmul(&values);
+        self.wo.forward(&out.permute(&[0, 2, 1, 3]).reshape(&[1, t, d]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KV-кэш
+// ---------------------------------------------------------------------------
+
+/// Ключи и значения одного слоя для уже обработанных токенов, отдельно по головам.
+pub struct LayerCache {
+    heads: usize,
+    head_dim: usize,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    len: usize,
+}
+
+impl LayerCache {
+    /// `k`, `v` — данные формы [1, H, t, Dh].
+    fn append(&mut self, k: &[f32], v: &[f32], t: usize) {
+        let block = t * self.head_dim;
+        for h in 0..self.heads {
+            self.k[h].extend_from_slice(&k[h * block..(h + 1) * block]);
+            self.v[h].extend_from_slice(&v[h * block..(h + 1) * block]);
+        }
+        self.len += t;
+    }
+
+    /// Весь кэш как тензоры [1, H, len, Dh].
+    fn tensors(&self) -> (Tensor, Tensor) {
+        let shape = [1, self.heads, self.len, self.head_dim];
+        (Tensor::from_vec(self.k.concat(), &shape), Tensor::from_vec(self.v.concat(), &shape))
+    }
+}
+
+/// KV-кэш всей модели: генерация нового токена не пересчитывает весь контекст.
+pub struct KvCache {
+    layers: Vec<LayerCache>,
+}
+
+impl KvCache {
+    pub fn new(cfg: &Config) -> KvCache {
+        let layer = || LayerCache {
+            heads: cfg.n_heads,
+            head_dim: cfg.head_dim(),
+            k: vec![Vec::new(); cfg.n_heads],
+            v: vec![Vec::new(); cfg.n_heads],
+            len: 0,
+        };
+        KvCache { layers: (0..cfg.n_layers).map(|_| layer()).collect() }
+    }
+
+    /// Сколько токенов уже в кэше.
+    pub fn len(&self) -> usize {
+        self.layers.first().map_or(0, |l| l.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Module for Attention {
+    fn parameters(&self) -> Vec<Tensor> {
+        [&self.wq, &self.wk, &self.wv, &self.wo].iter().flat_map(|l| l.parameters()).collect()
+    }
+}
+
+/// Маска [T, T]: 0 на и под диагональю, -inf выше (токен не видит будущие токены).
+pub fn causal_mask(t: usize) -> Tensor {
+    let data = (0..t * t)
+        .map(|i| if i % t > i / t { f32::NEG_INFINITY } else { 0.0 })
+        .collect();
+    Tensor::from_vec(data, &[t, t])
+}
+
+// ---------------------------------------------------------------------------
+// блок и модель
+// ---------------------------------------------------------------------------
+
+pub struct Block {
+    pub attn_norm: RMSNorm,
+    pub attn: Attention,
+    pub ffn_norm: RMSNorm,
+    pub ffn: SwiGLU,
+}
+
+impl Block {
+    fn forward(&self, x: &Tensor, rope: &Rope, mask: &Tensor) -> Tensor {
+        let x = x + &self.attn.forward(&self.attn_norm.forward(x), rope, mask);
+        &x + &self.ffn.forward(&self.ffn_norm.forward(&x))
+    }
+
+    fn forward_cached(&self, x: &Tensor, rope: &Rope, cache: &mut LayerCache) -> Tensor {
+        let x = x + &self.attn.forward_cached(&self.attn_norm.forward(x), rope, cache);
+        &x + &self.ffn.forward(&self.ffn_norm.forward(&x))
+    }
+
+    fn named_parameters(&self, prefix: &str) -> Vec<(String, Tensor)> {
+        let p = |name: &str, t: &Tensor| (format!("{prefix}.{name}"), t.clone());
+        vec![
+            p("attn_norm.gamma", &self.attn_norm.gamma),
+            p("attn.wq", &self.attn.wq.weight),
+            p("attn.wk", &self.attn.wk.weight),
+            p("attn.wv", &self.attn.wv.weight),
+            p("attn.wo", &self.attn.wo.weight),
+            p("ffn_norm.gamma", &self.ffn_norm.gamma),
+            p("ffn.w1", &self.ffn.w1.weight),
+            p("ffn.w3", &self.ffn.w3.weight),
+            p("ffn.w2", &self.ffn.w2.weight),
+        ]
+    }
+}
+
+pub struct Model {
+    pub cfg: Config,
+    pub tok_emb: Embedding,
+    pub blocks: Vec<Block>,
+    pub norm: RMSNorm,
+    rope: Rope,
+}
+
+impl Model {
+    pub fn new(cfg: Config, rng: &mut Rng) -> Model {
+        cfg.validate();
+        // выходные проекции блоков пишут в общий residual-поток; уменьшаем их разброс,
+        // чтобы сумма вкладов 2·N слоёв не разрасталась (как в GPT-2)
+        let out_std = INIT_STD / (2.0 * cfg.n_layers as f32).sqrt();
+        let blocks = (0..cfg.n_layers)
+            .map(|_| Block {
+                attn_norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
+                attn: Attention::new(&cfg, out_std, rng),
+                ffn_norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
+                ffn: SwiGLU::new(cfg.d_model, cfg.d_ff, out_std, rng),
+            })
+            .collect();
+        Model {
+            tok_emb: Embedding::new(cfg.vocab_size, cfg.d_model, rng),
+            blocks,
+            norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
+            rope: Rope::new(cfg.head_dim(), cfg.rope_base),
+            cfg,
+        }
+    }
+
+    /// Логиты следующего токена для каждой позиции.
+    /// `ids` — `batch` последовательностей одной длины подряд; результат [B, T, V].
+    pub fn forward(&self, ids: &[usize], batch: usize) -> Tensor {
+        assert!(batch > 0 && ids.len() % batch == 0, "ids length {} is not a multiple of batch {batch}", ids.len());
+        let t = ids.len() / batch;
+        assert!(
+            t <= self.cfg.max_seq_len,
+            "sequence length {t} exceeds max_seq_len {}",
+            self.cfg.max_seq_len
+        );
+        let mask = causal_mask(t);
+        let mut x = self.tok_emb.forward(ids).reshape(&[batch, t, self.cfg.d_model]);
+        for block in &self.blocks {
+            x = block.forward(&x, &self.rope, &mask);
+        }
+        // выход использует ту же матрицу, что и вход: токен, похожий на вектор x, получает высокий логит
+        self.norm.forward(&x).matmul(&self.tok_emb.weight.transpose())
+    }
+
+    /// Средняя кросс-энтропия предсказания `targets` (обычно это `ids`, сдвинутые на один токен).
+    pub fn loss(&self, ids: &[usize], targets: &[usize], batch: usize) -> Tensor {
+        assert_eq!(ids.len(), targets.len(), "ids and targets must have the same length");
+        let logits = self.forward(ids, batch);
+        logits.reshape(&[ids.len(), self.cfg.vocab_size]).cross_entropy(targets)
+    }
+
+    /// Логиты следующего токена после `context` (берутся последние max_seq_len токенов).
+    /// Полный пересчёт без кэша; для генерации быстрее [`Session`].
+    pub fn next_token_logits(&self, context: &[usize]) -> Vec<f32> {
+        assert!(!context.is_empty(), "context must not be empty");
+        let start = context.len().saturating_sub(self.cfg.max_seq_len);
+        let ctx = &context[start..];
+        let logits = tl_tensor::no_grad(|| self.forward(ctx, 1)).to_vec();
+        let v = self.cfg.vocab_size;
+        logits[(ctx.len() - 1) * v..].to_vec()
+    }
+
+    /// Прогоняет новые токены `ids` с учётом кэша и возвращает логиты после последнего из них.
+    pub fn forward_cached(&self, ids: &[usize], cache: &mut KvCache) -> Vec<f32> {
+        assert!(!ids.is_empty(), "ids must not be empty");
+        assert!(
+            cache.len() + ids.len() <= self.cfg.max_seq_len,
+            "context of {} tokens exceeds max_seq_len {}",
+            cache.len() + ids.len(),
+            self.cfg.max_seq_len
+        );
+        let (t, d) = (ids.len(), self.cfg.d_model);
+        tl_tensor::no_grad(|| {
+            let mut x = self.tok_emb.forward(ids).reshape(&[1, t, d]);
+            for (block, layer) in self.blocks.iter().zip(&mut cache.layers) {
+                x = block.forward_cached(&x, &self.rope, layer);
+            }
+            // логиты нужны только для последней позиции: [1, D] · Eᵀ, без транспонирования всей E
+            let last = Tensor::from_vec(x.data()[(t - 1) * d..].to_vec(), &[1, d]);
+            let h = self.norm.forward(&last).to_vec();
+            self.tok_emb.weight.data().chunks(d).map(|row| row.iter().zip(&h).map(|(a, b)| a * b).sum()).collect()
+        })
+    }
+}
+
+/// Сеанс генерации: помнит токены и KV-кэш. Когда контекст переполняется,
+/// кэш строится заново по последним 3/4 окна (RoPE привязан к позициям, сдвинуть кэш нельзя).
+pub struct Session<'m> {
+    model: &'m Model,
+    cache: KvCache,
+    tokens: Vec<usize>,
+}
+
+impl<'m> Session<'m> {
+    pub fn new(model: &'m Model) -> Session<'m> {
+        Session { model, cache: KvCache::new(&model.cfg), tokens: Vec::new() }
+    }
+
+    pub fn tokens(&self) -> &[usize] {
+        &self.tokens
+    }
+
+    /// Добавляет токены и возвращает логиты следующего токена.
+    pub fn feed(&mut self, ids: &[usize]) -> Vec<f32> {
+        self.tokens.extend_from_slice(ids);
+        let max = self.model.cfg.max_seq_len;
+        if self.cache.len() + ids.len() <= max {
+            return self.model.forward_cached(ids, &mut self.cache);
+        }
+        let keep = if ids.len() > max * 3 / 4 { max } else { max * 3 / 4 }.min(self.tokens.len());
+        self.cache = KvCache::new(&self.model.cfg);
+        let tail = &self.tokens[self.tokens.len() - keep..];
+        self.model.forward_cached(tail, &mut self.cache)
+    }
+}
+
+impl Model {
+    /// Параметры с устойчивыми именами: по ним сохраняются и загружаются веса.
+    pub fn named_parameters(&self) -> Vec<(String, Tensor)> {
+        let mut ps = vec![("tok_emb".to_string(), self.tok_emb.weight.clone())];
+        for (i, b) in self.blocks.iter().enumerate() {
+            ps.extend(b.named_parameters(&format!("blocks.{i}")));
+        }
+        ps.push(("norm.gamma".to_string(), self.norm.gamma.clone()));
+        ps
+    }
+}
+
+impl Module for Model {
+    fn parameters(&self) -> Vec<Tensor> {
+        self.named_parameters().into_iter().map(|(_, t)| t).collect()
+    }
+}
