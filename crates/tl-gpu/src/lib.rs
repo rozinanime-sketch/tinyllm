@@ -496,6 +496,7 @@ kernels! {
     rms_norm: "rms_norm", 4, 3;
     rms_norm_grad: "rms_norm_grad", 5, 3;
     rms_norm_grad_gamma: "rms_norm_grad_gamma", 4, 3;
+    col_sum: "col_sum", 2, 3;
     rope: "rope", 4, 5;
     silu_mul: "silu_mul", 4, 3;
     write_rows: "write_rows", 3, 5;
@@ -905,6 +906,16 @@ impl Batch<'_> {
 
     pub fn is_empty(&self) -> bool {
         self.dispatches == 0
+    }
+
+    /// Временный буфер для промежуточных результатов внутри пакета; отдать его [`Batch::keep`],
+    /// чтобы он дожил до конца выполнения пакета.
+    pub(crate) fn temp(&mut self, len: usize) -> Buffer {
+        self.gpu.try_alloc(len).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub(crate) fn keep(&mut self, b: Buffer) {
+        self.temps.push(b);
     }
 
     /// Запуск ядра на `groups` рабочих групп.

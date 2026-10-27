@@ -252,12 +252,21 @@ pub(crate) fn sum_squares_all(grads: &[Rc<Buffer>]) -> f32 {
     if grads.is_empty() {
         return 0.0;
     }
-    let (cells, total) = (alloc(grads.len()), alloc(1));
+    // длинный градиент — частями (до 64 строк), у каждой своя группа: одной группой на
+    // миллионы чисел норма занимала 2% шага medium
+    let parts: Vec<usize> = grads
+        .iter()
+        .map(|g| [64, 32, 16, 8, 4, 2].into_iter().find(|&p| g.len() % p == 0 && g.len() / p >= 4096).unwrap_or(1))
+        .collect();
+    let n: usize = parts.iter().sum();
+    let (cells, total) = (alloc(n), alloc(1));
     record(|r| {
-        for (i, g) in grads.iter().enumerate() {
-            r.sum_squares(g, 1, g.len(), &cells, i);
+        let mut off = 0;
+        for (g, &p) in grads.iter().zip(&parts) {
+            r.sum_squares(g, p, g.len() / p, &cells, off);
+            off += p;
         }
-        r.sum_rows(&cells, 1, grads.len(), &total);
+        r.sum_rows(&cells, 1, n, &total);
     });
     download(&total)[0]
 }

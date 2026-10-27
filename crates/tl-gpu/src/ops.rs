@@ -101,6 +101,11 @@ fn bstrides(src: &[usize], out: &[usize]) -> [u32; 4] {
 /// (`binary_grad_red`), а не потоком на элемент (`binary_grad`).
 const REDUCE_ROWS_FROM: usize = 64;
 
+/// Группы для ядер «строка на подгруппу» (8 подгрупп по 32 потока в группе из 256).
+fn subgroup_row_groups(rows: usize) -> [u32; 3] {
+    [rows.div_ceil(8).clamp(1, MAX_GROUPS) as u32, 1, 1]
+}
+
 pub(crate) fn flat_groups(n: usize) -> [u32; 3] {
     [n.div_ceil(256).clamp(1, MAX_GROUPS) as u32, 1, 1]
 }
@@ -284,7 +289,7 @@ impl Batch<'_> {
         check(x, rows * t, "causal_softmax x");
         check(y, rows * t, "causal_softmax y");
         let push = [rows as u32, t as u32, scale.to_bits()];
-        self.run(&self.gpu.kernels.causal_softmax, &[x, y], &push, row_groups(rows));
+        self.run(&self.gpu.kernels.causal_softmax, &[x, y], &push, subgroup_row_groups(rows));
     }
 
     /// dx (+)= scale · y ⊙ (g − Σ g⊙y).
@@ -293,7 +298,7 @@ impl Batch<'_> {
         check(g, rows * t, "causal_softmax_grad g");
         check(dx, rows * t, "causal_softmax_grad dx");
         let push = [rows as u32, t as u32, scale.to_bits(), acc as u32];
-        self.run(&self.gpu.kernels.causal_softmax_grad, &[g, y, dx], &push, row_groups(rows));
+        self.run(&self.gpu.kernels.causal_softmax_grad, &[g, y, dx], &push, subgroup_row_groups(rows));
     }
 
     /// Кросс-энтропия по строкам логитов x [rows, v]: lse[r] и loss[r] (0 для IGNORE).
@@ -364,8 +369,14 @@ impl Batch<'_> {
         }
         if let Some((dw, acc)) = dgamma {
             check(dw, d, "rms_norm_grad dgamma");
-            let push = [rows as u32, d as u32, acc as u32];
-            self.run(&self.gpu.kernels.rms_norm_grad_gamma, &[g, x, inv, dw], &push, row_groups(d));
+            const BLOCK: usize = 64;
+            let blocks = rows.div_ceil(BLOCK);
+            let part = self.temp(blocks * d);
+            let push = [rows as u32, d as u32, BLOCK as u32];
+            self.run(&self.gpu.kernels.rms_norm_grad_gamma, &[g, x, inv, &part], &push, flat_groups(blocks * d));
+            let push = [blocks as u32, d as u32, acc as u32];
+            self.run(&self.gpu.kernels.col_sum, &[&part, dw], &push, flat_groups(d));
+            self.keep(part);
         }
     }
 

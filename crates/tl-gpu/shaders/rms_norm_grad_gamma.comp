@@ -1,18 +1,21 @@
-// Градиент RMSNorm по γ: dγ[j] = Σ по строкам g · x · inv. Группа на столбец j,
-// 256 потоков делят строки и складывают деревом.
+// Градиент RMSNorm по γ, первый этап: part[b, j] = Σ по строкам блока b (BLOCK строк)
+// g · x · inv. Потоки — по столбцам: соседние читают соседние числа. Второй этап (col_sum)
+// складывает блоки. Группой на столбец с шагом d по строкам было впятеро медленнее.
 #version 450
-#include "common.glsl"
+#include "elementwise.glsl"
 layout(std430, binding = 0) readonly buffer G { float g[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) readonly buffer I { float inv[]; };
-layout(std430, binding = 3) buffer DW { float dw[]; };
-layout(push_constant) uniform P { uint rows; uint d; uint acc; };
+layout(std430, binding = 3) writeonly buffer PART { float part[]; };
+layout(push_constant) uniform P { uint rows; uint d; uint block; };
 
 void main() {
-    FOR_ROWS(d) {
+    uint blocks = (rows + block - 1u) / block;
+    FOR_EACH(blocks * d) {
+        uint b = i / d, j = i % d;
+        uint r1 = min(rows, (b + 1u) * block);
         float s = 0.0;
-        for (uint r = gl_LocalInvocationID.x; r < rows; r += WG) s += g[r * d + row] * x[r * d + row] * inv[r];
-        s = group_sum(s);
-        if (gl_LocalInvocationID.x == 0u) dw[row] = acc != 0u ? dw[row] + s : s;
+        for (uint r = b * block; r < r1; r++) s += g[r * d + j] * x[r * d + j] * inv[r];
+        part[i] = s;
     }
 }

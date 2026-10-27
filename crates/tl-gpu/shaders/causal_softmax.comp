@@ -1,21 +1,28 @@
 // Внимание за один проход: y = softmax(scale · x) по строкам длины t, где строка r
 // видит только столбцы 0..=r % t (причинная маска); остальные — 0.
 // Заменяет «× scale», «+ маска» и softmax — без двух промежуточных матриц [.., T, T].
+// Строка — на одну подгруппу из 32 потоков (8 строк на группу): максимум и сумма — операции
+// подгруппы, без общей памяти и барьеров. С деревом в общей памяти на группу-строку
+// ядро было в 15 раз медленнее, чем позволяет память.
 #version 450
-#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform P { uint rows; uint t; float scale; };
 
 void main() {
-    FOR_ROWS(rows) {
+    uint lane = gl_SubgroupInvocationID, lanes = gl_SubgroupSize;
+    for (uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID; row < rows;
+         row += gl_NumWorkGroups.x * gl_NumSubgroups) {
         uint o = row * t, seen = row % t + 1u;
         float m = -1.0 / 0.0;
-        FOR_COLS(seen) m = max(m, x[o + j] * scale);
-        m = group_max(m);
+        for (uint j = lane; j < seen; j += lanes) m = max(m, x[o + j] * scale);
+        m = subgroupMax(m);
         float s = 0.0;
-        FOR_COLS(seen) s += exp(x[o + j] * scale - m);
-        s = group_sum(s);
-        FOR_COLS(t) y[o + j] = j < seen ? exp(x[o + j] * scale - m) / s : 0.0;
+        for (uint j = lane; j < seen; j += lanes) s += exp(x[o + j] * scale - m);
+        s = 1.0 / subgroupAdd(s);
+        for (uint j = lane; j < t; j += lanes) y[o + j] = j < seen ? exp(x[o + j] * scale - m) * s : 0.0;
     }
 }

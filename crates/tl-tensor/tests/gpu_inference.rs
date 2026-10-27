@@ -124,3 +124,25 @@ fn fused_ops_match_cpu_forward_and_backward() {
         }
     }
 }
+
+/// Сумма квадратов градиентов на видеокарте (длинные — частями) как на процессоре.
+#[test]
+fn grad_norm_of_long_gradients_matches_cpu() {
+    if !gpu_ok() {
+        return;
+    }
+    let mut rng = Rng::new(8);
+    let shapes: [&[usize]; 3] = [&[512, 1376], &[7, 13], &[100_003]];
+    let (mut want, mut gpu) = (0.0f64, Vec::new());
+    for s in shapes {
+        let data = rand(s, &mut rng);
+        // градиент Σx² — это 2x
+        want += data.iter().map(|&v| (2.0 * v as f64).powi(2)).sum::<f64>();
+        let g = Tensor::from_vec(data, s).into_param();
+        g.to_gpu();
+        (&g * &g).sum().backward();
+        gpu.push(g);
+    }
+    let got = Tensor::grad_sq_sum_all(&gpu);
+    assert!((got - want).abs() <= 1e-4 * want, "gpu {got}, cpu {want}");
+}

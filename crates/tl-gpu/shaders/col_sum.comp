@@ -1,0 +1,14 @@
+// out[j] (+)= Σ_b x[b, j] по строкам x [rows, d]: сумма столбцов, поток на столбец.
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer O { float o[]; };
+layout(push_constant) uniform P { uint rows; uint d; uint acc; };
+
+void main() {
+    FOR_EACH(d) {
+        float s = 0.0;
+        for (uint r = 0u; r < rows; r++) s += x[r * d + i];
+        o[i] = acc != 0u ? o[i] + s : s;
+    }
+}

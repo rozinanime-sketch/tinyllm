@@ -1,19 +1,24 @@
 // dx (+)= scale · y ⊙ (g − Σ g⊙y); у закрытых маской позиций y = 0, градиент тоже 0.
+// Строка — на подгруппу из 32 потоков, как в causal_softmax.
 #version 450
-#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer G { float g[]; };
 layout(std430, binding = 1) readonly buffer Y { float y[]; };
 layout(std430, binding = 2) buffer DX { float dx[]; };
 layout(push_constant) uniform P { uint rows; uint t; float scale; uint acc; };
 
 void main() {
-    FOR_ROWS(rows) {
+    uint lane = gl_SubgroupInvocationID, lanes = gl_SubgroupSize;
+    for (uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID; row < rows;
+         row += gl_NumWorkGroups.x * gl_NumSubgroups) {
         uint o = row * t, seen = row % t + 1u;
         float s = 0.0;
-        FOR_COLS(seen) s += g[o + j] * y[o + j];
-        s = group_sum(s);
-        FOR_COLS(t) {
-            float v = scale * y[o + j] * (g[o + j] - s);
+        for (uint j = lane; j < seen; j += lanes) s += g[o + j] * y[o + j];
+        s = subgroupAdd(s);
+        for (uint j = lane; j < t; j += lanes) {
+            float v = j < seen ? scale * y[o + j] * (g[o + j] - s) : 0.0;
             dx[o + j] = acc != 0u ? dx[o + j] + v : v;
         }
     }
