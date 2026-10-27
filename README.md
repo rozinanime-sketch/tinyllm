@@ -6,25 +6,19 @@
 |---|---|---|
 | `tl-tensor` | тензоры и автоград | ✅ |
 | `tl-nn` | Linear, LayerNorm, RMSNorm, SwiGLU, RoPE, Embedding, AdamW | ✅ |
-| `tl-data` | сбор текстов в PostgreSQL | ✅ (данные игры Arknights) |
+| `tl-data` | сбор текстов в своё хранилище на файлах | ✅ (данные игры Arknights) |
 | `tl-tokenizer` | byte-level BPE-токенизатор | ✅ |
 | `tl-model` | мини-Llama (RMSNorm, RoPE, SwiGLU), веса в формате .tlm | ✅ |
 | `tl-train` | подготовка данных, обучение, генерация (temperature, top-k, top-p) | ✅ |
 | `tl-web`, `tl-web-ui` | веб-интерфейс: общий чат, обучение и логи, модели, данные | ✅ |
-| `tl-rag` | нарезка, поиск BM25, ответы LLM со ссылками на источники | ✅ (нужна LLM: Ollama) |
+| `tl-rag` | нарезка, свой индекс в памяти (BM25 + стеммер Porter2), переранжирование, ответы со ссылками | ✅ |
 
-## База данных
+## Хранилище
 
-PostgreSQL 17 с pgvector в Docker, порт **5434** (5433 занят `lesson_postgres`):
-
-```sh
-docker run -d --name tinyllm-pg --restart unless-stopped \
-  -e POSTGRES_USER=tinyllm -e POSTGRES_PASSWORD=tinyllm -e POSTGRES_DB=tinyllm \
-  -p 127.0.0.1:5434:5432 -v tinyllm-pgdata:/var/lib/postgresql/data \
-  pgvector/pgvector:pg17
-```
-
-Другую базу (например, облачную) можно указать через `DATABASE_URL`.
+Своё, без базы данных: каталог `data/store` (другой — через `TL_STORE`) с файлами
+`documents.jsonl` (документы) и `aliases.jsonl` (русские названия). Корпус — десятки мегабайт,
+поэтому `tl-rag` и `tl-web` читают его целиком и строят индекс поиска в памяти при запуске
+(меньше секунды).
 
 ## Сбор данных Arknights
 

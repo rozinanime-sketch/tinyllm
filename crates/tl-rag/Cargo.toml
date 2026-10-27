@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 tl-boost = { path = "../tl-boost" }
-postgres = "0.19"
+tl-data = { path = "../tl-data" }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }
 tl-tensor = { path = "../tl-tensor" }

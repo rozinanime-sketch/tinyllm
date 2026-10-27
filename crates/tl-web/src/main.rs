@@ -31,13 +31,14 @@ pub const COLLECTION: &str = "arknights";
 pub const TOKENIZER_PATH: &str = "data/models/arknights-ru-4k.bpe";
 const MODELS_DIR: &str = "data/models";
 const UI_DIR: &str = "crates/tl-web-ui/dist";
-const DEFAULT_DB: &str = "postgresql://tinyllm:tinyllm@localhost:5434/tinyllm";
+const DEFAULT_STORE: &str = "data/store";
 
 struct App {
     chat: Arc<Chat>,
     jobs: Mutex<mpsc::Sender<Job>>,
     next_id: AtomicU64,
-    db_url: String,
+    /// Хранилище документов и индекс поиска: общие для чата и вкладки «Данные».
+    index: Arc<Mutex<tl_rag::Index>>,
 }
 
 type Shared = State<Arc<App>>;
@@ -51,7 +52,7 @@ fn bad_request(e: impl std::fmt::Display) -> ApiError {
     (StatusCode::BAD_REQUEST, e.to_string())
 }
 
-/// Блокирующая работа (база, файлы, модель) вне потоков tokio.
+/// Блокирующая работа (поиск, файлы, модель) вне потоков tokio.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<Json<T>, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(fail)?.map(Json).map_err(fail)
 }
@@ -61,7 +62,19 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let addr = flag("--addr").unwrap_or_else(|| "127.0.0.1:3030".into());
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.into());
+    let store = std::env::var("TL_STORE").unwrap_or_else(|_| DEFAULT_STORE.into());
+    let mut index = match tl_rag::Index::open(&store) {
+        Ok(ix) => ix,
+        Err(e) => {
+            eprintln!("store {store}: {e}");
+            std::process::exit(1);
+        }
+    };
+    index.set_reranker(tl_rag::rerank::load_default());
+    let t0 = std::time::Instant::now();
+    let c = index.collection(COLLECTION);
+    eprintln!("index: {} documents, {} chunks in {:.1}s", c.n_docs(), c.n_chunks(), t0.elapsed().as_secs_f32());
+    let index = Arc::new(Mutex::new(index));
     let model = flag("--model").or_else(|| {
         ["data/models/sft/best.tlm", "data/models/small/best.tlm"].iter().find(|p| Path::new(p).exists()).map(|p| p.to_string())
     });
@@ -70,10 +83,10 @@ async fn main() {
     let chat = Arc::new(Chat { history: Mutex::new(Vec::new()), events, model_path: Mutex::new(None) });
     let (jobs_tx, jobs_rx) = mpsc::channel();
     {
-        let (chat, db_url) = (chat.clone(), db_url.clone());
-        std::thread::spawn(move || worker::run(chat, jobs_rx, db_url, model));
+        let (chat, index) = (chat.clone(), index.clone());
+        std::thread::spawn(move || worker::run(chat, jobs_rx, index, model));
     }
-    let app = Arc::new(App { chat, jobs: Mutex::new(jobs_tx), next_id: AtomicU64::new(1), db_url });
+    let app = Arc::new(App { chat, jobs: Mutex::new(jobs_tx), next_id: AtomicU64::new(1), index });
 
     if !Path::new(UI_DIR).join("index.html").exists() {
         eprintln!("note: {UI_DIR} is missing — build the page with `trunk build --release` in crates/tl-web-ui");
@@ -294,9 +307,9 @@ async fn eval_model(Json(req): Json<SelectModel>) -> Result<Json<QaReport>, ApiE
 // ---------------------------------------------------------------------------
 
 async fn data_stats(State(app): Shared) -> Result<Json<Vec<CollectionStats>>, ApiError> {
-    let url = app.db_url.clone();
+    let index = app.index.clone();
     blocking(move || {
-        let stats = tl_data::Store::connect(&url).and_then(|mut s| s.stats()).map_err(|e| e.to_string())?;
+        let stats = index.lock().unwrap().store().stats();
         Ok(stats
             .into_iter()
             .map(|s| CollectionStats { collection: s.collection, source: s.source, documents: s.documents, chars: s.chars })
@@ -310,9 +323,9 @@ async fn data_search(State(app): Shared, Query(q): Query<HashMap<String, String>
     if query.trim().is_empty() {
         return Ok(Json(Vec::new()));
     }
-    let url = app.db_url.clone();
+    let index = app.index.clone();
     blocking(move || {
-        let mut index = tl_rag::Index::connect(&url).map_err(|e| e.to_string())?;
+        let mut index = index.lock().unwrap();
         let normalized = index.names(COLLECTION).map_err(|e| e.to_string())?.normalize(&query);
         let hits = index.search(COLLECTION, &tl_rag::expand_query(&normalized), 20).map_err(|e| e.to_string())?;
         Ok(hits.into_iter().map(|h| SearchHit { title: h.title, text: h.text, score: h.score, canon: h.canon }).collect())
@@ -322,9 +335,9 @@ async fn data_search(State(app): Shared, Query(q): Query<HashMap<String, String>
 
 async fn data_aliases(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Result<Json<Vec<Alias>>, ApiError> {
     let filter = q.get("q").cloned().unwrap_or_default();
-    let url = app.db_url.clone();
+    let index = app.index.clone();
     blocking(move || {
-        let rows = tl_data::Store::connect(&url).and_then(|mut s| s.aliases(COLLECTION, &filter, 300)).map_err(|e| e.to_string())?;
+        let rows = index.lock().unwrap().store().aliases(COLLECTION, &filter, 300);
         Ok(rows.into_iter().map(|(alias, canonical, kind, verified)| Alias { alias, canonical, kind, verified }).collect())
     })
     .await

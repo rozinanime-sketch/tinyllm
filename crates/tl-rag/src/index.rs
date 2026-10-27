@@ -1,95 +1,21 @@
-//! Индекс фрагментов в PostgreSQL и поиск по нему с ранжированием BM25.
+//! Индекс фрагментов в памяти и поиск по нему с ранжированием BM25.
 //!
-//! Встроенный `ts_rank` не учитывает редкость слова: в корпусе, где «Doctor» есть
-//! почти везде, он заглушает редкие и важные слова вроде «Babel». BM25 даёт
-//! слову вес idf = ln(1 + (N - df + 0.5) / (df + 0.5)), где df — в скольких
-//! фрагментах слово встречается, и насыщает вклад частых повторов.
+//! Документы берутся из хранилища tl-data, режутся на фрагменты, и для каждого слова
+//! (основы, см. [`crate::text`]) строится обратный список: в каких фрагментах оно есть
+//! и сколько раз. Корпус маленький (десятки мегабайт), так что всё живёт в памяти
+//! и поиск — микросекунды, без базы данных.
+//!
+//! BM25 даёт слову вес idf = ln(1 + (N - df + 0.5) / (df + 0.5)), где df — в скольких
+//! фрагментах слово встречается, и насыщает вклад частых повторов: в корпусе, где «Doctor»
+//! есть почти везде, редкие и важные слова вроде «Babel» не тонут.
 
-use postgres::{Client, NoTls};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::chunk::{chunk_document, ChunkConfig};
+use crate::rerank::Reranker;
 use crate::Result;
-
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS chunks (
-    id      BIGSERIAL PRIMARY KEY,
-    doc_id  BIGINT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    idx     INT NOT NULL,
-    text    TEXT NOT NULL,
-    n_words INT NOT NULL,
-    tsv     TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,
-    UNIQUE (doc_id, idx)
-);
-CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING GIN (tsv);
-
--- статистика для BM25: idf каждого слова и средняя длина фрагмента по коллекции
-CREATE TABLE IF NOT EXISTS rag_idf (
-    collection TEXT NOT NULL,
-    lexeme     TEXT NOT NULL,
-    idf        REAL NOT NULL,
-    PRIMARY KEY (collection, lexeme)
-);
-CREATE TABLE IF NOT EXISTS rag_stats (
-    collection TEXT PRIMARY KEY,
-    n_chunks   INT NOT NULL,
-    avg_words  REAL NOT NULL
-);
--- обратный индекс: для каждого слова — фрагменты, где оно есть, и сколько раз.
--- Поиск трогает только списки слов запроса, а не весь текст каждого кандидата
-CREATE TABLE IF NOT EXISTS rag_postings (
-    collection TEXT NOT NULL,
-    lexeme     TEXT NOT NULL,
-    chunk_id   BIGINT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
-    tf         INT NOT NULL,
-    PRIMARY KEY (collection, lexeme, chunk_id)
-);
--- дословный поиск цитат (ILIKE '%…%') по триграммам: BM25 не находит реплики
--- из служебных слов вроде «I said OUT OF THE WAY!»
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
-CREATE INDEX IF NOT EXISTS chunks_text_trgm ON chunks USING GIN (text gin_trgm_ops);
-";
-
-/// BM25 по фрагментам коллекции. Кандидаты — фрагменты, где есть хотя бы одно слово
-/// запроса (запрос из websearch_to_tsquery с заменой «И» на «ИЛИ»), фразы вроде
-/// «kal'tsit» остаются фразами. Частоты слов берутся из обратного индекса `rag_postings`.
-const SEARCH: &str = "
-WITH q AS (
-    SELECT replace(websearch_to_tsquery('english', $2)::text, ' & ', ' | ')::tsquery AS query
-),
-terms AS (
-    SELECT DISTINCT t.lexeme, i.idf
-    FROM unnest(to_tsvector('english', $2)) t
-    JOIN rag_idf i ON i.collection = $1 AND i.lexeme = t.lexeme
-),
-stats AS (SELECT avg_words FROM rag_stats WHERE collection = $1),
-scored AS (
-    SELECT p.chunk_id,
-           sum(terms.idf * (p.tf * 2.2) / (p.tf + 1.2 * (0.25 + 0.75 * c.n_words / stats.avg_words)))::REAL AS score
-    FROM terms
-    JOIN rag_postings p ON p.collection = $1 AND p.lexeme = terms.lexeme
-    JOIN chunks c ON c.id = p.chunk_id
-    CROSS JOIN stats
-    GROUP BY p.chunk_id
-)
-SELECT c.id, d.title, d.canon, c.text, scored.score
-FROM scored
-JOIN chunks c ON c.id = scored.chunk_id
-JOIN documents d ON d.id = c.doc_id
-CROSS JOIN q
-WHERE d.collection = $1 AND c.tsv @@ q.query
-ORDER BY score DESC, c.id
-LIMIT $3
-";
-
-/// Заполняет обратный индекс коллекции по уже построенным фрагментам.
-const FILL_POSTINGS: &str = "
-INSERT INTO rag_postings (collection, lexeme, chunk_id, tf)
-SELECT $1, u.lexeme, c.id, coalesce(array_length(u.positions, 1), 1)
-FROM chunks c
-JOIN documents d ON d.id = c.doc_id
-CROSS JOIN LATERAL unnest(c.tsv) u
-WHERE d.collection = $1
-";
 
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -100,116 +26,291 @@ pub struct Hit {
     pub score: f32,
 }
 
-pub struct Index {
-    client: Client,
-    /// Имена операторов коллекции (из названий досье) — для поиска по сущности.
-    operators: std::collections::HashMap<String, Vec<String>>,
-    /// Названия сцен коллекции (в порядке документов) — для поиска сцены по названию.
-    scenes: std::collections::HashMap<String, Vec<String>>,
-    /// Коллекции, у которых обратный индекс точно заполнен.
-    postings: std::collections::HashSet<String>,
-    /// Переранжирование кандидатов BM25 (см. [`crate::rerank`]); без него — чистый BM25.
-    reranker: Option<crate::rerank::Reranker>,
-}
-
 /// Сколько кандидатов BM25 отдавать на переранжирование.
 pub const RERANK_CANDIDATES: i64 = 12;
+/// BM25: насыщение частоты слова и влияние длины фрагмента.
+const K1: f64 = 1.2;
+const B: f64 = 0.75;
 
-impl Index {
-    pub fn connect(url: &str) -> Result<Index> {
-        let mut client = Client::connect(url, NoTls)?;
-        client.batch_execute(SCHEMA)?;
-        Ok(Index { client, operators: Default::default(), scenes: Default::default(), postings: Default::default(), reranker: None })
-    }
+struct DocInfo {
+    title: String,
+    canon: bool,
+    external_id: String,
+    /// Номер первого фрагмента документа.
+    first_chunk: usize,
+}
 
-    /// Перестраивает фрагменты коллекции из таблицы documents и пересчитывает статистику BM25.
-    /// Возвращает (документов, фрагментов).
-    pub fn rebuild(&mut self, collection: &str, cfg: &ChunkConfig) -> Result<(usize, usize)> {
-        let docs = self.client.query(
-            "SELECT id, title, body FROM documents WHERE collection = $1 ORDER BY id",
-            &[&collection],
-        )?;
-        let mut tx = self.client.transaction()?;
-        tx.execute(
-            "DELETE FROM chunks WHERE doc_id IN (SELECT id FROM documents WHERE collection = $1)",
-            &[&collection],
-        )?;
-        let insert = tx.prepare("INSERT INTO chunks (doc_id, idx, text, n_words) VALUES ($1, $2, $3, $4)")?;
-        let mut n_chunks = 0;
-        for row in &docs {
-            let (id, title, body): (i64, &str, &str) = (row.get(0), row.get(1), row.get(2));
-            for (i, text) in chunk_document(title, body, cfg).iter().enumerate() {
-                let n_words = text.split_whitespace().count() as i32;
-                tx.execute(&insert, &[&id, &(i as i32), text, &n_words])?;
-                n_chunks += 1;
+struct Chunk {
+    doc: usize,
+    text: String,
+    /// Текст в нижнем регистре — для дословного поиска цитат.
+    lower: String,
+    n_words: u32,
+}
+
+struct Term {
+    idf: f64,
+    /// (фрагмент, сколько раз слово в нём) по возрастанию фрагмента.
+    postings: Vec<(u32, u32)>,
+}
+
+/// Проиндексированная коллекция. Только для чтения: её можно делить между потоками.
+pub struct Collection {
+    docs: Vec<DocInfo>,
+    chunks: Vec<Chunk>,
+    terms: HashMap<String, Term>,
+    avg_words: f64,
+    /// Имена из названий досье «Operator file: X», длинные первыми.
+    operators: Vec<String>,
+    /// Полные названия сцен «Событие — Сцена» в порядке `external_id`.
+    scenes: Vec<String>,
+    by_title: HashMap<String, Vec<usize>>,
+}
+
+impl Collection {
+    /// Режет документы на фрагменты и строит обратный индекс.
+    pub fn build<'a>(docs: impl Iterator<Item = &'a tl_data::Document>, cfg: &ChunkConfig) -> Collection {
+        let mut infos = Vec::new();
+        let mut chunks = Vec::new();
+        let mut story: Vec<(String, String)> = Vec::new();
+        for d in docs {
+            if d.metadata["kind"].as_str() == Some("story") {
+                story.push((d.external_id.clone(), d.title.clone()));
+            }
+            infos.push(DocInfo { title: d.title.clone(), canon: d.canon, external_id: d.external_id.clone(), first_chunk: chunks.len() });
+            for text in chunk_document(&d.title, &d.body, cfg) {
+                let n_words = text.split_whitespace().count() as u32;
+                chunks.push(Chunk { doc: infos.len() - 1, lower: text.to_lowercase(), text, n_words });
             }
         }
+        // обратный индекс: фрагменты режутся по потокам, списки сливаются по порядку
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let per = chunks.len().div_ceil(threads.max(1)).max(1);
+        let parts: Vec<HashMap<String, Vec<(u32, u32)>>> = std::thread::scope(|s| {
+            let workers: Vec<_> = chunks
+                .chunks(per)
+                .enumerate()
+                .map(|(p, part)| {
+                    s.spawn(move || {
+                        let mut map: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+                        for (j, c) in part.iter().enumerate() {
+                            let mut tf: HashMap<String, u32> = HashMap::new();
+                            for t in crate::text::terms(&c.text) {
+                                *tf.entry(t).or_default() += 1;
+                            }
+                            for (t, n) in tf {
+                                map.entry(t).or_default().push(((p * per + j) as u32, n));
+                            }
+                        }
+                        map
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().expect("index thread panicked")).collect()
+        });
+        let mut lists: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+        for part in parts {
+            for (t, mut l) in part {
+                lists.entry(t).or_default().append(&mut l);
+            }
+        }
+        let n = chunks.len() as f64;
+        let terms = lists
+            .into_iter()
+            .map(|(t, postings)| {
+                let df = postings.len() as f64;
+                (t, Term { idf: (1.0 + (n - df + 0.5) / (df + 0.5)).ln(), postings })
+            })
+            .collect();
+        let avg_words = if chunks.is_empty() { 1.0 } else { chunks.iter().map(|c| c.n_words as f64).sum::<f64>() / n };
 
-        tx.execute("DELETE FROM rag_postings WHERE collection = $1", &[&collection])?;
-        tx.execute(FILL_POSTINGS, &[&collection])?;
-        tx.execute("DELETE FROM rag_idf WHERE collection = $1", &[&collection])?;
-        tx.execute(
-            "INSERT INTO rag_idf (collection, lexeme, idf)
-             SELECT $1, word, ln(1 + ($2::REAL - ndoc + 0.5) / (ndoc + 0.5))
-             FROM ts_stat(format(
-                 'SELECT c.tsv FROM chunks c JOIN documents d ON d.id = c.doc_id WHERE d.collection = %L', $1::TEXT))",
-            &[&collection, &(n_chunks as f32)],
-        )?;
-        tx.execute(
-            "INSERT INTO rag_stats (collection, n_chunks, avg_words)
-             SELECT $1, count(*), coalesce(avg(c.n_words), 1)
-             FROM chunks c JOIN documents d ON d.id = c.doc_id WHERE d.collection = $1
-             ON CONFLICT (collection) DO UPDATE SET n_chunks = EXCLUDED.n_chunks, avg_words = EXCLUDED.avg_words",
-            &[&collection],
-        )?;
-        tx.commit()?;
-        self.postings.insert(collection.to_string());
-        Ok((docs.len(), n_chunks))
+        let mut operators: Vec<String> =
+            infos.iter().filter_map(|d| d.title.strip_prefix(OPERATOR_FILE)).map(str::to_string).collect();
+        operators.sort();
+        operators.dedup();
+        operators.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        story.sort();
+        let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, d) in infos.iter().enumerate() {
+            by_title.entry(d.title.clone()).or_default().push(i);
+        }
+        Collection {
+            docs: infos,
+            chunks,
+            terms,
+            avg_words,
+            operators,
+            scenes: story.into_iter().map(|(_, t)| t).collect(),
+            by_title,
+        }
     }
 
-    /// Индексы, построенные до появления `rag_postings`, дополняются при первом поиске.
-    fn ensure_postings(&mut self, collection: &str) -> Result<()> {
-        if self.postings.contains(collection) {
-            return Ok(());
-        }
-        let filled: bool = self
-            .client
-            .query_one("SELECT EXISTS (SELECT 1 FROM rag_postings WHERE collection = $1)", &[&collection])?
-            .get(0);
-        if !filled {
-            self.client.execute(FILL_POSTINGS, &[&collection])?;
-        }
-        self.postings.insert(collection.to_string());
-        Ok(())
+    pub fn n_docs(&self) -> usize {
+        self.docs.len()
     }
 
-    /// Проверенные русские названия коллекции (`tl-data aliases`). Если таблицы ещё нет — пусто.
-    pub fn names(&mut self, collection: &str) -> Result<crate::names::Names> {
-        let rows = match self.client.query(
-            "SELECT alias, canonical FROM aliases WHERE collection = $1 AND verified",
-            &[&collection],
-        ) {
-            Ok(rows) => rows,
-            Err(e) if e.code() == Some(&postgres::error::SqlState::UNDEFINED_TABLE) => Vec::new(),
-            Err(e) => return Err(e.into()),
+    pub fn n_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn operator_names(&self) -> &[String] {
+        &self.operators
+    }
+
+    pub fn scene_titles(&self) -> &[String] {
+        &self.scenes
+    }
+
+    fn hit(&self, chunk: usize, score: f32) -> Hit {
+        let c = &self.chunks[chunk];
+        let d = &self.docs[c.doc];
+        Hit { chunk_id: chunk as i64, title: d.title.clone(), canon: d.canon, text: c.text.clone(), score }
+    }
+
+    /// BM25 по фрагментам, где есть хотя бы одно слово запроса; `docs` — только эти документы.
+    /// Порядок — по оценке, при равенстве — по номеру фрагмента.
+    fn bm25(&self, query: &str, limit: usize, docs: Option<&HashSet<usize>>) -> Vec<Hit> {
+        let mut words = crate::text::terms(query);
+        words.sort();
+        words.dedup();
+        let mut scores: HashMap<u32, f64> = HashMap::new();
+        for w in &words {
+            let Some(term) = self.terms.get(w) else { continue };
+            for &(chunk, tf) in &term.postings {
+                let c = &self.chunks[chunk as usize];
+                if docs.is_some_and(|ds| !ds.contains(&c.doc)) {
+                    continue;
+                }
+                let tf = tf as f64;
+                let norm = 1.0 - B + B * c.n_words as f64 / self.avg_words;
+                *scores.entry(chunk).or_default() += term.idf * tf * (K1 + 1.0) / (tf + K1 * norm);
+            }
+        }
+        let mut ranked: Vec<(u32, f32)> = scores.into_iter().map(|(c, s)| (c, s as f32)).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.into_iter().take(limit).map(|(c, s)| self.hit(c as usize, s)).collect()
+    }
+
+    /// Поиск: BM25, а с переранжированием — лучшие `limit` из [`RERANK_CANDIDATES`] кандидатов.
+    pub fn search(&self, query: &str, limit: usize, reranker: Option<&Reranker>) -> Vec<Hit> {
+        let Some(reranker) = reranker else { return self.search_bm25(query, limit) };
+        let candidates = self.search_bm25(query, limit.max(RERANK_CANDIDATES as usize));
+        let mut hits = reranker.rerank(query, &self.operators, candidates);
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Чистый BM25 с подсказками: сначала первый фрагмент названной сцены, потом фрагменты
+    /// досье названных операторов, потом куски с дословной цитатой, потом остальное.
+    pub fn search_bm25(&self, query: &str, limit: usize) -> Vec<Hit> {
+        let mut hits: Vec<Hit> = Vec::new();
+        let push = |hits: &mut Vec<Hit>, h: Hit| {
+            if hits.len() < limit && !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
+                hits.push(h);
+            }
         };
-        Ok(crate::names::Names::new(rows.iter().map(|r| (r.get(0), r.get(1)))))
+        // названная в вопросе сцена — её первый кусок: там краткое содержание, а BM25
+        // по словам названия поднимает любые куски сцены, часто без него
+        let mut scenes: Vec<usize> = match_scenes(query, &self.scenes)
+            .iter()
+            .flat_map(|t| self.by_title.get(t).into_iter().flatten().copied())
+            .collect();
+        scenes.sort_by(|&a, &b| self.docs[a].external_id.cmp(&self.docs[b].external_id));
+        for d in scenes {
+            push(&mut hits, self.hit(self.docs[d].first_chunk, 0.0));
+        }
+        // имя оператора — лучшие фрагменты его досье: иначе имя тонет в десятках сцен,
+        // где персонаж просто говорит, и досье не попадает даже в первую шестёрку
+        let names = find_names(query, &self.operators);
+        if !names.is_empty() {
+            let docs: HashSet<usize> = names
+                .iter()
+                .flat_map(|n| self.by_title.get(&format!("{OPERATOR_FILE}{n}")).into_iter().flatten().copied())
+                .collect();
+            for h in self.bm25(query, (ENTITY_CHUNKS * names.len()).min(limit), Some(&docs)) {
+                push(&mut hits, h);
+            }
+        }
+        let bm25 = self.bm25(query, limit, None);
+        // у найденных по названию и по цитате — оценка лучшего из BM25
+        let best = bm25.first().map_or(0.0, |h| h.score);
+        hits.iter_mut().filter(|h| h.score == 0.0).for_each(|h| h.score = best);
+        // цитата в вопросе — куски, где она есть дословно (без учёта регистра)
+        if let Some(quote) = crate::rerank::quoted(query).filter(|q| q.split_whitespace().count() >= 3) {
+            let quote = quote.trim().to_lowercase();
+            let found = self.chunks.iter().enumerate().filter(|(_, c)| c.lower.contains(&quote)).take(QUOTE_CHUNKS);
+            for (i, _) in found.collect::<Vec<_>>() {
+                push(&mut hits, self.hit(i, best));
+            }
+        }
+        for h in bm25 {
+            push(&mut hits, h);
+        }
+        hits
+    }
+}
+
+/// Хранилище документов и построенные по нему индексы коллекций.
+pub struct Index {
+    dir: PathBuf,
+    store: tl_data::Store,
+    collections: HashMap<String, Arc<Collection>>,
+    /// Переранжирование кандидатов BM25 (см. [`crate::rerank`]); без него — чистый BM25.
+    reranker: Option<Reranker>,
+}
+
+impl Index {
+    /// Открывает хранилище tl-data в каталоге `dir`. Индекс коллекции строится при первом поиске.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Index> {
+        let dir = dir.as_ref().to_path_buf();
+        let store = tl_data::Store::open(&dir)?;
+        Ok(Index { dir, store, collections: HashMap::new(), reranker: None })
     }
 
-    /// Канонические документы коллекции (для генерации обучающих пар).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn store(&self) -> &tl_data::Store {
+        &self.store
+    }
+
+    /// Строит индекс коллекции заново.
+    pub fn rebuild(&mut self, collection: &str, cfg: &ChunkConfig) -> Arc<Collection> {
+        let c = Arc::new(Collection::build(self.store.documents(collection), cfg));
+        self.collections.insert(collection.to_string(), c.clone());
+        c
+    }
+
+    /// Индекс коллекции (строится при первом обращении).
+    pub fn collection(&mut self, collection: &str) -> Arc<Collection> {
+        match self.collections.get(collection) {
+            Some(c) => c.clone(),
+            None => self.rebuild(collection, &ChunkConfig::default()),
+        }
+    }
+
+    /// Проверенные русские названия коллекции (`tl-data aliases`).
+    pub fn names(&mut self, collection: &str) -> Result<crate::names::Names> {
+        let pairs = self.store.aliases_of(collection).filter(|a| a.verified).map(|a| (a.alias.clone(), a.canonical.clone()));
+        Ok(crate::names::Names::new(pairs.collect::<Vec<_>>()))
+    }
+
+    /// Канонические документы коллекции по `external_id` (для генерации обучающих пар).
     pub fn documents(&mut self, collection: &str) -> Result<Vec<crate::qa::Doc>> {
-        let rows = self.client.query(
-            "SELECT title, coalesce(metadata->>'kind', ''), body FROM documents
-             WHERE collection = $1 AND canon ORDER BY external_id",
-            &[&collection],
-        )?;
-        Ok(rows.iter().map(|r| crate::qa::Doc { title: r.get(0), kind: r.get(1), body: r.get(2) }).collect())
+        let mut docs: Vec<&tl_data::Document> = self.store.documents(collection).filter(|d| d.canon).collect();
+        docs.sort_by(|a, b| a.external_id.cmp(&b.external_id));
+        Ok(docs
+            .into_iter()
+            .map(|d| crate::qa::Doc {
+                title: d.title.clone(),
+                kind: d.metadata["kind"].as_str().unwrap_or("").to_string(),
+                body: d.body.clone(),
+            })
+            .collect())
     }
 
-    /// Поиск с учётом сущностей: если в запросе есть имя оператора, сначала идут лучшие
-    /// фрагменты его досье, затем обычная выдача BM25. Без этого имя тонет в десятках сцен,
-    /// где персонаж просто говорит, и досье не попадает даже в первую шестёрку.
-    pub fn set_reranker(&mut self, reranker: Option<crate::rerank::Reranker>) {
+    pub fn set_reranker(&mut self, reranker: Option<Reranker>) {
         self.reranker = reranker;
     }
 
@@ -219,136 +320,58 @@ impl Index {
 
     /// Поиск: BM25, а с переранжированием — лучшие `limit` из [`RERANK_CANDIDATES`] кандидатов.
     pub fn search(&mut self, collection: &str, query: &str, limit: i64) -> Result<Vec<Hit>> {
-        if self.reranker.is_none() {
-            return self.search_bm25(collection, query, limit);
-        }
-        let candidates = self.search_bm25(collection, query, limit.max(RERANK_CANDIDATES))?;
-        let names = self.operator_names(collection)?.to_vec();
-        let reranker = self.reranker.as_ref().unwrap();
-        let mut hits = reranker.rerank(query, &names, candidates);
-        hits.truncate(limit.max(0) as usize);
-        Ok(hits)
+        let c = self.collection(collection);
+        Ok(c.search(query, limit.max(0) as usize, self.reranker.as_ref()))
     }
 
-    /// Чистый BM25: сначала фрагменты досье названных в запросе операторов, потом остальное.
+    /// Чистый BM25 (с подсказками по сценам, именам и цитатам), без переранжирования.
     pub fn search_bm25(&mut self, collection: &str, query: &str, limit: i64) -> Result<Vec<Hit>> {
-        self.ensure_postings(collection)?;
-        let names = find_names(query, self.operator_names(collection)?);
-        let mut hits: Vec<Hit> = Vec::new();
-        // названная в вопросе сцена — её первый кусок: там краткое содержание, а BM25
-        // по словам названия поднимает любые куски сцены, часто без него
-        let scenes = match_scenes(query, self.scene_titles(collection)?);
-        if !scenes.is_empty() {
-            let rows = self.client.query(
-                "SELECT c.id, d.title, d.canon, c.text, 0::REAL FROM chunks c JOIN documents d ON d.id = c.doc_id
-                 WHERE d.collection = $1 AND d.title = ANY($2) AND c.idx = 0 ORDER BY d.external_id LIMIT $3",
-                &[&collection, &scenes, &limit],
-            )?;
-            hits = rows_to_hits(&rows);
-        }
-        if !names.is_empty() {
-            let titles: Vec<String> = names.iter().map(|n| format!("{OPERATOR_FILE}{n}")).collect();
-            let per_name = (ENTITY_CHUNKS * names.len()) as i64;
-            let sql = SEARCH.replace("WHERE d.collection = $1", "WHERE d.collection = $1 AND d.title = ANY($4)");
-            for h in rows_to_hits(&self.client.query(&sql, &[&collection, &query, &per_name.min(limit), &titles])?) {
-                if (hits.len() as i64) < limit && !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
-                    hits.push(h);
-                }
-            }
-        }
-        let bm25 = rows_to_hits(&self.client.query(SEARCH, &[&collection, &query, &limit])?);
-        // у найденных по названию — оценка лучшего из BM25, как у цитат
-        let best = bm25.first().map_or(0.0, |h| h.score);
-        hits.iter_mut().filter(|h| h.score == 0.0).for_each(|h| h.score = best);
-        // цитата в вопросе — куски, где она есть дословно (с оценкой лучшего из BM25)
-        if let Some(quote) = crate::rerank::quoted(query).filter(|q| q.split_whitespace().count() >= 3) {
-            let pattern = format!("%{}%", quote.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-            let rows = self.client.query(
-                "SELECT c.id, d.title, d.canon, c.text, $3::REAL FROM chunks c JOIN documents d ON d.id = c.doc_id
-                 WHERE d.collection = $1 AND c.text ILIKE $2 ORDER BY c.id LIMIT $4",
-                &[&collection, &pattern, &best, &QUOTE_CHUNKS],
-            )?;
-            for h in rows_to_hits(&rows) {
-                if (hits.len() as i64) < limit && !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
-                    hits.push(h);
-                }
-            }
-        }
-        for h in bm25 {
-            if hits.len() as i64 >= limit {
-                break;
-            }
-            if !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
-                hits.push(h);
-            }
-        }
-        Ok(hits)
+        Ok(self.collection(collection).search_bm25(query, limit.max(0) as usize))
     }
 
-    /// Полные названия сцен «Событие — Сцена» в порядке документов (запоминаются на сеанс).
-    pub fn scene_titles(&mut self, collection: &str) -> Result<&[String]> {
-        if !self.scenes.contains_key(collection) {
-            let rows = self.client.query(
-                "SELECT title FROM documents WHERE collection = $1 AND metadata->>'kind' = 'story' ORDER BY external_id",
-                &[&collection],
-            )?;
-            self.scenes.insert(collection.to_string(), rows.iter().map(|r| r.get(0)).collect());
-        }
-        Ok(&self.scenes[collection])
+    /// Имена из названий досье «Operator file: X», длинные первыми.
+    pub fn operator_names(&mut self, collection: &str) -> Result<Vec<String>> {
+        Ok(self.collection(collection).operator_names().to_vec())
     }
 
-    /// Имена из названий досье «Operator file: X», длинные первыми (запоминаются на сеанс).
-    pub fn operator_names(&mut self, collection: &str) -> Result<&[String]> {
-        if !self.operators.contains_key(collection) {
-            let rows = self.client.query(
-                "SELECT DISTINCT substr(title, length($2) + 1) FROM documents
-                 WHERE collection = $1 AND starts_with(title, $2)",
-                &[&collection, &OPERATOR_FILE],
-            )?;
-            let mut names: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
-            names.sort_by_key(|n: &String| std::cmp::Reverse(n.len()));
-            self.operators.insert(collection.to_string(), names);
-        }
-        Ok(&self.operators[collection])
+    /// Полные названия сцен «Событие — Сцена» в порядке документов.
+    pub fn scene_titles(&mut self, collection: &str) -> Result<Vec<String>> {
+        Ok(self.collection(collection).scene_titles().to_vec())
     }
 }
 
-/// Много поисков сразу: `threads` потоков, у каждого своё соединение с базой (у Postgres
-/// на соединение — отдельный процесс, так что запросы правда идут параллельно).
-/// Повторяющиеся запросы выполняются один раз. Прогресс печатается в stderr.
-/// С `rerank` (путь к ранжировщику) каждый поток переранжирует найденное.
+/// Много поисков сразу в `threads` потоках над одним индексом. Повторяющиеся запросы
+/// выполняются один раз. Прогресс печатается в stderr. С `rerank` (путь к ранжировщику)
+/// найденное переранжируется.
 pub fn search_many(
-    url: &str,
+    index: &mut Index,
     collection: &str,
     queries: &[String],
     limit: i64,
     threads: usize,
     rerank: Option<&str>,
-) -> Result<std::collections::HashMap<String, Vec<Hit>>> {
+) -> Result<HashMap<String, Vec<Hit>>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let coll = index.collection(collection);
+    let reranker = rerank.map(Reranker::load).transpose()?;
     let mut unique: Vec<&String> = queries.iter().collect();
     unique.sort();
     unique.dedup();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let t0 = std::time::Instant::now();
-    type Found = Vec<(String, Vec<Hit>)>;
-    let parts: Vec<Result<Found>> = std::thread::scope(|s| {
+    let parts: Vec<Vec<(String, Vec<Hit>)>> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.max(1))
             .map(|_| {
-                s.spawn(|| -> Result<Found> {
-                    let mut index = Index::connect(url)?;
-                    if let Some(path) = rerank {
-                        index.set_reranker(Some(crate::rerank::Reranker::load(path)?));
-                    }
+                s.spawn(|| {
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(q) = unique.get(i) else { return Ok(out) };
-                        out.push(((*q).clone(), index.search(collection, q, limit)?));
+                        let Some(q) = unique.get(i) else { return out };
+                        out.push(((*q).clone(), coll.search(q, limit.max(0) as usize, reranker.as_ref())));
                         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n.is_multiple_of(500) || n == unique.len() {
-                            eprintln!("search: {n}/{} ({:.0}s)", unique.len(), t0.elapsed().as_secs_f64());
+                        if n.is_multiple_of(5000) || n == unique.len() {
+                            eprintln!("search: {n}/{} ({:.1}s)", unique.len(), t0.elapsed().as_secs_f64());
                         }
                     }
                 })
@@ -356,11 +379,7 @@ pub fn search_many(
             .collect();
         workers.into_iter().map(|w| w.join().expect("search thread panicked")).collect()
     });
-    let mut all = std::collections::HashMap::new();
-    for part in parts {
-        all.extend(part?);
-    }
-    Ok(all)
+    Ok(parts.into_iter().flatten().collect())
 }
 
 const OPERATOR_FILE: &str = "Operator file: ";
@@ -399,13 +418,7 @@ pub fn match_scenes(query: &str, titles: &[String]) -> Vec<String> {
 /// Сколько фрагментов досье брать на каждое имя из запроса.
 const ENTITY_CHUNKS: usize = 2;
 /// Сколько кусков с дословной цитатой брать (одна реплика бывает в нескольких сценах).
-const QUOTE_CHUNKS: i64 = 3;
-
-fn rows_to_hits(rows: &[postgres::Row]) -> Vec<Hit> {
-    rows.iter()
-        .map(|r| Hit { chunk_id: r.get(0), title: r.get(1), canon: r.get(2), text: r.get(3), score: r.get(4) })
-        .collect()
-}
+const QUOTE_CHUNKS: usize = 3;
 
 /// Имена из `names` (длинные первыми), встречающиеся в тексте целым словом и с учётом регистра:
 /// «W» находится в «Где родилась W?», но не в «What» и не в «Warfarin»; «Ch'en's» даёт «Ch'en».

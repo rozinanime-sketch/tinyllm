@@ -48,7 +48,7 @@ impl Chat {
     }
 }
 
-pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, db_url: String, initial_model: Option<String>) {
+pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initial_model: Option<String>) {
     let mut model: Option<OwnModel> = None;
     let load = |path: &str| OwnModel::load(path, TOKENIZER_PATH).map_err(|e| format!("{path}: {e}"));
     if let Some(path) = initial_model {
@@ -61,7 +61,6 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, db_url: String, initial_model: 
             Err(e) => eprintln!("could not load model: {e}"),
         }
     }
-    let mut index: Option<Index> = None;
 
     for job in jobs {
         match job {
@@ -75,20 +74,10 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, db_url: String, initial_model: 
             Job::Ask { id } => {
                 let question = chat.history.lock().unwrap().iter().find(|m| m.id == id).map(|m| m.question.clone());
                 let Some(question) = question else { continue };
-                if index.is_none() {
-                    index = Index::connect(&db_url).map_err(|e| eprintln!("database: {e}")).ok();
-                    if let Some(ix) = index.as_mut() {
-                        ix.set_reranker(tl_rag::rerank::load_default());
-                    }
-                }
-                let error = match (&model, index.as_mut()) {
-                    (None, _) => Some("модель не загружена: выберите её на вкладке «Модели»".to_string()),
-                    (_, None) => Some("нет связи с базой данных (контейнер Postgres tinyllm-pg)".to_string()),
-                    (Some(m), Some(ix)) => answer(&chat, id, &question, m, ix).err(),
+                let error = match &model {
+                    None => Some("модель не загружена: выберите её на вкладке «Модели»".to_string()),
+                    Some(m) => answer(&chat, id, &question, m, &index).err(),
                 };
-                if error.is_some() {
-                    index = None; // переподключимся к базе в следующий раз
-                }
                 chat.finish(id, error);
             }
         }
@@ -96,10 +85,15 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, db_url: String, initial_model: 
 }
 
 /// Поиск, промпт и генерация с рассылкой каждого куска ответа.
-fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &mut Index) -> Result<(), String> {
-    let normalized = index.names(COLLECTION).map_err(|e| e.to_string())?.normalize(question);
-    let query = expand_query(&normalized);
-    let hits = index.search(COLLECTION, &query, 6).map_err(|e| e.to_string())?;
+fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<Index>) -> Result<(), String> {
+    // индекс занят только на время поиска: вкладка «Данные» не ждёт генерацию ответа
+    let (normalized, query, hits) = {
+        let mut index = index.lock().unwrap();
+        let normalized = index.names(COLLECTION).map_err(|e| e.to_string())?.normalize(question);
+        let query = expand_query(&normalized);
+        let hits = index.search(COLLECTION, &query, 6).map_err(|e| e.to_string())?;
+        (normalized, query, hits)
+    };
     if hits.is_empty() {
         return Err("в текстах игры ничего не нашлось. Это помощник по лору, а не собеседник: спросите о персонаже, \
                     месте или сцене, например «Какая раса у Амии?»"

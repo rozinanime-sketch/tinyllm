@@ -6,7 +6,7 @@
 //!   tl-rag eval [вопросы.jsonl] [--verbose true]
 //!   tl-rag ask <вопрос...> [--dry-run] [--k N] [--collection C] [--llm-url URL] [--llm-model M]
 //!
-//! База — DATABASE_URL (по умолчанию контейнер tinyllm-pg на 5434).
+//! Хранилище документов — каталог TL_STORE (по умолчанию data/store, его наполняет tl-data).
 //! Отвечает своя модель (TL_MODEL, TL_TOKENIZER) или, с `--backend openai`, внешняя LLM:
 //! TL_LLM_URL (http://localhost:11434/v1, это Ollama), TL_LLM_MODEL (qwen2.5:3b), TL_LLM_API_KEY.
 
@@ -21,9 +21,9 @@ use tl_rag::{
     OwnModel, Result,
 };
 
-const DEFAULT_DB: &str = "postgresql://tinyllm:tinyllm@localhost:5434/tinyllm";
+const DEFAULT_STORE: &str = "data/store";
 const USAGE: &str = "usage:
-  tl-rag index [collection=arknights]
+  tl-rag index [collection=arknights]   builds the search index and prints its size
   tl-rag search <query...> [--collection C] [--k N]
   tl-rag ask <question...> [--dry-run] [--show-prompt] [--k N (6)] [--collection C]
       --backend own|openai (own)
@@ -32,11 +32,13 @@ const USAGE: &str = "usage:
   tl-rag eval [questions=data/eval/lore.jsonl] [--verbose true]   whole path question -> search -> own model
   tl-rag train-rerank [out=data/models/rerank.tlb] [--threads N (10)]   reranker of search results (gradient boosting)
       ask/eval/make-qa use data/models/rerank.tlb if it exists; --rerank PATH|off to choose
+  tl-rag dump-search <out.tsv> [--k N] [--from old.tsv]   search results for the eval questions and every 4th
+      generator draft, or for the queries of an earlier dump (to compare search implementations)
   tl-rag leaks <pairs.jsonl>   prompt features that give away the answer without reading the question (shortcuts)
   tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)
       --retrieved F (0)  share of pairs whose sources come from the real search, as when answering
                          (needs --tokenizer and --ctx N (512) of the model: sources are cut to fit it;
-                         --threads N (10) parallel database connections)";
+                         --threads N (10) parallel searches)";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -51,6 +53,23 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Выдача поиска по строке на запрос: запрос, затем куски «документ|начало текста»
+/// (id кусков у разных реализаций свои).
+fn write_dump(path: &str, found: &std::collections::HashMap<String, Vec<tl_rag::Hit>>) -> Result<()> {
+    let mut out = BufWriter::new(File::create(path)?);
+    let mut keys: Vec<&String> = found.keys().collect();
+    keys.sort();
+    for q in keys {
+        let hits: Vec<String> = found[q]
+            .iter()
+            .map(|h| format!("{}|{}", h.title, h.text.lines().nth(1).unwrap_or("").chars().take(40).collect::<String>()))
+            .collect();
+        writeln!(out, "{q}\t{}", hits.join("\t"))?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -73,6 +92,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut ctx = 512usize;
     let mut threads = 10usize;
     let mut rerank_path: Option<String> = None;
+    let mut from_file: Option<String> = None;
     let mut llm_url = env_or("TL_LLM_URL", "http://localhost:11434/v1");
     let mut llm_model = env_or("TL_LLM_MODEL", "qwen2.5:3b");
     let mut it = args.into_iter();
@@ -92,6 +112,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--retrieved" => retrieved = value("--retrieved")?.parse().ok().filter(|f| (0.0..=1.0).contains(f)).ok_or("bad --retrieved (0..1)")?,
             "--ctx" => ctx = value("--ctx")?.parse().map_err(|_| "bad --ctx")?,
             "--rerank" => rerank_path = Some(value("--rerank")?),
+            "--from" => from_file = Some(value("--from")?),
             "--threads" => threads = value("--threads")?.parse().map_err(|_| "bad --threads")?,
             "--llm-url" => llm_url = value("--llm-url")?,
             "--llm-model" => llm_model = value("--llm-model")?,
@@ -101,7 +122,7 @@ fn run(args: Vec<String>) -> Result<()> {
     }
     let Some((cmd, rest)) = words.split_first() else { return Err(USAGE.into()) };
     let text = rest.join(" ");
-    let mut index = Index::connect(&env_or("DATABASE_URL", DEFAULT_DB))?;
+    let mut index = Index::open(env_or("TL_STORE", DEFAULT_STORE))?;
     // переранжирование найденного: по умолчанию — обученный ранжировщик, если он есть
     let rerank_path: Option<String> = match rerank_path.as_deref() {
         Some("off") => None,
@@ -117,8 +138,8 @@ fn run(args: Vec<String>) -> Result<()> {
         "index" => {
             let coll = if text.is_empty() { collection } else { text };
             let t0 = Instant::now();
-            let (docs, chunks) = index.rebuild(&coll, &ChunkConfig::default())?;
-            println!("{coll}: {docs} documents -> {chunks} chunks in {:.1}s", t0.elapsed().as_secs_f32());
+            let c = index.rebuild(&coll, &ChunkConfig::default());
+            println!("{coll}: {} documents -> {} chunks in {:.1}s", c.n_docs(), c.n_chunks(), t0.elapsed().as_secs_f32());
         }
         "search" if !text.is_empty() => {
             for (i, h) in index.search(&collection, &text, k)?.iter().enumerate() {
@@ -228,6 +249,32 @@ fn run(args: Vec<String>) -> Result<()> {
             println!("answer: key words present (or \"no answer\" where there is none); cite: [n] points to it.");
             println!("({:.1}s)", t0.elapsed().as_secs_f32());
         }
+        "dump-search" if !text.is_empty() && from_file.is_some() => {
+            let from = std::fs::read_to_string(from_file.as_deref().unwrap())?;
+            let queries: Vec<String> = from.lines().filter_map(|l| l.split('\t').next()).map(str::to_string).collect();
+            let t0 = Instant::now();
+            let found = tl_rag::index::search_many(&mut index, &collection, &queries, k, threads, rerank_path.as_deref())?;
+            eprintln!("{} queries in {:.2}s", queries.len(), t0.elapsed().as_secs_f32());
+            write_dump(&text, &found)?;
+        }
+        "dump-search" if !text.is_empty() => {
+            let docs = index.documents(&collection)?;
+            let names = index.names(&collection)?;
+            let mut questions: Vec<String> = lore_eval::load("data/eval/lore-v2.jsonl")?.into_iter().map(|q| q.q).collect();
+            let mut i = 0;
+            qa::generate_mixed(&docs, &qa_cfg, &mut tl_tensor::Rng::new(1), &mut |d, _| {
+                i += 1;
+                if i % 4 == 0 {
+                    questions.push(d.question.clone());
+                }
+                Some(None)
+            });
+            let queries: Vec<String> = questions.iter().map(|q| expand_query(&names.normalize(q))).collect();
+            let t0 = Instant::now();
+            let found = tl_rag::index::search_many(&mut index, &collection, &queries, k, threads, rerank_path.as_deref())?;
+            eprintln!("{} queries in {:.1}s", queries.len(), t0.elapsed().as_secs_f32());
+            write_dump(&text, &found)?;
+        }
         "leaks" => {
             let rows = tl_rag::leaks::load(&text)?;
             println!("{} examples. Guessing by majority for each feature value, vs without it:\n", rows.len());
@@ -273,8 +320,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 Some(None)
             });
             let queries: Vec<String> = items.iter().map(|i| i.0.clone()).collect();
-            let db = env_or("DATABASE_URL", DEFAULT_DB);
-            let found = tl_rag::index::search_many(&db, &collection, &queries, tl_rag::index::RERANK_CANDIDATES, threads, None)?;
+            let found =
+                tl_rag::index::search_many(&mut index, &collection, &queries, tl_rag::index::RERANK_CANDIDATES, threads, None)?;
 
             // группа — кандидаты на один вопрос; без нужного среди кандидатов учиться нечему
             struct Part {
@@ -406,8 +453,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     })
                 });
                 eprintln!("{} drafts from the real search, {threads} threads", queries.len());
-                let db = env_or("DATABASE_URL", DEFAULT_DB);
-                let found = tl_rag::index::search_many(&db, &collection, &queries, k, threads, rerank_path.as_deref())?;
+                let found = tl_rag::index::search_many(&mut index, &collection, &queries, k, threads, rerank_path.as_deref())?;
                 qa::generate_mixed(&docs, &qa_cfg, &mut rng, &mut |d, _| {
                     let (normalized, query, mut own) = plan(d)?;
                     let hits = found.get(&query).filter(|h| !h.is_empty());

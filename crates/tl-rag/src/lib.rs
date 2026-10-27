@@ -1,6 +1,6 @@
 //! tl-rag: ответы на вопросы по собранным текстам (retrieval-augmented generation).
 //!
-//! 1. `Index::rebuild` режет документы на фрагменты и считает статистику BM25.
+//! 1. `Index` режет документы из хранилища tl-data на фрагменты и строит обратный индекс.
 //! 2. `Index::search` находит фрагменты, подходящие к вопросу.
 //! 3. `build_prompt` собирает из них нумерованные источники для LLM.
 //! 4. `Generator` (сейчас — OpenAI-совместимый сервер) пишет ответ со ссылками [1], [2]...
@@ -14,6 +14,7 @@ pub mod rerank;
 pub mod names;
 pub mod own;
 pub mod qa;
+pub mod text;
 
 pub use chunk::{chunk_document, ChunkConfig};
 pub use index::{Hit, Index};

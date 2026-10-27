@@ -1,13 +1,13 @@
-//! tl-data: сбор текстов из разных источников в PostgreSQL.
+//! tl-data: сбор текстов из разных источников в своё хранилище на файлах.
 //!
 //! Каждый источник реализует [`Source`] и отдаёт [`Document`]ы. [`Store`] сохраняет их
-//! в таблицу `documents`. Повторный сбор обновляет записи, а не дублирует их.
+//! в `documents.jsonl`. Повторный сбор обновляет записи, а не дублирует их.
 
 pub mod arknights;
 mod store;
 pub mod wiki;
 
-pub use store::{Stats, Store};
+pub use store::{Alias, Stats, Store};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
