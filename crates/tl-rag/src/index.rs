@@ -104,6 +104,8 @@ pub struct Index {
     client: Client,
     /// Имена операторов коллекции (из названий досье) — для поиска по сущности.
     operators: std::collections::HashMap<String, Vec<String>>,
+    /// Названия сцен коллекции (в порядке документов) — для поиска сцены по названию.
+    scenes: std::collections::HashMap<String, Vec<String>>,
     /// Коллекции, у которых обратный индекс точно заполнен.
     postings: std::collections::HashSet<String>,
     /// Переранжирование кандидатов BM25 (см. [`crate::rerank`]); без него — чистый BM25.
@@ -117,7 +119,7 @@ impl Index {
     pub fn connect(url: &str) -> Result<Index> {
         let mut client = Client::connect(url, NoTls)?;
         client.batch_execute(SCHEMA)?;
-        Ok(Index { client, operators: Default::default(), postings: Default::default(), reranker: None })
+        Ok(Index { client, operators: Default::default(), scenes: Default::default(), postings: Default::default(), reranker: None })
     }
 
     /// Перестраивает фрагменты коллекции из таблицы documents и пересчитывает статистику BM25.
@@ -233,17 +235,34 @@ impl Index {
         self.ensure_postings(collection)?;
         let names = find_names(query, self.operator_names(collection)?);
         let mut hits: Vec<Hit> = Vec::new();
+        // названная в вопросе сцена — её первый кусок: там краткое содержание, а BM25
+        // по словам названия поднимает любые куски сцены, часто без него
+        let scenes = match_scenes(query, self.scene_titles(collection)?);
+        if !scenes.is_empty() {
+            let rows = self.client.query(
+                "SELECT c.id, d.title, d.canon, c.text, 0::REAL FROM chunks c JOIN documents d ON d.id = c.doc_id
+                 WHERE d.collection = $1 AND d.title = ANY($2) AND c.idx = 0 ORDER BY d.external_id LIMIT $3",
+                &[&collection, &scenes, &limit],
+            )?;
+            hits = rows_to_hits(&rows);
+        }
         if !names.is_empty() {
             let titles: Vec<String> = names.iter().map(|n| format!("{OPERATOR_FILE}{n}")).collect();
             let per_name = (ENTITY_CHUNKS * names.len()) as i64;
             let sql = SEARCH.replace("WHERE d.collection = $1", "WHERE d.collection = $1 AND d.title = ANY($4)");
-            hits = rows_to_hits(&self.client.query(&sql, &[&collection, &query, &per_name.min(limit), &titles])?);
+            for h in rows_to_hits(&self.client.query(&sql, &[&collection, &query, &per_name.min(limit), &titles])?) {
+                if (hits.len() as i64) < limit && !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
+                    hits.push(h);
+                }
+            }
         }
         let bm25 = rows_to_hits(&self.client.query(SEARCH, &[&collection, &query, &limit])?);
+        // у найденных по названию — оценка лучшего из BM25, как у цитат
+        let best = bm25.first().map_or(0.0, |h| h.score);
+        hits.iter_mut().filter(|h| h.score == 0.0).for_each(|h| h.score = best);
         // цитата в вопросе — куски, где она есть дословно (с оценкой лучшего из BM25)
         if let Some(quote) = crate::rerank::quoted(query).filter(|q| q.split_whitespace().count() >= 3) {
             let pattern = format!("%{}%", quote.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-            let best = bm25.first().map_or(0.0, |h| h.score);
             let rows = self.client.query(
                 "SELECT c.id, d.title, d.canon, c.text, $3::REAL FROM chunks c JOIN documents d ON d.id = c.doc_id
                  WHERE d.collection = $1 AND c.text ILIKE $2 ORDER BY c.id LIMIT $4",
@@ -264,6 +283,18 @@ impl Index {
             }
         }
         Ok(hits)
+    }
+
+    /// Полные названия сцен «Событие — Сцена» в порядке документов (запоминаются на сеанс).
+    pub fn scene_titles(&mut self, collection: &str) -> Result<&[String]> {
+        if !self.scenes.contains_key(collection) {
+            let rows = self.client.query(
+                "SELECT title FROM documents WHERE collection = $1 AND metadata->>'kind' = 'story' ORDER BY external_id",
+                &[&collection],
+            )?;
+            self.scenes.insert(collection.to_string(), rows.iter().map(|r| r.get(0)).collect());
+        }
+        Ok(&self.scenes[collection])
     }
 
     /// Имена из названий досье «Operator file: X», длинные первыми (запоминаются на сеанс).
@@ -333,6 +364,38 @@ pub fn search_many(
 }
 
 const OPERATOR_FILE: &str = "Operator file: ";
+/// Сколько сцен брать по одному названию («0-1» — это и Before, и After Operation).
+const SCENE_DOCS: usize = 2;
+
+/// Сцены (полные названия из `titles`), названные в вопросе. Полное короткое название
+/// («IW-9 Sui-Xiang (Before Operation)») находится в любом вопросе; без части в скобках
+/// («1-7 The Tyrant») или один код («0-1») — только в вопросе о сцене, иначе «Azure»
+/// или «Belonging» находились бы в вопросах совсем не про сцены.
+pub fn match_scenes(query: &str, titles: &[String]) -> Vec<String> {
+    let short = |t: &str| t.split_once(" — ").map_or(t, |(_, r)| r).to_string();
+    let base = |t: &str| {
+        let s = short(t);
+        s.rsplit_once(" (").map_or(s.clone(), |(b, _)| b.to_string())
+    };
+    let code = |t: &str| {
+        let s = short(t);
+        let c = s.split(' ').next().unwrap_or("").to_string();
+        (c.contains('-') && c.chars().any(|ch| ch.is_ascii_digit())).then_some(c)
+    };
+    let scene_question = crate::rerank::asks_about_scene(query);
+    let keys: [&dyn Fn(&str) -> Option<String>; 3] =
+        [&|t| Some(short(t)), &|t| scene_question.then(|| base(t)), &|t| if scene_question { code(t) } else { None }];
+    for key in keys {
+        let mut names: Vec<String> = titles.iter().filter_map(|t| key(t)).filter(|k| k.len() > 2).collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        names.dedup();
+        let found = find_names(query, &names);
+        if !found.is_empty() {
+            return titles.iter().filter(|t| key(t).is_some_and(|k| found.contains(&k))).take(SCENE_DOCS).cloned().collect();
+        }
+    }
+    Vec::new()
+}
 /// Сколько фрагментов досье брать на каждое имя из запроса.
 const ENTITY_CHUNKS: usize = 2;
 /// Сколько кусков с дословной цитатой брать (одна реплика бывает в нескольких сценах).
@@ -381,5 +444,26 @@ mod tests {
         assert_eq!(find_names("Who is Ch'en the Holungday?", &names), ["Ch'en the Holungday"]);
         assert_eq!(find_names("Amiya and W", &names), ["Amiya", "W"]);
         assert!(find_names("Who is Amiyas?", &names).is_empty());
+    }
+
+    #[test]
+    fn finds_scenes_by_title_base_or_code() {
+        let titles: Vec<String> = [
+            "Evil Time Part 1 — 0-1 Collapse (Before Operation)",
+            "Evil Time Part 1 — 0-1 Collapse (After Operation)",
+            "Evil Time Part 1 — 0-10 Ruin (Before Operation)",
+            "Azure — Azure (Interlude)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(match_scenes("Кратко перескажи 0-1 Collapse (After Operation).", &titles), [titles[1].clone()]);
+        assert_eq!(match_scenes("What happens in 0-1 Collapse?", &titles), titles[..2]);
+        assert_eq!(match_scenes("Что происходит в 0-1?", &titles), titles[..2]);
+        assert_eq!(match_scenes("Что происходит в 0-10?", &titles), [titles[2].clone()]);
+        assert_eq!(match_scenes("What happens in Azure (Interlude)?", &titles), [titles[3].clone()]);
+        // не вопрос о сцене: только полное название
+        assert!(match_scenes("Who is Azure?", &titles).is_empty());
+        assert!(match_scenes("Where was 0-1 recorded?", &titles).is_empty());
     }
 }

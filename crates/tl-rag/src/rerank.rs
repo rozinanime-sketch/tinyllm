@@ -58,6 +58,11 @@ pub fn quoted(q: &str) -> Option<&str> {
     None
 }
 
+/// Вопрос о сцене: «what happens», «происходит», «перескажи»...
+pub fn asks_about_scene(query: &str) -> bool {
+    words(query).iter().any(|w| crate::qa::SCENE_WORDS.contains(&w.as_str()))
+}
+
 /// Номер спрашиваемого поля: 1..=6 — поля досье, 7 — класс, 0 — не поле.
 fn asked_field(q_words: &[String]) -> usize {
     let has = |list: &[&str]| q_words.iter().any(|w| list.contains(&w.as_str()));
@@ -112,7 +117,7 @@ pub fn features(query: &str, names: &[String], hit: &Hit, rank: usize, best: f32
         quote as u8 as f32,
         field as f32,
         has_field,
-        q_words.iter().any(|w| crate::qa::SCENE_WORDS.contains(&w.as_str())) as u8 as f32,
+        asks_about_scene(query) as u8 as f32,
         (short_title.len() > 3 && query.contains(short_title)) as u8 as f32,
         overlap,
         tri_overlap,
