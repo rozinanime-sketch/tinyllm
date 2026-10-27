@@ -77,6 +77,9 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, db_url: String, initial_model: 
                 let Some(question) = question else { continue };
                 if index.is_none() {
                     index = Index::connect(&db_url).map_err(|e| eprintln!("database: {e}")).ok();
+                    if let Some(ix) = index.as_mut() {
+                        ix.set_reranker(tl_rag::rerank::load_default());
+                    }
                 }
                 let error = match (&model, index.as_mut()) {
                     (None, _) => Some("модель не загружена: выберите её на вкладке «Модели»".to_string()),

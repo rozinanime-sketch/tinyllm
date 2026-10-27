@@ -525,10 +525,8 @@ pub fn generate_mixed(
         .into_iter()
         .filter_map(|d| {
             let kind = d.kind.clone();
+            // что делать с черновиком, решил вызывающий (в том числе выбросить) — не считаем
             if let Some(ex) = retrieve(&d, rng) {
-                if ex.is_none() {
-                    *dropped.entry(kind).or_default() += 1;
-                }
                 return ex;
             }
             let pool = match d.pool {
@@ -545,7 +543,8 @@ pub fn generate_mixed(
         })
         .collect();
     if !dropped.is_empty() {
-        eprintln!("qa: dropped {} of {n_drafts} drafts whose answer did not survive compression: {dropped:?}", n_drafts - examples.len());
+        let n = dropped.values().sum::<usize>();
+        eprintln!("qa: dropped {n} of {n_drafts} drafts whose answer did not survive compression: {dropped:?}");
     }
     examples
 }

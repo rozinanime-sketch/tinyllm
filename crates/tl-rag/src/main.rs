@@ -30,6 +30,8 @@ const USAGE: &str = "usage:
       own:    --model M.tlm (data/models/sft/best.tlm)  --tokenizer T.bpe (data/models/arknights-ru-4k.bpe)
       openai: --llm-url URL  --llm-model M
   tl-rag eval [questions=data/eval/lore.jsonl] [--verbose true]   whole path question -> search -> own model
+  tl-rag train-rerank [out=data/models/rerank.tlb] [--threads N (10)]   reranker of search results (gradient boosting)
+      ask/eval/make-qa use data/models/rerank.tlb if it exists; --rerank PATH|off to choose
   tl-rag leaks <pairs.jsonl>   prompt features that give away the answer without reading the question (shortcuts)
   tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)
       --retrieved F (0)  share of pairs whose sources come from the real search, as when answering
@@ -70,6 +72,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut retrieved = 0.0f32;
     let mut ctx = 512usize;
     let mut threads = 10usize;
+    let mut rerank_path: Option<String> = None;
     let mut llm_url = env_or("TL_LLM_URL", "http://localhost:11434/v1");
     let mut llm_model = env_or("TL_LLM_MODEL", "qwen2.5:3b");
     let mut it = args.into_iter();
@@ -88,6 +91,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--collection" => collection = value("--collection")?,
             "--retrieved" => retrieved = value("--retrieved")?.parse().ok().filter(|f| (0.0..=1.0).contains(f)).ok_or("bad --retrieved (0..1)")?,
             "--ctx" => ctx = value("--ctx")?.parse().map_err(|_| "bad --ctx")?,
+            "--rerank" => rerank_path = Some(value("--rerank")?),
             "--threads" => threads = value("--threads")?.parse().map_err(|_| "bad --threads")?,
             "--llm-url" => llm_url = value("--llm-url")?,
             "--llm-model" => llm_model = value("--llm-model")?,
@@ -98,6 +102,16 @@ fn run(args: Vec<String>) -> Result<()> {
     let Some((cmd, rest)) = words.split_first() else { return Err(USAGE.into()) };
     let text = rest.join(" ");
     let mut index = Index::connect(&env_or("DATABASE_URL", DEFAULT_DB))?;
+    // переранжирование найденного: по умолчанию — обученный ранжировщик, если он есть
+    let rerank_path: Option<String> = match rerank_path.as_deref() {
+        Some("off") => None,
+        Some(path) => Some(path.to_string()),
+        None if cmd.as_str() == "train-rerank" => None,
+        None => tl_rag::rerank::default_path(),
+    };
+    if let Some(path) = &rerank_path {
+        index.set_reranker(Some(tl_rag::rerank::Reranker::load(path)?));
+    }
 
     match cmd.as_str() {
         "index" => {
@@ -173,7 +187,8 @@ fn run(args: Vec<String>) -> Result<()> {
             let questions = lore_eval::load(path)?;
             let answerer = OwnModel::load(&model_path, &tokenizer_path)?;
             let names = index.names(&collection)?;
-            println!("{} questions from {path}, model {model_path}\n", questions.len());
+            let rr = if index.has_reranker() { "BM25 + reranker" } else { "BM25" };
+            println!("{} questions from {path}, model {model_path}, search: {rr}\n", questions.len());
             let t0 = Instant::now();
             let mut results = Vec::new();
             for q in &questions {
@@ -234,6 +249,135 @@ fn run(args: Vec<String>) -> Result<()> {
             for (types, kinds) in tl_rag::leaks::crosstab(&rows, "any scene", "question kind") {
                 println!("  any scene = {types:<5} {kinds:?}");
             }
+            // все признаки обстановки сразу — бустингом (учится на половине, проверка на другой)
+            println!("\nall prompt features at once (gradient boosting, without the question):");
+            println!("{:<36} {:>8} {:>8}   most used features", "target", "guessed", "without");
+            for l in tl_rag::leaks::measure_boosted(&text)? {
+                let flag = if l.accuracy - l.baseline > 0.15 { "  <-- shortcut" } else { "" };
+                let top: Vec<String> = l.top.iter().map(|(n, g)| format!("{n} {:.0}%", 100.0 * g)).collect();
+                println!("{:<36} {:>7.0}% {:>7.0}%   {}{flag}", l.target, 100.0 * l.accuracy, 100.0 * l.baseline, top.join(", "));
+            }
+        }
+        "train-rerank" => {
+            use tl_rag::rerank::{features, FEATURES};
+            let out = if text.is_empty() { tl_rag::rerank::DEFAULT_PATH } else { text.as_str() };
+            let docs = index.documents(&collection)?;
+            let ru = index.names(&collection)?;
+            let operator_names = index.operator_names(&collection)?.to_vec();
+            // вопросы генератора обучающих пар: известно, что должно быть в нужном фрагменте
+            let mut items: Vec<(String, String, String, String)> = Vec::new(); // (запрос, ответ, сущность, вид)
+            qa::generate_mixed(&docs, &qa_cfg, &mut tl_tensor::Rng::new(1), &mut |d, _| {
+                let query = expand_query(&ru.normalize(&d.question));
+                let kind = d.kind.split(':').next().unwrap_or("").to_string();
+                items.push((query, d.must_contain.clone(), d.entity.clone(), kind));
+                Some(None)
+            });
+            let queries: Vec<String> = items.iter().map(|i| i.0.clone()).collect();
+            let db = env_or("DATABASE_URL", DEFAULT_DB);
+            let found = tl_rag::index::search_many(&db, &collection, &queries, tl_rag::index::RERANK_CANDIDATES, threads, None)?;
+
+            // группа — кандидаты на один вопрос; без нужного среди кандидатов учиться нечему
+            struct Part {
+                data: tl_boost::Dataset,
+                kinds: Vec<String>,
+            }
+            let empty = || Part { data: tl_boost::Dataset { x: Vec::new(), d: FEATURES.len(), y: Vec::new(), groups: Vec::new() }, kinds: Vec::new() };
+            let (mut train, mut test) = (empty(), empty());
+            let mut seen = std::collections::HashSet::new();
+            for (query, must, entity, kind) in &items {
+                if !seen.insert((query, must)) {
+                    continue;
+                }
+                let Some(hits) = found.get(query).filter(|h| !h.is_empty()) else { continue };
+                // нужность: 2 — в куске есть ответ, 1 — другой кусок того же документа (контекст о том же),
+                // 0 — остальное. Без степени 1 ранжировщик ставил под нужный кусок посторонние сцены
+                let answer_docs: Vec<&str> =
+                    hits.iter().filter(|h| h.text.contains(must.as_str())).map(|h| h.title.as_str()).collect();
+                if answer_docs.is_empty() {
+                    continue;
+                }
+                let labels: Vec<f32> = hits
+                    .iter()
+                    .map(|h| if h.text.contains(must.as_str()) { 2.0 } else if answer_docs.contains(&h.title.as_str()) { 1.0 } else { 0.0 })
+                    .collect();
+                let part = if qa::is_eval(entity, 20) { &mut test } else { &mut train };
+                let names = tl_rag::index::find_names(query, &operator_names);
+                let best = hits.iter().map(|h| h.score).fold(0.0, f32::max);
+                for (r, h) in hits.iter().enumerate() {
+                    part.data.x.extend(features(query, &names, h, r, best));
+                }
+                part.data.y.extend(labels);
+                part.data.groups.push(hits.len());
+                part.kinds.push(kind.clone());
+            }
+            println!(
+                "{} questions with the answer among {} BM25 candidates: {} train, {} held out (unseen entities)",
+                train.kinds.len() + test.kinds.len(),
+                tl_rag::index::RERANK_CANDIDATES,
+                train.kinds.len(),
+                test.kinds.len()
+            );
+            let params = tl_boost::Params { trees: 300, depth: 5, learning_rate: 0.1, ..Default::default() };
+            let t0 = Instant::now();
+            let model = tl_boost::train(&train.data, tl_boost::Objective::LambdaRank, &params, FEATURES);
+            println!("trained {} trees in {:.1}s\n", model.n_trees(), t0.elapsed().as_secs_f32());
+
+            // доля вопросов, где нужный фрагмент в первых n: по BM25 и после переранжирования
+            let d = &test.data;
+            let model_scores: Vec<f32> = (0..d.n()).map(|i| model.predict(d.row(i))).collect();
+            let bm25_scores: Vec<f32> = (0..d.n()).map(|i| -d.row(i)[2]).collect(); // по месту в выдаче
+            let hit_at = |scores: &[f32], n: usize, kind: Option<&str>| {
+                let (mut hit, mut total, mut start) = (0, 0, 0);
+                for (gi, &len) in d.groups.iter().enumerate() {
+                    if kind.is_none_or(|k| k == test.kinds[gi]) {
+                        let mut order: Vec<usize> = (start..start + len).collect();
+                        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                        hit += order.iter().take(n).any(|&i| d.y[i] >= 2.0) as usize;
+                        total += 1;
+                    }
+                    start += len;
+                }
+                (hit, total)
+            };
+            println!("answer in the first n candidates (held-out entities):");
+            println!("{:<10} {:>6} {:>14} {:>14} {:>14} {:>14}", "kind", "n", "top-1 BM25", "top-1 rerank", "top-3 BM25", "top-3 rerank");
+            let mut kinds: Vec<&str> = test.kinds.iter().map(String::as_str).collect();
+            kinds.sort();
+            kinds.dedup();
+            for kind in std::iter::once(None).chain(kinds.into_iter().map(Some)) {
+                let pct = |(h, t): (usize, usize)| format!("{:.1}%", 100.0 * h as f32 / t.max(1) as f32);
+                let n = hit_at(&bm25_scores, 1, kind).1;
+                println!(
+                    "{:<10} {:>6} {:>14} {:>14} {:>14} {:>14}",
+                    kind.unwrap_or("ALL"),
+                    n,
+                    pct(hit_at(&bm25_scores, 1, kind)),
+                    pct(hit_at(&model_scores, 1, kind)),
+                    pct(hit_at(&bm25_scores, 3, kind)),
+                    pct(hit_at(&model_scores, 3, kind))
+                );
+            }
+            // доля мест 2–3, занятых кусками того же документа, что и ответ (контекст о том же)
+            let same_doc = |scores: &[f32]| {
+                let (mut same, mut slots, mut start) = (0, 0, 0);
+                for &len in &d.groups {
+                    let mut order: Vec<usize> = (start..start + len).collect();
+                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                    for &i in order.iter().skip(1).take(2) {
+                        same += (d.y[i] >= 1.0) as usize;
+                        slots += 1;
+                    }
+                    start += len;
+                }
+                100.0 * same as f32 / slots.max(1) as f32
+            };
+            println!("places 2–3 taken by the answer's document: BM25 {:.0}%, rerank {:.0}%", same_doc(&bm25_scores), same_doc(&model_scores));
+            println!("\nfeature importance (share of split gain):");
+            for (name, share) in model.importance() {
+                println!("  {name:<28} {:>5.1}% {}", 100.0 * share, "█".repeat((share * 50.0).round() as usize));
+            }
+            std::fs::write(out, model.save())?;
+            println!("\nsaved {out}");
         }
         "make-qa" => {
             let out_dir = std::path::PathBuf::from(if text.is_empty() { "data/sft" } else { text.as_str() });
@@ -263,7 +407,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 });
                 eprintln!("{} drafts from the real search, {threads} threads", queries.len());
                 let db = env_or("DATABASE_URL", DEFAULT_DB);
-                let found = tl_rag::index::search_many(&db, &collection, &queries, k, threads)?;
+                let found = tl_rag::index::search_many(&db, &collection, &queries, k, threads, rerank_path.as_deref())?;
                 qa::generate_mixed(&docs, &qa_cfg, &mut rng, &mut |d, _| {
                     let (normalized, query, mut own) = plan(d)?;
                     let hits = found.get(&query).filter(|h| !h.is_empty());

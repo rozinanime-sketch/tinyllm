@@ -10,6 +10,7 @@ pub mod index;
 pub mod llm;
 pub mod leaks;
 pub mod lore_eval;
+pub mod rerank;
 pub mod names;
 pub mod own;
 pub mod qa;

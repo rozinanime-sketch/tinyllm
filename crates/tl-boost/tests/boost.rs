@@ -1,0 +1,73 @@
+use tl_boost::{ndcg_at, train, Dataset, Model, Objective, Params};
+
+/// Простой генератор (LCG), чтобы тесты не зависели от других крейтов.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// y = XOR(x0 > 0.5, x1 > 0.5); x2 — шум. Одно разбиение тут ничего не даёт — нужны деревья глубже 1.
+fn xor(n: usize, seed: u64) -> Dataset {
+    let mut r = Lcg(seed);
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for _ in 0..n {
+        let (a, b, c) = (r.next(), r.next(), r.next());
+        x.extend([a, b, c]);
+        y.push(((a > 0.5) != (b > 0.5)) as u8 as f32);
+    }
+    Dataset { x, d: 3, y, groups: Vec::new() }
+}
+
+#[test]
+fn logistic_learns_xor_and_ignores_noise() {
+    let (tr, te) = (xor(2000, 1), xor(500, 2));
+    let p = Params { trees: 60, depth: 3, ..Params::default() };
+    let m = train(&tr, Objective::Logistic, &p, &["a", "b", "noise"]);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.95, "accuracy {acc}");
+    let imp = m.importance();
+    assert!(imp[2].0 == "noise" && imp[2].1 < 0.05, "{imp:?}");
+}
+
+/// Группы по 8 кандидатов; нужный (метка 1) — тот, у кого x0 + x1 больше всех, x2 — шум.
+fn ranking(groups: usize, seed: u64) -> Dataset {
+    let mut r = Lcg(seed);
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    for _ in 0..groups {
+        let rows: Vec<[f32; 3]> = (0..8).map(|_| [r.next(), r.next(), r.next()]).collect();
+        let best = (0..8).max_by(|&a, &b| (rows[a][0] + rows[a][1]).total_cmp(&(rows[b][0] + rows[b][1]))).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            x.extend(row);
+            y.push((i == best) as u8 as f32);
+        }
+    }
+    Dataset { x, d: 3, y, groups: vec![8; groups] }
+}
+
+#[test]
+fn lambdarank_puts_the_right_candidate_first() {
+    let (tr, te) = (ranking(400, 3), ranking(200, 4));
+    let p = Params { trees: 100, depth: 4, ..Params::default() };
+    let m = train(&tr, Objective::LambdaRank, &p, &["a", "b", "noise"]);
+    let scores: Vec<f32> = (0..te.n()).map(|i| m.predict(te.row(i))).collect();
+    let random: Vec<f32> = (0..te.n()).map(|i| te.row(i)[2]).collect();
+    let (ndcg, base) = (ndcg_at(&scores, &te.y, &te.groups, 1), ndcg_at(&random, &te.y, &te.groups, 1));
+    assert!(ndcg > 0.8 && base < 0.3, "top-1 hit rate: model {ndcg}, noise {base}");
+}
+
+#[test]
+fn saved_model_predicts_the_same() {
+    let tr = xor(500, 5);
+    let m = train(&tr, Objective::Logistic, &Params { trees: 10, ..Params::default() }, &["a", "b", "c"]);
+    let back = Model::load(&m.save()).unwrap();
+    assert_eq!(back.n_trees(), 10);
+    assert_eq!(back.feature_names, m.feature_names);
+    for i in 0..tr.n() {
+        assert_eq!(back.predict(tr.row(i)), m.predict(tr.row(i)));
+    }
+}

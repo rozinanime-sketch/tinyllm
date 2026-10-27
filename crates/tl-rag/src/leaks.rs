@@ -114,6 +114,95 @@ pub fn crosstab(rows: &[Row], feature: &str, target: &str) -> BTreeMap<String, B
     t
 }
 
+// ---------------------------------------------------------------------------
+// то же бустингом: все признаки сразу
+// ---------------------------------------------------------------------------
+
+/// Числовые признаки обстановки промпта (без самого вопроса).
+pub const NUMERIC: &[&str] = &[
+    "source 1 is a scene",
+    "source 2 is a scene",
+    "source 3 is a scene",
+    "number of sources",
+    "prompt length",
+    "dialogue lines",
+    "dossier field lines",
+    "longest source",
+];
+
+fn numeric(prompt: &str) -> Vec<f32> {
+    let srcs = sources(prompt);
+    let is_scene = |i: usize| srcs.get(i).map_or(-1.0, |s| (source_type(s) == "scene") as u8 as f32);
+    let lines = || srcs.iter().flat_map(|s| s.lines().skip(1));
+    let dialogue = lines().filter(|l| l.split_once(": ").is_some_and(|(w, _)| w.split_whitespace().count() <= 3)).count();
+    let fields = lines().filter(|l| l.starts_with('[')).count();
+    vec![
+        is_scene(0),
+        is_scene(1),
+        is_scene(2),
+        srcs.len() as f32,
+        prompt.split("<|user|>").next().unwrap_or("").chars().count() as f32,
+        dialogue as f32,
+        fields as f32,
+        srcs.iter().map(|s| s.chars().count()).max().unwrap_or(0) as f32,
+    ]
+}
+
+/// Что угадываем: (название, метка 0/1) — по одному бинарному вопросу на цель.
+fn binary_targets(v: &Value) -> Vec<(&'static str, f32)> {
+    let kind = v["kind"].as_str().unwrap_or("").split(':').next().unwrap_or("");
+    let gold = v["gold"].as_u64().unwrap_or(0);
+    vec![
+        ("question is about a dossier field", (kind == "field") as u8 as f32),
+        ("question is \"who says\"", (kind == "who_said") as u8 as f32),
+        ("question is a scene summary", (kind == "summary") as u8 as f32),
+        ("sources contain the answer", (gold > 0) as u8 as f32),
+        ("needed source is [1]", (gold == 1) as u8 as f32),
+    ]
+}
+
+pub struct BoostLeak {
+    pub target: &'static str,
+    /// Доля угаданных на отложенной половине: моделью и «всегда самый частый ответ».
+    pub accuracy: f32,
+    pub baseline: f32,
+    /// Самые важные признаки: (имя, доля выигрыша).
+    pub top: Vec<(String, f64)>,
+}
+
+/// Учит бустинг на чётных примерах, проверяет на нечётных.
+pub fn measure_boosted(path: &str) -> Result<Vec<BoostLeak>> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let rows: Vec<Value> = text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
+    let x: Vec<Vec<f32>> = rows.iter().map(|v| numeric(v["prompt"].as_str().unwrap_or(""))).collect();
+    let targets: Vec<Vec<(&'static str, f32)>> = rows.iter().map(binary_targets).collect();
+    let mut out = Vec::new();
+    let Some(names) = targets.first() else { return Ok(out) };
+    for (t, &(name, _)) in names.iter().enumerate() {
+        let split = |keep: usize| {
+            let idx: Vec<usize> = (0..rows.len()).filter(|i| i % 2 == keep).collect();
+            tl_boost::Dataset {
+                x: idx.iter().flat_map(|&i| x[i].iter().copied()).collect(),
+                d: NUMERIC.len(),
+                y: idx.iter().map(|&i| targets[i][t].1).collect(),
+                groups: Vec::new(),
+            }
+        };
+        let (train, test) = (split(0), split(1));
+        let params = tl_boost::Params { trees: 100, depth: 4, ..Default::default() };
+        let model = tl_boost::train(&train, tl_boost::Objective::Logistic, &params, NUMERIC);
+        let right = (0..test.n()).filter(|&i| (model.probability(test.row(i)) > 0.5) == (test.y[i] > 0.5)).count();
+        let pos = test.y.iter().filter(|&&y| y > 0.5).count() as f32 / test.n().max(1) as f32;
+        out.push(BoostLeak {
+            target: name,
+            accuracy: right as f32 / test.n().max(1) as f32,
+            baseline: pos.max(1.0 - pos),
+            top: model.importance().into_iter().take(3).collect(),
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

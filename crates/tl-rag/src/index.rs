@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS rag_postings (
     tf         INT NOT NULL,
     PRIMARY KEY (collection, lexeme, chunk_id)
 );
+-- дословный поиск цитат (ILIKE '%…%') по триграммам: BM25 не находит реплики
+-- из служебных слов вроде «I said OUT OF THE WAY!»
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX IF NOT EXISTS chunks_text_trgm ON chunks USING GIN (text gin_trgm_ops);
 ";
 
 /// BM25 по фрагментам коллекции. Кандидаты — фрагменты, где есть хотя бы одно слово
@@ -102,13 +106,18 @@ pub struct Index {
     operators: std::collections::HashMap<String, Vec<String>>,
     /// Коллекции, у которых обратный индекс точно заполнен.
     postings: std::collections::HashSet<String>,
+    /// Переранжирование кандидатов BM25 (см. [`crate::rerank`]); без него — чистый BM25.
+    reranker: Option<crate::rerank::Reranker>,
 }
+
+/// Сколько кандидатов BM25 отдавать на переранжирование.
+pub const RERANK_CANDIDATES: i64 = 12;
 
 impl Index {
     pub fn connect(url: &str) -> Result<Index> {
         let mut client = Client::connect(url, NoTls)?;
         client.batch_execute(SCHEMA)?;
-        Ok(Index { client, operators: Default::default(), postings: Default::default() })
+        Ok(Index { client, operators: Default::default(), postings: Default::default(), reranker: None })
     }
 
     /// Перестраивает фрагменты коллекции из таблицы documents и пересчитывает статистику BM25.
@@ -198,7 +207,29 @@ impl Index {
     /// Поиск с учётом сущностей: если в запросе есть имя оператора, сначала идут лучшие
     /// фрагменты его досье, затем обычная выдача BM25. Без этого имя тонет в десятках сцен,
     /// где персонаж просто говорит, и досье не попадает даже в первую шестёрку.
+    pub fn set_reranker(&mut self, reranker: Option<crate::rerank::Reranker>) {
+        self.reranker = reranker;
+    }
+
+    pub fn has_reranker(&self) -> bool {
+        self.reranker.is_some()
+    }
+
+    /// Поиск: BM25, а с переранжированием — лучшие `limit` из [`RERANK_CANDIDATES`] кандидатов.
     pub fn search(&mut self, collection: &str, query: &str, limit: i64) -> Result<Vec<Hit>> {
+        if self.reranker.is_none() {
+            return self.search_bm25(collection, query, limit);
+        }
+        let candidates = self.search_bm25(collection, query, limit.max(RERANK_CANDIDATES))?;
+        let names = self.operator_names(collection)?.to_vec();
+        let reranker = self.reranker.as_ref().unwrap();
+        let mut hits = reranker.rerank(query, &names, candidates);
+        hits.truncate(limit.max(0) as usize);
+        Ok(hits)
+    }
+
+    /// Чистый BM25: сначала фрагменты досье названных в запросе операторов, потом остальное.
+    pub fn search_bm25(&mut self, collection: &str, query: &str, limit: i64) -> Result<Vec<Hit>> {
         self.ensure_postings(collection)?;
         let names = find_names(query, self.operator_names(collection)?);
         let mut hits: Vec<Hit> = Vec::new();
@@ -208,7 +239,23 @@ impl Index {
             let sql = SEARCH.replace("WHERE d.collection = $1", "WHERE d.collection = $1 AND d.title = ANY($4)");
             hits = rows_to_hits(&self.client.query(&sql, &[&collection, &query, &per_name.min(limit), &titles])?);
         }
-        for h in rows_to_hits(&self.client.query(SEARCH, &[&collection, &query, &limit])?) {
+        let bm25 = rows_to_hits(&self.client.query(SEARCH, &[&collection, &query, &limit])?);
+        // цитата в вопросе — куски, где она есть дословно (с оценкой лучшего из BM25)
+        if let Some(quote) = crate::rerank::quoted(query).filter(|q| q.split_whitespace().count() >= 3) {
+            let pattern = format!("%{}%", quote.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            let best = bm25.first().map_or(0.0, |h| h.score);
+            let rows = self.client.query(
+                "SELECT c.id, d.title, d.canon, c.text, $3::REAL FROM chunks c JOIN documents d ON d.id = c.doc_id
+                 WHERE d.collection = $1 AND c.text ILIKE $2 ORDER BY c.id LIMIT $4",
+                &[&collection, &pattern, &best, &QUOTE_CHUNKS],
+            )?;
+            for h in rows_to_hits(&rows) {
+                if (hits.len() as i64) < limit && !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
+                    hits.push(h);
+                }
+            }
+        }
+        for h in bm25 {
             if hits.len() as i64 >= limit {
                 break;
             }
@@ -220,7 +267,7 @@ impl Index {
     }
 
     /// Имена из названий досье «Operator file: X», длинные первыми (запоминаются на сеанс).
-    fn operator_names(&mut self, collection: &str) -> Result<&[String]> {
+    pub fn operator_names(&mut self, collection: &str) -> Result<&[String]> {
         if !self.operators.contains_key(collection) {
             let rows = self.client.query(
                 "SELECT DISTINCT substr(title, length($2) + 1) FROM documents
@@ -238,12 +285,14 @@ impl Index {
 /// Много поисков сразу: `threads` потоков, у каждого своё соединение с базой (у Postgres
 /// на соединение — отдельный процесс, так что запросы правда идут параллельно).
 /// Повторяющиеся запросы выполняются один раз. Прогресс печатается в stderr.
+/// С `rerank` (путь к ранжировщику) каждый поток переранжирует найденное.
 pub fn search_many(
     url: &str,
     collection: &str,
     queries: &[String],
     limit: i64,
     threads: usize,
+    rerank: Option<&str>,
 ) -> Result<std::collections::HashMap<String, Vec<Hit>>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut unique: Vec<&String> = queries.iter().collect();
@@ -258,6 +307,9 @@ pub fn search_many(
             .map(|_| {
                 s.spawn(|| -> Result<Found> {
                     let mut index = Index::connect(url)?;
+                    if let Some(path) = rerank {
+                        index.set_reranker(Some(crate::rerank::Reranker::load(path)?));
+                    }
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -283,6 +335,8 @@ pub fn search_many(
 const OPERATOR_FILE: &str = "Operator file: ";
 /// Сколько фрагментов досье брать на каждое имя из запроса.
 const ENTITY_CHUNKS: usize = 2;
+/// Сколько кусков с дословной цитатой брать (одна реплика бывает в нескольких сценах).
+const QUOTE_CHUNKS: i64 = 3;
 
 fn rows_to_hits(rows: &[postgres::Row]) -> Vec<Hit> {
     rows.iter()
