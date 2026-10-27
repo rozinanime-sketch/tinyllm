@@ -122,7 +122,8 @@ fn fp16_gemm_matches_cpu_within_half_precision() {
         return;
     }
     let mut rng = Rng::new(13);
-    for &(m, k, n) in &[(256, 512, 256), (132, 36, 260), (4, 4, 4), (300, 1024, 128)] {
+    // узкие: n ≤ 64 и m ≤ 64 — свои плитки 128×64 и 64×128
+    for &(m, k, n) in &[(256, 512, 256), (132, 36, 260), (4, 4, 4), (300, 1024, 128), (512, 512, 64), (64, 512, 512), (200, 300, 40)] {
         for a_trans in [false, true] {
             for b_trans in [false, true] {
                 for accumulate in [false, true] {

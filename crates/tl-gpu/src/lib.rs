@@ -525,6 +525,9 @@ pub struct Gpu {
     kernels: Kernels,
     /// Умножение с арифметикой fp16 (если видеокарта умеет), см. `gemm.comp` с HALF.
     gemm_f16: Option<Kernel>,
+    /// Узкие плитки fp16: 128×64 (n ≤ 64) и 64×128 (m ≤ 64).
+    gemm_f16_n64: Option<Kernel>,
+    gemm_f16_m64: Option<Kernel>,
     ctx: Rc<Ctx>,
     name: String,
 }
@@ -723,7 +726,12 @@ impl Gpu {
             } else {
                 None
             };
-            Ok(Gpu { kernels, gemm_f16, ctx, name })
+            let narrow = |file: &[u8], name: &'static str| -> Result<Option<Kernel>, String> {
+                Ok(if fp16 { Some(Kernel::new(&ctx, file, 3, 7, name)?) } else { None })
+            };
+            let gemm_f16_n64 = narrow(include_bytes!(concat!(env!("OUT_DIR"), "/gemm128x64h.spv")), "gemm128x64h")?;
+            let gemm_f16_m64 = narrow(include_bytes!(concat!(env!("OUT_DIR"), "/gemm64x128h.spv")), "gemm64x128h")?;
+            Ok(Gpu { kernels, gemm_f16, gemm_f16_n64, gemm_f16_m64, ctx, name })
         }
     }
 
@@ -1089,16 +1097,22 @@ impl Batch<'_> {
             t => t,
         };
         let ks = &self.gpu.kernels;
-        let (kernel, size) = match tile {
-            Tile::T64 | Tile::Auto => (&ks.gemm64, 64),
-            Tile::T128 => (&ks.gemm128, 128),
+        // (ядро, строк плитки, столбцов плитки)
+        let (kernel, bm, bn) = match tile {
+            Tile::T64 | Tile::Auto => (&ks.gemm64, 64, 64),
+            Tile::T128 => (&ks.gemm128, 128, 128),
             Tile::T128V4 => {
                 assert!(m.is_multiple_of(4) && k.is_multiple_of(4) && n.is_multiple_of(4), "T128V4 needs m, k, n divisible by 4");
-                (&ks.gemm128v4, 128)
+                (&ks.gemm128v4, 128, 128)
             }
             Tile::T128H => {
                 assert!(m.is_multiple_of(4) && k.is_multiple_of(4) && n.is_multiple_of(4), "T128H needs m, k, n divisible by 4");
-                (self.gpu.gemm_f16.as_ref().expect("this GPU has no fp16 arithmetic"), 128)
+                let g = &self.gpu;
+                match (&g.gemm_f16_n64, &g.gemm_f16_m64) {
+                    (Some(k64), _) if n <= 64 && m > 64 => (k64, 128, 64),
+                    (_, Some(k64)) if m <= 64 && n > 64 => (k64, 64, 128),
+                    _ => (g.gemm_f16.as_ref().expect("this GPU has no fp16 arithmetic"), 128, 128),
+                }
             }
         };
         // TL_GPU_PROFILE=shapes — профиль умножений по формам (имя с размерами; строки утекают,
@@ -1109,7 +1123,7 @@ impl Batch<'_> {
         }
         let flags = a_trans as u32 | (b_trans as u32) << 1 | (accumulate as u32) << 2;
         let push = [m, k, n, flags as usize, m * k, k * n, m * n].map(|x| x as u32);
-        let groups = [n.div_ceil(size) as u32, m.div_ceil(size) as u32, batch as u32];
+        let groups = [n.div_ceil(bn) as u32, m.div_ceil(bm) as u32, batch as u32];
         self.run(kernel, &[a, b, c], &push, groups);
     }
 

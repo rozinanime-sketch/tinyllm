@@ -9,6 +9,10 @@ const VARIANTS: &[(&str, &str, &[&str])] = &[
     ("gemm128", "gemm.comp", &["-DTM=8", "-DTN=8"]),
     ("gemm128v4", "gemm.comp", &["-DTM=8", "-DTN=8", "-DVEC4"]),
     ("gemm128h", "gemm.comp", &["-DTM=8", "-DTN=8", "-DVEC4", "-DHALF", "-DBK=32"]),
+    // узкие плитки fp16 для внимания: у результата одно измерение — 64 (размер головы),
+    // плитка 128×128 считала бы половину впустую
+    ("gemm128x64h", "gemm.comp", &["-DTM=8", "-DTN=4", "-DVEC4", "-DHALF", "-DBK=32"]),
+    ("gemm64x128h", "gemm.comp", &["-DTM=4", "-DTN=8", "-DVEC4", "-DHALF", "-DBK=32"]),
 ];
 
 fn compile(src: &Path, spv: &Path, defines: &[&str]) {
