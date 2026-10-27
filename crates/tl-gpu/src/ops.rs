@@ -382,14 +382,30 @@ impl Batch<'_> {
 
     /// RoPE: out (+)= x · cos + rotate_half(x) · sin по последней оси длины `d`; таблицы на `cn`
     /// чисел (элемент i берёт i % cn). `back` — градиент: x — это g, out — dx.
+    /// `heads` = Some((H, T)) — заодно перестановка [B, T, H, D] -> [B, H, T, D] (при `back` —
+    /// обратно); таблицы тогда [T, D].
     #[allow(clippy::too_many_arguments)]
-    pub fn rope(&mut self, x: &Buffer, cos: &Buffer, sin: &Buffer, n: usize, d: usize, cn: usize, back: bool, out: &Buffer, acc: bool) {
+    pub fn rope(
+        &mut self,
+        x: &Buffer,
+        cos: &Buffer,
+        sin: &Buffer,
+        n: usize,
+        d: usize,
+        cn: usize,
+        heads: Option<(usize, usize)>,
+        back: bool,
+        out: &Buffer,
+        acc: bool,
+    ) {
         assert!(d.is_multiple_of(2) && n.is_multiple_of(d) && cn.is_multiple_of(d), "rope: bad sizes n={n} d={d} cn={cn}");
+        let (h, t) = heads.unwrap_or((0, 0));
+        assert!(heads.is_none() || (cn == t * d && n.is_multiple_of(h * t * d)), "rope: bad head sizes");
         check(x, n, "rope x");
         check(cos, cn, "rope cos");
         check(sin, cn, "rope sin");
         check(out, n, "rope out");
-        let push = [n as u32, d as u32, cn as u32, back as u32, acc as u32];
+        let push = [n as u32, d as u32, cn as u32, back as u32, acc as u32, h as u32, t as u32];
         self.run(&self.gpu.kernels.rope, &[x, cos, sin, out], &push, flat_groups(n));
     }
 
@@ -400,6 +416,16 @@ impl Batch<'_> {
         check(out, n, "silu_mul out");
         let push = [n as u32, mode, acc as u32];
         self.run(&self.gpu.kernels.silu_mul, &[a, b, g, out], &push, flat_groups(n));
+    }
+
+    /// Оба градиента silu(a) · b одним проходом: (da, acc), (db, acc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn silu_mul_grad(&mut self, a: &Buffer, b: &Buffer, g: &Buffer, n: usize, da: (&Buffer, bool), db: (&Buffer, bool)) {
+        check(g, n, "silu_mul_grad g");
+        check(da.0, n, "silu_mul_grad da");
+        check(db.0, n, "silu_mul_grad db");
+        let push = [n as u32, da.1 as u32, db.1 as u32];
+        self.run(&self.gpu.kernels.silu_mul_grad, &[a, b, g, da.0, db.0], &push, flat_groups(n));
     }
 
     /// Наибольшая длина кэша для [`Batch::attn_decode`] (оценки лежат в общей памяти группы).

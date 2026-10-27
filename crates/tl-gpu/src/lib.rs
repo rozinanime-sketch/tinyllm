@@ -497,8 +497,9 @@ kernels! {
     rms_norm_grad: "rms_norm_grad", 5, 3;
     rms_norm_grad_gamma: "rms_norm_grad_gamma", 4, 3;
     col_sum: "col_sum", 2, 3;
-    rope: "rope", 4, 5;
+    rope: "rope", 4, 7;
     silu_mul: "silu_mul", 4, 3;
+    silu_mul_grad: "silu_mul_grad", 5, 3;
     write_rows: "write_rows", 3, 5;
     attn_decode: "attn_decode", 5, 5;
 }

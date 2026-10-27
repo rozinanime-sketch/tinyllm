@@ -144,8 +144,9 @@ impl Attention {
         let (h, dh) = (self.n_heads, d / self.n_heads);
         // [B, T, D] -> [B, T, H, Dh] -> [B, H, T, Dh]: каждая голова смотрит на свою часть вектора
         let heads = |y: Tensor| y.reshape(&[b, t, h, dh]).permute(&[0, 2, 1, 3]);
-        let q = rope.apply(&heads(self.wq.forward(x)), 0);
-        let k = rope.apply(&heads(self.wk.forward(x)), 0);
+        // у q и k перестановка голов — внутри поворота
+        let q = rope.apply_heads(&self.wq.forward(x).reshape(&[b, t, h, dh]));
+        let k = rope.apply_heads(&self.wk.forward(x).reshape(&[b, t, h, dh]));
         let v = heads(self.wv.forward(x));
 
         // [B, H, T, T]: насколько токен i «смотрит» на токен j; будущее закрыто маской.

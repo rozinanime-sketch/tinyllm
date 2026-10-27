@@ -273,6 +273,18 @@ fn fused_rms_norm_rope_silu_mul() {
     let (cf, sf) = (Tensor::randn(&[2, 4, 6], 1.0, &mut rng), Tensor::randn(&[2, 4, 6], 1.0, &mut rng));
     check("rope full tables", &[&[2, 4, 6]], false, |x| x[0].rope(&cf, &sf));
     check("silu_mul", &[&[3, 5], &[3, 5]], false, |x| x[0].silu_mul(&x[1]));
+    let (ch, sh) = (Tensor::randn(&[3, 4], 1.0, &mut rng), Tensor::randn(&[3, 4], 1.0, &mut rng));
+    check("rope_heads", &[&[2, 3, 2, 4]], false, |x| x[0].rope_heads(&ch, &sh));
+}
+
+#[test]
+fn rope_heads_equals_permute_then_rope() {
+    let mut rng = Rng::new(9);
+    let x = Tensor::randn(&[2, 3, 2, 4], 1.0, &mut rng);
+    let (c, s) = (Tensor::randn(&[3, 4], 1.0, &mut rng), Tensor::randn(&[3, 4], 1.0, &mut rng));
+    let (a, b) = (x.rope_heads(&c, &s), x.permute(&[0, 2, 1, 3]).rope(&c, &s));
+    assert_eq!(a.shape(), b.shape());
+    assert!(a.to_vec().iter().zip(b.to_vec()).all(|(p, q)| (p - q).abs() < 1e-6));
 }
 
 #[test]

@@ -93,10 +93,11 @@ fn fused_ops_match_cpu_forward_and_backward() {
     let mut rng = Rng::new(7);
     // (что, формы входов, функция)
     type F = fn(&[Tensor], &[Tensor]) -> Tensor;
-    let cases: [(&str, Vec<Vec<usize>>, F); 3] = [
+    let cases: [(&str, Vec<Vec<usize>>, F); 4] = [
         ("rms_norm", vec![vec![300, 64], vec![64]], |x, _| x[0].rms_norm(&x[1], 1e-5)),
         ("rope", vec![vec![2, 3, 10, 8]], |x, c| x[0].rope(&c[0], &c[1])),
         ("silu_mul", vec![vec![1000], vec![1000]], |x, _| x[0].silu_mul(&x[1])),
+        ("rope_heads", vec![vec![2, 10, 3, 8]], |x, c| x[0].rope_heads(&c[0], &c[1])),
     ];
     let tables: Vec<Vec<f32>> = (0..2).map(|_| rand(&[10, 8], &mut rng)).collect();
     for (name, shapes, f) in cases {

@@ -1,0 +1,19 @@
+// Оба градиента silu(a) · b за один проход: a, b и g читаются один раз.
+// da = g · b · σ(a) · (1 + a · (1 − σ(a))), db = g · silu(a); у каждого свой acc.
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) readonly buffer G { float g[]; };
+layout(std430, binding = 3) buffer DA { float da[]; };
+layout(std430, binding = 4) buffer DB { float db[]; };
+layout(push_constant) uniform P { uint n; uint acc_a; uint acc_b; };
+
+void main() {
+    FOR_EACH(n) {
+        float s = sigm(a[i]), gv = g[i];
+        float va = gv * b[i] * s * (1.0 + a[i] * (1.0 - s)), vb = gv * a[i] * s;
+        da[i] = acc_a != 0u ? da[i] + va : va;
+        db[i] = acc_b != 0u ? db[i] + vb : vb;
+    }
+}

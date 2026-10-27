@@ -46,6 +46,14 @@ impl Rope {
         (Tensor::from_vec(cos, &[t, d]), Tensor::from_vec(sin, &[t, d]))
     }
 
+    /// `x` [B, T, H, D] (выход проекции, разрезанный на головы) -> повёрнутый [B, H, T, D],
+    /// позиции 0..T: перестановка голов и поворот одной операцией ([`Tensor::rope_heads`]).
+    pub fn apply_heads(&self, x: &Tensor) -> Tensor {
+        assert!(x.ndim() == 4 && x.shape()[3] == self.head_dim, "RoPE apply_heads: bad input shape {:?}", x.shape());
+        let (cos, sin) = self.tables(0, x.shape()[1]);
+        x.rope_heads(&cos, &sin)
+    }
+
     /// Поворачивает `x` формы [B, H, 1, D], где у каждой строки пачки своя позиция
     /// `positions[b]` (генерация пачкой: последовательности разной длины).
     pub fn apply_at(&self, x: &Tensor, positions: &[usize]) -> Tensor {

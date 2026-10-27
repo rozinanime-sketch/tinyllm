@@ -694,7 +694,23 @@ impl Tensor {
             return crate::gpu::rope(self, cos, sin);
         }
         let out = rope_cpu(&self.data(), &cos.data(), &sin.data(), d, false);
-        Tensor::from_op(out, self.shape().to_vec(), Op::Rope(self.clone(), cos.clone(), sin.clone()))
+        Tensor::from_op(out, self.shape().to_vec(), Op::Rope(self.clone(), cos.clone(), sin.clone(), false))
+    }
+
+    /// RoPE с перестановкой голов: self [B, T, H, D] (выход проекции, разрезанный на головы),
+    /// результат [B, H, T, D] — то же, что `permute([0, 2, 1, 3]).rope(cos, sin)`, но без
+    /// отдельной перестановки вперёд и назад. Таблицы [T, D].
+    pub fn rope_heads(&self, cos: &Tensor, sin: &Tensor) -> Tensor {
+        let s = self.shape();
+        assert_eq!(s.len(), 4, "rope_heads needs [B, T, H, D]");
+        let (b, t, h, d) = (s[0], s[1], s[2], s[3]);
+        assert!(cos.shape() == [t, d] && sin.shape() == [t, d], "rope_heads: tables must be [T, D]");
+        if crate::gpu::any(&[self, cos, sin]) {
+            return crate::gpu::rope_heads(self, cos, sin);
+        }
+        let x = self.permute(&[0, 2, 1, 3]);
+        let out = rope_cpu(&x.data(), &cos.data(), &sin.data(), d, false);
+        Tensor::from_op(out, vec![b, h, t, d], Op::Rope(self.clone(), cos.clone(), sin.clone(), true))
     }
 
     /// silu(self) · b одной операцией (SwiGLU): silu(a) не хранится отдельно.
@@ -898,10 +914,28 @@ impl Tensor {
                     wt.accum_grad(&dw);
                 }
             }
-            Op::Rope(xt, ct, st) => {
+            Op::Rope(xt, ct, st, heads) => {
                 if xt.requires_grad() {
                     let d = *xt.shape().last().unwrap();
-                    xt.accum_grad(&rope_cpu(g, &ct.data(), &st.data(), d, true));
+                    let dx = rope_cpu(g, &ct.data(), &st.data(), d, true);
+                    if *heads {
+                        // dx в раскладке выхода [B, H, T, D] — обратно в [B, T, H, D]
+                        let s = xt.shape();
+                        let (b, t, h) = (s[0], s[1], s[2]);
+                        let mut back = vec![0.0f32; dx.len()];
+                        for bi in 0..b {
+                            for hi in 0..h {
+                                for ti in 0..t {
+                                    let from = ((bi * h + hi) * t + ti) * d;
+                                    let to = ((bi * t + ti) * h + hi) * d;
+                                    back[to..to + d].copy_from_slice(&dx[from..from + d]);
+                                }
+                            }
+                        }
+                        xt.accum_grad(&back);
+                    } else {
+                        xt.accum_grad(&dx);
+                    }
                 }
             }
             Op::SiluMul(at, bt) => {

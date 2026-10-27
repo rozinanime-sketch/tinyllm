@@ -107,8 +107,9 @@ pub(crate) enum Op {
     PointerMix(Tensor, Tensor, Tensor, f32),
     /// RMSNorm: x [.., D], γ [D]; хранит inv = 1/√(mean(x²) + eps) каждой строки (тензор [rows]).
     RmsNorm(Tensor, Tensor, Tensor),
-    /// RoPE: x [.., D], таблицы cos и sin (без градиента), см. [`Tensor::rope`].
-    Rope(Tensor, Tensor, Tensor),
+    /// RoPE: x [.., D], таблицы cos и sin (без градиента), см. [`Tensor::rope`];
+    /// флаг — вход [B, T, H, D] с перестановкой в [B, H, T, D] ([`Tensor::rope_heads`]).
+    Rope(Tensor, Tensor, Tensor, bool),
     /// silu(a) · b (SwiGLU) одной операцией.
     SiluMul(Tensor, Tensor),
 }
@@ -158,7 +159,7 @@ impl Op {
             }
             Op::PointerMix(z, s, c, _) => vec![z, s, c],
             Op::RmsNorm(x, gamma, _) => vec![x, gamma],
-            Op::Rope(x, _, _) => vec![x],
+            Op::Rope(x, _, _, _) => vec![x],
             Op::SiluMul(a, b) => vec![a, b],
             Op::Neg(a)
             | Op::MulScalar(a, _)

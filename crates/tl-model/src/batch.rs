@@ -194,8 +194,8 @@ impl Attention {
         let (b, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         let (h, dh) = (self.n_heads, d / self.n_heads);
         let heads = |y: Tensor| y.reshape(&[b, t, h, dh]).permute(&[0, 2, 1, 3]);
-        let q = rope.apply(&heads(self.wq.forward(x)), 0);
-        let k = rope.apply(&heads(self.wk.forward(x)), 0);
+        let q = rope.apply_heads(&self.wq.forward(x).reshape(&[b, t, h, dh]));
+        let k = rope.apply_heads(&self.wk.forward(x).reshape(&[b, t, h, dh]));
         let v = heads(self.wv.forward(x));
         let rows: Vec<usize> = (0..b).collect();
         kc.write_rows(&k, &rows, &vec![0; b]);

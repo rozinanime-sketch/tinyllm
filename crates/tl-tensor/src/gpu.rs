@@ -451,8 +451,16 @@ pub(crate) fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f32) -> Tensor {
 pub(crate) fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
     let d = *x.shape().last().unwrap();
     let (bx, bc, bs, out) = (buf(x), buf(cos), buf(sin), alloc(x.numel()));
-    record(|r| r.rope(&bx, &bc, &bs, x.numel(), d, cos.numel(), false, &out, false));
-    Tensor::from_gpu_op(out, x.shape().to_vec(), Op::Rope(x.clone(), cos.clone(), sin.clone()))
+    record(|r| r.rope(&bx, &bc, &bs, x.numel(), d, cos.numel(), None, false, &out, false));
+    Tensor::from_gpu_op(out, x.shape().to_vec(), Op::Rope(x.clone(), cos.clone(), sin.clone(), false))
+}
+
+pub(crate) fn rope_heads(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
+    let s = x.shape();
+    let (b, t, h, d) = (s[0], s[1], s[2], s[3]);
+    let (bx, bc, bs, out) = (buf(x), buf(cos), buf(sin), alloc(x.numel()));
+    record(|r| r.rope(&bx, &bc, &bs, x.numel(), d, cos.numel(), Some((h, t)), false, &out, false));
+    Tensor::from_gpu_op(out, vec![b, h, t, d], Op::Rope(x.clone(), cos.clone(), sin.clone(), true))
 }
 
 pub(crate) fn silu_mul(a: &Tensor, b: &Tensor) -> Tensor {
@@ -659,20 +667,31 @@ pub(crate) fn backward_step(t: &Tensor) {
             });
             sx.into_iter().chain(sw).for_each(Slot::done);
         }
-        Op::Rope(x, cos, sin) => {
+        Op::Rope(x, cos, sin, heads) => {
             if let Some(s) = slot(x) {
                 let d = *x.shape().last().unwrap();
+                let hd = heads.then(|| (x.shape()[2], x.shape()[1]));
                 let (bc, bs) = (buf(cos), buf(sin));
-                record(|r| r.rope(&g, &bc, &bs, x.numel(), d, cos.numel(), true, &s.buf, s.acc));
+                record(|r| r.rope(&g, &bc, &bs, x.numel(), d, cos.numel(), hd, true, &s.buf, s.acc));
                 s.done();
             }
         }
         Op::SiluMul(a, b) => {
             let (ba, bb) = (buf(a), buf(b));
-            for (mode, p) in [(1u32, a), (2, b)] {
-                if let Some(s) = slot(p) {
-                    record(|r| r.silu_mul(&ba, &bb, &g, a.numel(), mode, &s.buf, s.acc));
-                    s.done();
+            match (slot(a), slot(b)) {
+                // обычно нужны оба (SwiGLU) — одним проходом
+                (Some(sa), Some(sb)) => {
+                    record(|r| r.silu_mul_grad(&ba, &bb, &g, a.numel(), (&sa.buf, sa.acc), (&sb.buf, sb.acc)));
+                    sa.done();
+                    sb.done();
+                }
+                (sa, sb) => {
+                    for (mode, s) in [(1u32, sa), (2, sb)] {
+                        if let Some(s) = s {
+                            record(|r| r.silu_mul(&ba, &bb, &g, a.numel(), mode, &s.buf, s.acc));
+                            s.done();
+                        }
+                    }
                 }
             }
         }
