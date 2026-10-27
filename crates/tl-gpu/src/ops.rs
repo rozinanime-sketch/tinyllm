@@ -264,6 +264,24 @@ impl Batch<'_> {
         self.run(&self.gpu.kernels.softmax_grad, &[g, y, dx], &push, row_groups(rows));
     }
 
+    /// y = softmax(scale · x) по строкам длины t, строка r видит столбцы 0..=r % t
+    /// (причинная маска внимания [.., T, T]); закрытые позиции — 0.
+    pub fn causal_softmax(&mut self, x: &Buffer, rows: usize, t: usize, scale: f32, y: &Buffer) {
+        check(x, rows * t, "causal_softmax x");
+        check(y, rows * t, "causal_softmax y");
+        let push = [rows as u32, t as u32, scale.to_bits()];
+        self.run(&self.gpu.kernels.causal_softmax, &[x, y], &push, row_groups(rows));
+    }
+
+    /// dx (+)= scale · y ⊙ (g − Σ g⊙y).
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_softmax_grad(&mut self, g: &Buffer, y: &Buffer, rows: usize, t: usize, scale: f32, dx: &Buffer, acc: bool) {
+        check(g, rows * t, "causal_softmax_grad g");
+        check(dx, rows * t, "causal_softmax_grad dx");
+        let push = [rows as u32, t as u32, scale.to_bits(), acc as u32];
+        self.run(&self.gpu.kernels.causal_softmax_grad, &[g, y, dx], &push, row_groups(rows));
+    }
+
     /// Кросс-энтропия по строкам логитов x [rows, v]: lse[r] и loss[r] (0 для IGNORE).
     /// Среднюю потерю даёт `sum_rows(loss, 1, rows)` и деление на число учтённых строк.
     pub fn cross_entropy(&mut self, x: &Buffer, targets: &Buffer, rows: usize, v: usize, lse: &Buffer, loss: &Buffer) {

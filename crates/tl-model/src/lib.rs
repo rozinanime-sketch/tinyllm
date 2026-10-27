@@ -137,8 +137,8 @@ impl Attention {
         }
     }
 
-    /// x [B, T, D] -> [B, T, D]. `mask` — [T, T] с -inf над диагональю.
-    fn forward(&self, x: &Tensor, rope: &Rope, mask: &Tensor) -> Tensor {
+    /// x [B, T, D] -> [B, T, D], токен i видит токены 0..=i.
+    fn forward(&self, x: &Tensor, rope: &Rope) -> Tensor {
         let (b, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         let (h, dh) = (self.n_heads, d / self.n_heads);
         // [B, T, D] -> [B, T, H, Dh] -> [B, H, T, Dh]: каждая голова смотрит на свою часть вектора
@@ -147,9 +147,10 @@ impl Attention {
         let k = rope.apply(&heads(self.wk.forward(x)), 0);
         let v = heads(self.wv.forward(x));
 
-        // [B, H, T, T]: насколько токен i «смотрит» на токен j; будущее закрыто маской
-        let scores = &q.matmul(&k.transpose()).mul_scalar(1.0 / (dh as f32).sqrt()) + mask;
-        let out = scores.softmax().matmul(&v); // [B, H, T, Dh]
+        // [B, H, T, T]: насколько токен i «смотрит» на токен j; будущее закрыто маской.
+        // Масштаб, маска и softmax — одна операция: матрицы [B, H, T, T] самые большие в модели
+        let attn = q.matmul(&k.transpose()).causal_softmax(1.0 / (dh as f32).sqrt());
+        let out = attn.matmul(&v); // [B, H, T, Dh]
         let merged = out.permute(&[0, 2, 1, 3]).reshape(&[b, t, d]);
         self.wo.forward(&merged)
     }
@@ -264,8 +265,8 @@ pub struct Block {
 }
 
 impl Block {
-    fn forward(&self, x: &Tensor, rope: &Rope, mask: &Tensor) -> Tensor {
-        let x = x + &self.attn.forward(&self.attn_norm.forward(x), rope, mask);
+    fn forward(&self, x: &Tensor, rope: &Rope) -> Tensor {
+        let x = x + &self.attn.forward(&self.attn_norm.forward(x), rope);
         &x + &self.ffn.forward(&self.ffn_norm.forward(&x))
     }
 
@@ -356,16 +357,15 @@ impl Model {
             "sequence length {t} exceeds max_seq_len {}",
             self.cfg.max_seq_len
         );
-        let mask = causal_mask(t);
         let mut x = self.tok_emb.forward(ids).reshape(&[batch, t, self.cfg.d_model]);
         for block in &self.blocks {
-            x = block.forward(&x, &self.rope, &mask);
+            x = block.forward(&x, &self.rope);
         }
         // выход использует ту же матрицу, что и вход: токен, похожий на вектор x, получает высокий логит
         let h = self.norm.forward(&x);
         let logits = h.matmul(&self.tok_emb.weight.transpose());
         match &self.copy {
-            Some(copy) => copy.forward(&h, &logits, ids, &mask),
+            Some(copy) => copy.forward(&h, &logits, ids),
             None => logits,
         }
     }

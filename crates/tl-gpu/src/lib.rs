@@ -446,6 +446,8 @@ kernels! {
     pointer_mix: "pointer_mix", 4, 3;
     pointer_mix_grad: "pointer_mix_grad", 7, 4;
     fill: "fill", 1, 2;
+    causal_softmax: "causal_softmax", 2, 3;
+    causal_softmax_grad: "causal_softmax_grad", 3, 4;
 }
 
 /// Вариант ядра умножения матриц: размер плитки результата на рабочую группу.

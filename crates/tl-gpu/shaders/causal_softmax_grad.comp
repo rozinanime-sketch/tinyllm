@@ -1,0 +1,20 @@
+// dx (+)= scale · y ⊙ (g − Σ g⊙y); у закрытых маской позиций y = 0, градиент тоже 0.
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer Y { float y[]; };
+layout(std430, binding = 2) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uint rows; uint t; float scale; uint acc; };
+
+void main() {
+    FOR_ROWS(rows) {
+        uint o = row * t, seen = row % t + 1u;
+        float s = 0.0;
+        FOR_COLS(seen) s += g[o + j] * y[o + j];
+        s = group_sum(s);
+        FOR_COLS(t) {
+            float v = scale * y[o + j] * (g[o + j] - s);
+            dx[o + j] = acc != 0u ? dx[o + j] + v : v;
+        }
+    }
+}

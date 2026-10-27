@@ -63,6 +63,8 @@ pub(crate) enum Op {
     SumLast(Tensor),
     /// Softmax по последнему измерению.
     Softmax(Tensor),
+    /// softmax(scale · x) с причинной маской по двум последним осям [.., T, T].
+    CausalSoftmax(Tensor, f32),
     /// Средняя кросс-энтропия: logits [N, V], targets длины N -> скаляр.
     /// Хранит log-sum-exp каждой строки из прямого прохода (тензор [N]), чтобы не пересчитывать.
     CrossEntropy(Tensor, Vec<usize>, Tensor),
@@ -100,6 +102,7 @@ impl Op {
             Op::Sum(_) => "sum",
             Op::SumLast(_) => "sum_last",
             Op::Softmax(_) => "softmax",
+            Op::CausalSoftmax(..) => "causal_softmax",
             Op::CrossEntropy(..) => "cross_entropy",
             Op::Embedding(..) => "embedding",
             Op::ScatterCols(..) => "scatter_cols",
@@ -130,6 +133,7 @@ impl Op {
             | Op::Sum(a)
             | Op::SumLast(a)
             | Op::Softmax(a)
+            | Op::CausalSoftmax(a, _)
             | Op::CrossEntropy(a, _, _)
             | Op::Embedding(a, _)
             | Op::ScatterCols(a, _) => vec![a],
@@ -300,7 +304,7 @@ impl Tensor {
     /// Данные тензора. У тензора на видеокарте сначала копируются в память процессора.
     pub fn data(&self) -> Ref<'_, Vec<f32>> {
         if !self.0.host_ok.get() {
-            let buf = self.0.gpu.borrow().clone().expect("tensor without data");
+            let buf = self.0.gpu.borrow().clone().expect("data of a GPU tensor was released: its only user did not need it");
             *self.0.data.borrow_mut() = crate::gpu::download(&buf);
             self.0.host_ok.set(true);
         }

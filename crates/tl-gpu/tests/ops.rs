@@ -292,3 +292,26 @@ fn copy_head_ops_match_cpu() {
     close(&dgate.download(), &gate.grad().unwrap(), "pointer_mix dgate");
     close(&da.download(), &a.grad().unwrap(), "scatter_cols grad");
 }
+
+#[test]
+fn causal_softmax_and_grad() {
+    let Some(gpu) = gpu() else { return };
+    let mut rng = Rng::new(10);
+    // t меньше и больше 256 потоков группы
+    for (batch, t) in [(3, 7), (2, 300)] {
+        let n = batch * t * t;
+        let xs = random(n, &mut rng, -4.0, 4.0);
+        let x = Tensor::param(xs.clone(), &[batch, t, t]);
+        let y = x.causal_softmax(0.3);
+        let g = random(n, &mut rng, -1.0, 1.0);
+        backward_with(&y, &g);
+
+        let (gx, gy, gg, dx) = (gpu.upload(&xs), gpu.alloc(n), gpu.upload(&g), gpu.alloc(n));
+        let mut b = gpu.batch();
+        b.causal_softmax(&gx, batch * t, t, 0.3, &gy);
+        b.causal_softmax_grad(&gg, &gy, batch * t, t, 0.3, &dx, false);
+        b.submit();
+        close(&gy.download(), &y.to_vec(), &format!("causal_softmax t={t}"));
+        close(&dx.download(), &x.grad().unwrap(), &format!("causal_softmax grad t={t}"));
+    }
+}

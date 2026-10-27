@@ -424,6 +424,36 @@ impl Tensor {
         Tensor::from_op(out, self.shape().to_vec(), Op::Softmax(self.clone()))
     }
 
+    /// Внимание за один проход: softmax(scale · x) по последней оси, где строка i видит
+    /// только столбцы 0..=i (причинная маска). `self` — [.., T, T].
+    /// То же, что `(x · scale + mask).softmax()`, но без двух промежуточных тензоров [.., T, T].
+    pub fn causal_softmax(&self, scale: f32) -> Tensor {
+        let nd = self.ndim();
+        assert!(nd >= 2 && self.shape()[nd - 1] == self.shape()[nd - 2], "causal_softmax needs [.., T, T], got {:?}", self.shape());
+        if self.is_gpu() {
+            return crate::gpu::causal_softmax(self, scale);
+        }
+        let t = self.shape()[nd - 1];
+        let data = self.0.data.borrow();
+        let mut out = vec![0.0f32; data.len()];
+        let src: &[f32] = &data;
+        par_rows(&mut out, t, t, |r, orow| {
+            let seen = r % t + 1;
+            let row = &src[r * t..r * t + seen];
+            let max = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x * scale));
+            let mut sum = 0.0f32;
+            for (o, &x) in orow.iter_mut().zip(row) {
+                *o = (x * scale - max).exp();
+                sum += *o;
+            }
+            for o in orow[..seen].iter_mut() {
+                *o /= sum;
+            }
+        });
+        drop(data);
+        Tensor::from_op(out, self.shape().to_vec(), Op::CausalSoftmax(self.clone(), scale))
+    }
+
     /// Средняя кросс-энтропия. `self` — логиты формы [N, V], `targets` — N индексов классов.
     /// Позиции с целью [`IGNORE`] не учитываются (например, вопрос при обучении на ответах).
     pub fn cross_entropy(&self, targets: &[usize]) -> Tensor {
@@ -679,6 +709,23 @@ impl Tensor {
                         let dot: f32 = grow.iter().zip(yrow).map(|(a, b)| a * b).sum();
                         for j in 0..d {
                             orow[j] = yrow[j] * (grow[j] - dot);
+                        }
+                    });
+                    a.accum_grad(&ga);
+                }
+            }
+            Op::CausalSoftmax(a, scale) => {
+                if a.requires_grad() {
+                    // как у softmax, плюс множитель scale; закрытые маской позиции: y = 0 → 0
+                    let d = *a.shape().last().unwrap();
+                    let mut ga = vec![0.0f32; a.numel()];
+                    let ys: &[f32] = &y;
+                    let scale = *scale;
+                    par_rows(&mut ga, d, d, |r, orow| {
+                        let (grow, yrow) = (&g[r * d..(r + 1) * d], &ys[r * d..(r + 1) * d]);
+                        let dot: f32 = grow.iter().zip(yrow).map(|(a, b)| a * b).sum();
+                        for j in 0..d {
+                            orow[j] = scale * yrow[j] * (grow[j] - dot);
                         }
                     });
                     a.accum_grad(&ga);

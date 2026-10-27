@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! h = RMSNorm(x)                                 [B, T, D]
-//! α = softmax(q(h) · k(h)ᵀ / √Dc + маска)        [B, T, T]  куда смотреть (только назад)
+//! α = causal_softmax(q(h) · k(h)ᵀ / √Dc)         [B, T, T]  куда смотреть (только назад)
 //! p_copy[t, ids[j]] += α[t, j]                   [B, T, V]  вес позиции j достаётся токену ids[j]
 //! g = sigmoid(gate(h))                           [B, T, 1]  доля «словаря»
 //! p = g · softmax(h · Eᵀ) + (1 − g) · p_copy
@@ -57,11 +57,11 @@ impl CopyHead {
     }
 
     /// `h` [B, T, D] после финальной нормы, `logits` [B, T, V] словаря, `ids` — входные токены,
-    /// `mask` [T, T] причинная. Результат — log p [B, T, V].
-    pub fn forward(&self, h: &Tensor, logits: &Tensor, ids: &[usize], mask: &Tensor) -> Tensor {
+    /// Позиция t смотрит на позиции 0..=t. Результат — log p [B, T, V].
+    pub fn forward(&self, h: &Tensor, logits: &Tensor, ids: &[usize]) -> Tensor {
         let v = logits.shape()[2];
-        let scores = &self.wq.forward(h).matmul(&self.wk.forward(h).transpose()).mul_scalar(self.scale()) + mask;
-        let p_copy = scores.softmax().scatter_cols(ids, v);
+        let scores = self.wq.forward(h).matmul(&self.wk.forward(h).transpose());
+        let p_copy = scores.causal_softmax(self.scale()).scatter_cols(ids, v);
         logits.pointer_mix(&self.gate.forward(h), &p_copy, EPS)
     }
 

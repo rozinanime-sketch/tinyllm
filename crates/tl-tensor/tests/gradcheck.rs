@@ -137,6 +137,8 @@ fn reductions() {
 fn softmax_and_loss() {
     check("softmax", &[&[3, 5]], false, |x| x[0].softmax());
     check("softmax 3d", &[&[2, 3, 4]], false, |x| x[0].softmax());
+    // взвешенная сумма, иначе Σ softmax = const и градиент всегда 0
+    check("causal_softmax", &[&[2, 4, 4], &[2, 4, 4]], false, |x| x[0].causal_softmax(0.7) * &x[1]);
     check("cross_entropy", &[&[4, 6]], false, |x| x[0].cross_entropy(&[0, 5, 2, 2]));
 }
 
@@ -247,4 +249,16 @@ fn cross_entropy_ignores_masked_positions() {
     // у пропущенной строки градиента нет
     logits.cross_entropy(&[1, IGNORE, 4]).backward();
     assert!(logits.grad().unwrap()[5..10].iter().all(|&g| g == 0.0));
+}
+
+#[test]
+fn causal_softmax_equals_scale_mask_softmax() {
+    let (t, scale) = (5, 0.37);
+    let mask: Vec<f32> = (0..t * t).map(|i| if i % t > i / t { f32::NEG_INFINITY } else { 0.0 }).collect();
+    let x = Tensor::randn(&[2, 3, t, t], 2.0, &mut Rng::new(11));
+    let fused = x.causal_softmax(scale).to_vec();
+    let plain = (&x.mul_scalar(scale) + &Tensor::from_vec(mask, &[t, t])).softmax().to_vec();
+    for (a, b) in fused.iter().zip(&plain) {
+        assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+    }
 }

@@ -124,6 +124,7 @@ fn buf(t: &Tensor) -> Rc<Buffer> {
     if let Some(b) = t.0.gpu.borrow().as_ref() {
         return b.clone();
     }
+    assert!(!t.is_gpu(), "data of a GPU tensor was released: its only user did not need it");
     let b = upload(&t.0.data.borrow());
     *t.0.gpu.borrow_mut() = Some(b.clone());
     b
@@ -187,15 +188,40 @@ pub(crate) fn matmul(a: &Tensor, b: &Tensor, shape: Vec<usize>) -> Tensor {
     Tensor::from_gpu_op(out, shape, Op::MatMul(a.clone(), b.clone()))
 }
 
+/// Отпускает буфер входа `x`, который новой операции не нужен для обратного прохода, —
+/// если `x` временный: кроме `owners` ссылок, взятых новой операцией, и ссылки вызывающего
+/// на него никто не ссылается, значит, его данные больше никто не прочтёт. Свой выход
+/// не должен быть нужен и обратному шагу самого `x` (как у exp или softmax).
+/// Так в модели сразу освобождаются матрицы q·kᵀ [B, H, T, T] и выходы проекций до permute.
+fn release_consumed(x: &Tensor, owners: usize) {
+    let own_output_unused = matches!(
+        x.0.op,
+        Op::MatMul(..)
+            | Op::Add(..)
+            | Op::Sub(..)
+            | Op::Mul(..)
+            | Op::Div(..)
+            | Op::Reshape(_)
+            | Op::Permute(..)
+            | Op::Transpose(_)
+            | Op::Embedding(..)
+    );
+    if own_output_unused && Rc::strong_count(&x.0) == 1 + owners {
+        *x.0.gpu.borrow_mut() = None;
+    }
+}
+
 fn swap_last2(nd: usize) -> Vec<usize> {
     let mut perm: Vec<usize> = (0..nd).collect();
     perm.swap(nd - 2, nd - 1);
     perm
 }
 
+/// `op` уже держит ссылку на `x` (Permute или Transpose).
 pub(crate) fn permute(x: &Tensor, perm: &[usize], shape: Vec<usize>, op: Op) -> Tensor {
     let (bx, out) = (buf(x), alloc(x.numel()));
     record(|r| r.permute(&bx, x.shape(), perm, &out, false));
+    release_consumed(x, 1);
     Tensor::from_gpu_op(out, shape, op)
 }
 
@@ -205,13 +231,16 @@ pub(crate) fn transpose(x: &Tensor, shape: Vec<usize>) -> Tensor {
 
 /// Тот же буфер, другая форма: данные тензора не меняются, копировать нечего.
 pub(crate) fn reshape(x: &Tensor, shape: Vec<usize>) -> Tensor {
-    Tensor::from_gpu_op(buf(x), shape, Op::Reshape(x.clone()))
+    let b = buf(x);
+    release_consumed(x, 0); // буфер живёт дальше в результате
+    Tensor::from_gpu_op(b, shape, Op::Reshape(x.clone()))
 }
 
 pub(crate) fn sum_rows(x: &Tensor, d: usize, shape: Vec<usize>, op: Op) -> Tensor {
     let rows = x.numel() / d;
     let (bx, out) = (buf(x), alloc(rows));
     record(|r| r.sum_rows(&bx, rows, d, &out));
+    release_consumed(x, 1); // `op` (Sum или SumLast) уже держит ссылку на x
     Tensor::from_gpu_op(out, shape, op)
 }
 
@@ -219,7 +248,16 @@ pub(crate) fn softmax(x: &Tensor) -> Tensor {
     let d = *x.shape().last().unwrap();
     let (bx, out) = (buf(x), alloc(x.numel()));
     record(|r| r.softmax(&bx, x.numel() / d, d, &out));
+    release_consumed(x, 0);
     Tensor::from_gpu_op(out, x.shape().to_vec(), Op::Softmax(x.clone()))
+}
+
+pub(crate) fn causal_softmax(x: &Tensor, scale: f32) -> Tensor {
+    let t = *x.shape().last().unwrap();
+    let (bx, out) = (buf(x), alloc(x.numel()));
+    record(|r| r.causal_softmax(&bx, x.numel() / t, t, scale, &out));
+    release_consumed(x, 0);
+    Tensor::from_gpu_op(out, x.shape().to_vec(), Op::CausalSoftmax(x.clone(), scale))
 }
 
 pub(crate) fn cross_entropy(x: &Tensor, targets: &[usize]) -> Tensor {
@@ -326,11 +364,12 @@ fn unary_kind(op: &Op) -> Option<(Unary, &Tensor)> {
 
 pub(crate) fn backward_step(t: &Tensor) {
     let Some(g) = t.0.grad_gpu.borrow().clone() else { return };
-    let y = buf(t);
+    // свой выход нужен не всем обратным шагам (а у некоторых тензоров он уже отпущен)
+    let y = || buf(t);
     let op = &t.0.op;
     if let Some((kind, a)) = unary_kind(op) {
         if let Some(s) = slot(a) {
-            let x = buf(a);
+            let (x, y) = (buf(a), y());
             record(|r| r.unary_grad(kind, &g, &x, &y, &s.buf, s.acc));
             s.done();
         }
@@ -415,7 +454,16 @@ pub(crate) fn backward_step(t: &Tensor) {
         Op::Softmax(a) => {
             if let Some(s) = slot(a) {
                 let d = *a.shape().last().unwrap();
+                let y = y();
                 record(|r| r.softmax_grad(&g, &y, a.numel() / d, d, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::CausalSoftmax(a, scale) => {
+            if let Some(s) = slot(a) {
+                let d = *a.shape().last().unwrap();
+                let y = y();
+                record(|r| r.causal_softmax_grad(&g, &y, a.numel() / d, d, *scale, &s.buf, s.acc));
                 s.done();
             }
         }
