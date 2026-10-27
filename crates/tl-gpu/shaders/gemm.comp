@@ -1,0 +1,75 @@
+// C (+)= op(A) · op(B) — то же, что CPU-шный tl_tensor::gemm, плюс пакет независимых умножений.
+// op(A): m×k (при A_TRANS хранится как k×m), op(B): k×n (при B_TRANS хранится как n×k).
+//
+// Рабочая группа считает плитку 64×64 результата: 256 потоков, каждый — 4×4 числа.
+// По k идём шагами по 16: плитки A и B сначала копируются в общую память группы,
+// потом каждое число из неё используется 64 раза вместо одного чтения из видеопамяти.
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer BufA { float a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+layout(std430, binding = 2) buffer BufC { float c[]; };
+layout(push_constant) uniform P {
+    uint m, k, n;
+    uint flags;          // 1 — A транспонирована, 2 — B транспонирована, 4 — прибавлять к C
+    uint sa, sb, sc;     // шаг между умножениями пакета (в числах)
+};
+
+const uint BM = 64, BN = 64, BK = 16;
+// +1: соседние потоки пишут в разные банки общей памяти
+shared float As[BK][BM + 1];
+shared float Bs[BK][BN + 1];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16 + tx;
+    uint row0 = gl_WorkGroupID.y * BM, col0 = gl_WorkGroupID.x * BN;
+    uint oa = gl_WorkGroupID.z * sa, ob = gl_WorkGroupID.z * sb, oc = gl_WorkGroupID.z * sc;
+    bool at = (flags & 1u) != 0u, bt = (flags & 2u) != 0u;
+
+    float acc[4][4];
+    for (uint r = 0; r < 4; r++) for (uint q = 0; q < 4; q++) acc[r][q] = 0.0;
+
+    for (uint k0 = 0; k0 < k; k0 += BK) {
+        // 1024 числа каждой плитки на 256 потоков; порядок выбран так, чтобы соседние
+        // потоки читали соседние адреса (так видеопамять отдаёт данные одним запросом)
+        for (uint r = 0; r < 4; r++) {
+            uint idx = tid + 256u * r;
+            uint i, kk;
+            if (at) { kk = idx / BM; i = idx % BM; } else { i = idx / BK; kk = idx % BK; }
+            uint gi = row0 + i, gk = k0 + kk;
+            float v = 0.0;
+            if (gi < m && gk < k) v = at ? a[oa + gk * m + gi] : a[oa + gi * k + gk];
+            As[kk][i] = v;
+
+            uint j;
+            if (bt) { j = idx / BK; kk = idx % BK; } else { kk = idx / BN; j = idx % BN; }
+            uint gj = col0 + j;
+            gk = k0 + kk;
+            v = 0.0;
+            if (gj < n && gk < k) v = bt ? b[ob + gj * k + gk] : b[ob + gk * n + gj];
+            Bs[kk][j] = v;
+        }
+        barrier();
+        for (uint kk = 0; kk < BK; kk++) {
+            float av[4], bv[4];
+            for (uint r = 0; r < 4; r++) av[r] = As[kk][ty + 16u * r];
+            for (uint q = 0; q < 4; q++) bv[q] = Bs[kk][tx + 16u * q];
+            for (uint r = 0; r < 4; r++) for (uint q = 0; q < 4; q++) acc[r][q] += av[r] * bv[q];
+        }
+        barrier();
+    }
+
+    bool add = (flags & 4u) != 0u;
+    for (uint r = 0; r < 4; r++) {
+        uint gi = row0 + ty + 16u * r;
+        if (gi >= m) continue;
+        for (uint q = 0; q < 4; q++) {
+            uint gj = col0 + tx + 16u * q;
+            if (gj >= n) continue;
+            uint o = oc + gi * n + gj;
+            c[o] = add ? c[o] + acc[r][q] : acc[r][q];
+        }
+    }
+}

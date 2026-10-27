@@ -1,0 +1,678 @@
+//! tl-gpu: вычисления на видеокарте через Vulkan, без сторонних библиотек.
+//!
+//! ```no_run
+//! let gpu = tl_gpu::Gpu::new().unwrap();
+//! let a = gpu.upload(&[1.0, 2.0]);
+//! let b = gpu.upload(&[3.0, 4.0]);
+//! let c = gpu.zeros(2);
+//! let mut batch = gpu.batch();
+//! batch.add(&a, &b, &c);
+//! batch.submit();
+//! assert_eq!(c.download(), vec![4.0, 6.0]);
+//! ```
+//!
+//! Устройство:
+//! - [`Gpu`] — видеокарта, очередь команд и готовые ядра (шейдеры);
+//! - [`Buffer`] — массив f32 в видеопамяти;
+//! - [`Batch`] — пакет запусков ядер: записывается целиком, отправляется одним разом
+//!   и ждётся. Между запусками ставится барьер: следующее ядро видит результат предыдущего.
+
+mod vk;
+
+use std::cell::Cell;
+use std::ffi::{c_void, CStr};
+use std::ptr::{null, null_mut};
+use std::rc::Rc;
+
+const ENTRY: &CStr = c"main";
+/// Сколько запусков ядер помещается в один пакет (по набору дескрипторов на запуск).
+const MAX_DISPATCHES: u32 = 4096;
+const MAX_BINDINGS: u32 = 4;
+
+fn check(r: vk::Result, what: &str) -> Result<(), String> {
+    if r == vk::SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("{what} failed: VkResult {r}"))
+    }
+}
+
+fn ok(r: vk::Result, what: &str) {
+    check(r, what).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Всё, что нужно буферам и ядрам для освобождения ресурсов; уничтожается последним.
+struct Ctx {
+    instance: vk::Instance,
+    device: vk::Device,
+    queue: vk::Queue,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    cmd_pool: vk::CommandPool,
+    /// [0] — для пакетов ядер, [1] — для копирования в видеопамять и обратно
+    cmd: [vk::CommandBuffer; 2],
+    fence: vk::Fence,
+    desc_pool: vk::DescriptorPool,
+    queries: Option<vk::QueryPool>,
+    timestamp_ns: f64,
+}
+
+impl Ctx {
+    /// Первый подходящий тип памяти с флагами `want`, а если такого нет — с `fallback`.
+    fn memory_type(&self, bits: u32, want: u32, fallback: u32) -> u32 {
+        let find = |flags: u32| {
+            (0..self.mem.memoryTypeCount)
+                .find(|&i| bits & (1 << i) != 0 && self.mem.memoryTypes[i as usize].propertyFlags & flags == flags)
+        };
+        find(want).or_else(|| find(fallback)).unwrap_or_else(|| panic!("no Vulkan memory type with flags {fallback:#x}"))
+    }
+
+    fn buffer(&self, bytes: u64, usage: u32, props: u32, fallback: u32) -> (vk::Buffer, vk::DeviceMemory) {
+        let info = vk::BufferCreateInfo {
+            sType: vk::STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            pNext: null(),
+            flags: 0,
+            size: bytes.max(4),
+            usage,
+            sharingMode: vk::SHARING_MODE_EXCLUSIVE,
+            queueFamilyIndexCount: 0,
+            pQueueFamilyIndices: null(),
+        };
+        unsafe {
+            let mut buf = 0;
+            ok(vk::vkCreateBuffer(self.device, &info, null(), &mut buf), "vkCreateBuffer");
+            let mut req = vk::MemoryRequirements::default();
+            vk::vkGetBufferMemoryRequirements(self.device, buf, &mut req);
+            let alloc = vk::MemoryAllocateInfo {
+                sType: vk::STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                pNext: null(),
+                allocationSize: req.size,
+                memoryTypeIndex: self.memory_type(req.memoryTypeBits, props, fallback),
+            };
+            let mut mem = 0;
+            ok(vk::vkAllocateMemory(self.device, &alloc, null(), &mut mem), "vkAllocateMemory");
+            ok(vk::vkBindBufferMemory(self.device, buf, mem, 0), "vkBindBufferMemory");
+            (buf, mem)
+        }
+    }
+
+    fn begin(&self, cb: vk::CommandBuffer) {
+        let info = vk::CommandBufferBeginInfo {
+            sType: vk::STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            pNext: null(),
+            flags: vk::COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            pInheritanceInfo: null(),
+        };
+        unsafe {
+            ok(vk::vkResetCommandBuffer(cb, 0), "vkResetCommandBuffer");
+            ok(vk::vkBeginCommandBuffer(cb, &info), "vkBeginCommandBuffer");
+        }
+    }
+
+    /// Завершает запись, отправляет и ждёт окончания.
+    fn submit_and_wait(&self, cb: vk::CommandBuffer) {
+        let submit = vk::SubmitInfo {
+            sType: vk::STRUCTURE_TYPE_SUBMIT_INFO,
+            pNext: null(),
+            waitSemaphoreCount: 0,
+            pWaitSemaphores: null(),
+            pWaitDstStageMask: null(),
+            commandBufferCount: 1,
+            pCommandBuffers: &cb,
+            signalSemaphoreCount: 0,
+            pSignalSemaphores: null(),
+        };
+        unsafe {
+            ok(vk::vkEndCommandBuffer(cb), "vkEndCommandBuffer");
+            ok(vk::vkResetFences(self.device, 1, &self.fence), "vkResetFences");
+            ok(vk::vkQueueSubmit(self.queue, 1, &submit, self.fence), "vkQueueSubmit");
+            ok(vk::vkWaitForFences(self.device, 1, &self.fence, 1, u64::MAX), "vkWaitForFences");
+        }
+    }
+
+    /// Копирование между буферами одной отдельной отправкой.
+    fn copy(&self, src: vk::Buffer, dst: vk::Buffer, bytes: u64) {
+        let cb = self.cmd[1];
+        self.begin(cb);
+        let region = vk::BufferCopy { srcOffset: 0, dstOffset: 0, size: bytes };
+        unsafe { vk::vkCmdCopyBuffer(cb, src, dst, 1, &region) };
+        self.submit_and_wait(cb);
+    }
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        unsafe {
+            vk::vkDeviceWaitIdle(self.device);
+            if let Some(q) = self.queries {
+                vk::vkDestroyQueryPool(self.device, q, null());
+            }
+            vk::vkDestroyDescriptorPool(self.device, self.desc_pool, null());
+            vk::vkDestroyFence(self.device, self.fence, null());
+            vk::vkDestroyCommandPool(self.device, self.cmd_pool, null());
+            vk::vkDestroyDevice(self.device, null());
+            vk::vkDestroyInstance(self.instance, null());
+        }
+    }
+}
+
+/// Массив f32 в видеопамяти.
+pub struct Buffer {
+    ctx: Rc<Ctx>,
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    len: usize,
+}
+
+impl Buffer {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Записывает `data` в начало буфера.
+    pub fn write(&self, data: &[f32]) {
+        assert!(data.len() <= self.len, "writing {} floats into a buffer of {}", data.len(), self.len);
+        let bytes = (data.len() * 4) as u64;
+        let staging = Staging::new(&self.ctx, bytes, false);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), staging.ptr as *mut f32, data.len()) };
+        self.ctx.copy(staging.buf, self.buf, bytes);
+    }
+
+    pub fn download(&self) -> Vec<f32> {
+        let bytes = (self.len * 4) as u64;
+        let staging = Staging::new(&self.ctx, bytes, true);
+        self.ctx.copy(self.buf, staging.buf, bytes);
+        let mut out = vec![0.0; self.len];
+        unsafe { std::ptr::copy_nonoverlapping(staging.ptr as *const f32, out.as_mut_ptr(), self.len) };
+        out
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            vk::vkDestroyBuffer(self.ctx.device, self.buf, null());
+            vk::vkFreeMemory(self.ctx.device, self.mem, null());
+        }
+    }
+}
+
+/// Временный буфер в памяти, видимой процессору: через него данные идут в видеопамять и обратно.
+struct Staging<'a> {
+    ctx: &'a Ctx,
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    ptr: *mut c_void,
+}
+
+impl<'a> Staging<'a> {
+    /// `readback`: процессор будет читать из буфера. Тогда нужна кэшируемая память:
+    /// чтение некэшируемой идёт в разы медленнее, а для записи она как раз лучше.
+    fn new(ctx: &'a Ctx, bytes: u64, readback: bool) -> Staging<'a> {
+        let usage = vk::BUFFER_USAGE_TRANSFER_SRC_BIT | vk::BUFFER_USAGE_TRANSFER_DST_BIT;
+        let props = vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let want = if readback { props | vk::MEMORY_PROPERTY_HOST_CACHED_BIT } else { props };
+        let (buf, mem) = ctx.buffer(bytes, usage, want, props);
+        let mut ptr = null_mut();
+        ok(unsafe { vk::vkMapMemory(ctx.device, mem, 0, u64::MAX, 0, &mut ptr) }, "vkMapMemory");
+        Staging { ctx, buf, mem, ptr }
+    }
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            vk::vkUnmapMemory(self.ctx.device, self.mem);
+            vk::vkDestroyBuffer(self.ctx.device, self.buf, null());
+            vk::vkFreeMemory(self.ctx.device, self.mem, null());
+        }
+    }
+}
+
+/// Скомпилированный шейдер с раскладкой: `bindings` буферов и `push` слов параметров.
+pub struct Kernel {
+    ctx: Rc<Ctx>,
+    module: vk::ShaderModule,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    bindings: u32,
+    push: u32,
+}
+
+impl Kernel {
+    fn new(ctx: &Rc<Ctx>, spirv: &[u8], bindings: u32, push: u32) -> Result<Kernel, String> {
+        assert!(spirv.len().is_multiple_of(4) && bindings <= MAX_BINDINGS);
+        // SPIR-V — массив u32; include_bytes! не гарантирует выравнивание, поэтому копия
+        let code: Vec<u32> = spirv.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let d = ctx.device;
+        unsafe {
+            let info = vk::ShaderModuleCreateInfo {
+                sType: vk::STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                codeSize: spirv.len(),
+                pCode: code.as_ptr(),
+            };
+            let mut module = 0;
+            check(vk::vkCreateShaderModule(d, &info, null(), &mut module), "vkCreateShaderModule")?;
+
+            let binds: Vec<vk::DescriptorSetLayoutBinding> = (0..bindings)
+                .map(|i| vk::DescriptorSetLayoutBinding {
+                    binding: i,
+                    descriptorType: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptorCount: 1,
+                    stageFlags: vk::SHADER_STAGE_COMPUTE_BIT,
+                    pImmutableSamplers: null(),
+                })
+                .collect();
+            let info = vk::DescriptorSetLayoutCreateInfo {
+                sType: vk::STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                bindingCount: bindings,
+                pBindings: binds.as_ptr(),
+            };
+            let mut set_layout = 0;
+            check(vk::vkCreateDescriptorSetLayout(d, &info, null(), &mut set_layout), "vkCreateDescriptorSetLayout")?;
+
+            let range = vk::PushConstantRange { stageFlags: vk::SHADER_STAGE_COMPUTE_BIT, offset: 0, size: push * 4 };
+            let info = vk::PipelineLayoutCreateInfo {
+                sType: vk::STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                setLayoutCount: 1,
+                pSetLayouts: &set_layout,
+                pushConstantRangeCount: (push > 0) as u32,
+                pPushConstantRanges: &range,
+            };
+            let mut layout = 0;
+            check(vk::vkCreatePipelineLayout(d, &info, null(), &mut layout), "vkCreatePipelineLayout")?;
+
+            let info = vk::ComputePipelineCreateInfo {
+                sType: vk::STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                stage: vk::PipelineShaderStageCreateInfo {
+                    sType: vk::STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    pNext: null(),
+                    flags: 0,
+                    stage: vk::SHADER_STAGE_COMPUTE_BIT,
+                    module,
+                    pName: ENTRY.as_ptr(),
+                    pSpecializationInfo: null(),
+                },
+                layout,
+                basePipelineHandle: 0,
+                basePipelineIndex: -1,
+            };
+            let mut pipeline = 0;
+            check(vk::vkCreateComputePipelines(d, 0, 1, &info, null(), &mut pipeline), "vkCreateComputePipelines")?;
+            Ok(Kernel { ctx: ctx.clone(), module, set_layout, layout, pipeline, bindings, push })
+        }
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        let d = self.ctx.device;
+        unsafe {
+            vk::vkDestroyPipeline(d, self.pipeline, null());
+            vk::vkDestroyPipelineLayout(d, self.layout, null());
+            vk::vkDestroyDescriptorSetLayout(d, self.set_layout, null());
+            vk::vkDestroyShaderModule(d, self.module, null());
+        }
+    }
+}
+
+struct Kernels {
+    add: Kernel,
+    gemm: Kernel,
+}
+
+/// Видеокарта.
+pub struct Gpu {
+    // ядра объявлены раньше ctx, чтобы уничтожаться раньше устройства
+    kernels: Kernels,
+    ctx: Rc<Ctx>,
+    name: String,
+    busy: Cell<bool>,
+}
+
+impl Gpu {
+    /// Берёт первую дискретную видеокарту (иначе встроенную, иначе любое устройство Vulkan).
+    pub fn new() -> Result<Gpu, String> {
+        unsafe {
+            let app = vk::ApplicationInfo {
+                sType: vk::STRUCTURE_TYPE_APPLICATION_INFO,
+                pNext: null(),
+                pApplicationName: c"tinyllm".as_ptr(),
+                applicationVersion: 0,
+                pEngineName: c"tl-gpu".as_ptr(),
+                engineVersion: 0,
+                apiVersion: vk::API_VERSION_1_1,
+            };
+            let info = vk::InstanceCreateInfo {
+                sType: vk::STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                pApplicationInfo: &app,
+                enabledLayerCount: 0,
+                ppEnabledLayerNames: null(),
+                enabledExtensionCount: 0,
+                ppEnabledExtensionNames: null(),
+            };
+            let mut instance = null_mut();
+            check(vk::vkCreateInstance(&info, null(), &mut instance), "vkCreateInstance")?;
+
+            let mut count = 0;
+            vk::vkEnumeratePhysicalDevices(instance, &mut count, null_mut());
+            let mut pds = vec![null_mut(); count as usize];
+            vk::vkEnumeratePhysicalDevices(instance, &mut count, pds.as_mut_ptr());
+            let props: Vec<Box<vk::PhysicalDeviceProperties>> = pds
+                .iter()
+                .map(|&pd| {
+                    let mut p: Box<vk::PhysicalDeviceProperties> = Box::new(std::mem::zeroed());
+                    vk::vkGetPhysicalDeviceProperties(pd, &mut *p);
+                    p
+                })
+                .collect();
+            let rank = |t: u32| match t {
+                vk::PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 0,
+                vk::PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 1,
+                _ => 2,
+            };
+            let Some(best) = (0..pds.len()).min_by_key(|&i| rank(props[i].deviceType)) else {
+                vk::vkDestroyInstance(instance, null());
+                return Err("no Vulkan devices".into());
+            };
+            let pd = pds[best];
+            let p = &props[best];
+            let name = CStr::from_ptr(p.deviceName.as_ptr()).to_string_lossy().into_owned();
+
+            let mut count = 0;
+            vk::vkGetPhysicalDeviceQueueFamilyProperties(pd, &mut count, null_mut());
+            let mut families = vec![vk::QueueFamilyProperties::default(); count as usize];
+            vk::vkGetPhysicalDeviceQueueFamilyProperties(pd, &mut count, families.as_mut_ptr());
+            let family = families
+                .iter()
+                .position(|f| f.queueFlags & vk::QUEUE_COMPUTE_BIT != 0)
+                .ok_or("no compute queue")? as u32;
+            let timestamps = families[family as usize].timestampValidBits > 0;
+
+            let priority = 1.0f32;
+            let qinfo = vk::DeviceQueueCreateInfo {
+                sType: vk::STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                queueFamilyIndex: family,
+                queueCount: 1,
+                pQueuePriorities: &priority,
+            };
+            let dinfo = vk::DeviceCreateInfo {
+                sType: vk::STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                queueCreateInfoCount: 1,
+                pQueueCreateInfos: &qinfo,
+                enabledLayerCount: 0,
+                ppEnabledLayerNames: null(),
+                enabledExtensionCount: 0,
+                ppEnabledExtensionNames: null(),
+                pEnabledFeatures: null(),
+            };
+            let mut device = null_mut();
+            check(vk::vkCreateDevice(pd, &dinfo, null(), &mut device), "vkCreateDevice")?;
+            let mut queue = null_mut();
+            vk::vkGetDeviceQueue(device, family, 0, &mut queue);
+            let mut mem: vk::PhysicalDeviceMemoryProperties = std::mem::zeroed();
+            vk::vkGetPhysicalDeviceMemoryProperties(pd, &mut mem);
+
+            let info = vk::CommandPoolCreateInfo {
+                sType: vk::STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                pNext: null(),
+                flags: vk::COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                queueFamilyIndex: family,
+            };
+            let mut cmd_pool = 0;
+            check(vk::vkCreateCommandPool(device, &info, null(), &mut cmd_pool), "vkCreateCommandPool")?;
+            let info = vk::CommandBufferAllocateInfo {
+                sType: vk::STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                pNext: null(),
+                commandPool: cmd_pool,
+                level: vk::COMMAND_BUFFER_LEVEL_PRIMARY,
+                commandBufferCount: 2,
+            };
+            let mut cmd = [null_mut(); 2];
+            check(vk::vkAllocateCommandBuffers(device, &info, cmd.as_mut_ptr()), "vkAllocateCommandBuffers")?;
+
+            let info = vk::FenceCreateInfo { sType: vk::STRUCTURE_TYPE_FENCE_CREATE_INFO, pNext: null(), flags: 0 };
+            let mut fence = 0;
+            check(vk::vkCreateFence(device, &info, null(), &mut fence), "vkCreateFence")?;
+
+            let size = vk::DescriptorPoolSize {
+                ty: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: MAX_DISPATCHES * MAX_BINDINGS,
+            };
+            let info = vk::DescriptorPoolCreateInfo {
+                sType: vk::STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                maxSets: MAX_DISPATCHES,
+                poolSizeCount: 1,
+                pPoolSizes: &size,
+            };
+            let mut desc_pool = 0;
+            check(vk::vkCreateDescriptorPool(device, &info, null(), &mut desc_pool), "vkCreateDescriptorPool")?;
+
+            let queries = if timestamps {
+                let info = vk::QueryPoolCreateInfo {
+                    sType: vk::STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    pNext: null(),
+                    flags: 0,
+                    queryType: vk::QUERY_TYPE_TIMESTAMP,
+                    queryCount: 2,
+                    pipelineStatistics: 0,
+                };
+                let mut q = 0;
+                check(vk::vkCreateQueryPool(device, &info, null(), &mut q), "vkCreateQueryPool")?;
+                Some(q)
+            } else {
+                None
+            };
+
+            let ctx = Rc::new(Ctx {
+                instance,
+                device,
+                queue,
+                mem,
+                cmd_pool,
+                cmd,
+                fence,
+                desc_pool,
+                queries,
+                timestamp_ns: p.limits.timestamp_period() as f64,
+            });
+            let kernels = Kernels {
+                add: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/add.spv")), 3, 1)?,
+                gemm: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")), 3, 7)?,
+            };
+            Ok(Gpu { kernels, ctx, name, busy: Cell::new(false) })
+        }
+    }
+
+    /// Название устройства, например «NVIDIA GeForce GTX 1650».
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Буфер из `len` чисел в видеопамяти, содержимое не определено.
+    pub fn alloc(&self, len: usize) -> Buffer {
+        let usage =
+            vk::BUFFER_USAGE_STORAGE_BUFFER_BIT | vk::BUFFER_USAGE_TRANSFER_SRC_BIT | vk::BUFFER_USAGE_TRANSFER_DST_BIT;
+        let local = vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        let (buf, mem) = self.ctx.buffer((len * 4) as u64, usage, local, local);
+        Buffer { ctx: self.ctx.clone(), buf, mem, len }
+    }
+
+    pub fn zeros(&self, len: usize) -> Buffer {
+        let b = self.alloc(len);
+        b.write(&vec![0.0; len]);
+        b
+    }
+
+    pub fn upload(&self, data: &[f32]) -> Buffer {
+        let b = self.alloc(data.len());
+        b.write(data);
+        b
+    }
+
+    /// Начинает пакет запусков. Пакет за раз может быть только один.
+    pub fn batch(&self) -> Batch<'_> {
+        assert!(!self.busy.replace(true), "another batch is being recorded");
+        let ctx = &self.ctx;
+        ok(unsafe { vk::vkResetDescriptorPool(ctx.device, ctx.desc_pool, 0) }, "vkResetDescriptorPool");
+        let cb = ctx.cmd[0];
+        ctx.begin(cb);
+        if let Some(q) = ctx.queries {
+            unsafe {
+                vk::vkCmdResetQueryPool(cb, q, 0, 2);
+                vk::vkCmdWriteTimestamp(cb, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
+            }
+        }
+        Batch { gpu: self, dispatches: 0 }
+    }
+}
+
+/// Записываемый пакет запусков ядер. Ничего не выполняется до [`Batch::submit`].
+pub struct Batch<'a> {
+    gpu: &'a Gpu,
+    dispatches: u32,
+}
+
+impl Batch<'_> {
+    fn dispatch(&mut self, k: &Kernel, bufs: &[&Buffer], push: &[u32], groups: [u32; 3]) {
+        assert_eq!(bufs.len() as u32, k.bindings, "kernel takes {} buffers", k.bindings);
+        assert_eq!(push.len() as u32, k.push, "kernel takes {} push words", k.push);
+        assert!(self.dispatches < MAX_DISPATCHES, "more than {MAX_DISPATCHES} dispatches in one batch");
+        let ctx = &self.gpu.ctx;
+        let cb = ctx.cmd[0];
+        unsafe {
+            let info = vk::DescriptorSetAllocateInfo {
+                sType: vk::STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                pNext: null(),
+                descriptorPool: ctx.desc_pool,
+                descriptorSetCount: 1,
+                pSetLayouts: &k.set_layout,
+            };
+            let mut set = 0;
+            ok(vk::vkAllocateDescriptorSets(ctx.device, &info, &mut set), "vkAllocateDescriptorSets");
+            let infos: Vec<vk::DescriptorBufferInfo> =
+                bufs.iter().map(|b| vk::DescriptorBufferInfo { buffer: b.buf, offset: 0, range: u64::MAX }).collect();
+            let writes: Vec<vk::WriteDescriptorSet> = infos
+                .iter()
+                .enumerate()
+                .map(|(i, info)| vk::WriteDescriptorSet {
+                    sType: vk::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    pNext: null(),
+                    dstSet: set,
+                    dstBinding: i as u32,
+                    dstArrayElement: 0,
+                    descriptorCount: 1,
+                    descriptorType: vk::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    pImageInfo: null(),
+                    pBufferInfo: info,
+                    pTexelBufferView: null(),
+                })
+                .collect();
+            vk::vkUpdateDescriptorSets(ctx.device, writes.len() as u32, writes.as_ptr(), 0, null());
+
+            if self.dispatches > 0 {
+                // следующее ядро читает то, что записали предыдущие
+                let barrier = vk::MemoryBarrier {
+                    sType: vk::STRUCTURE_TYPE_MEMORY_BARRIER,
+                    pNext: null(),
+                    srcAccessMask: vk::ACCESS_SHADER_WRITE_BIT,
+                    dstAccessMask: vk::ACCESS_SHADER_READ_BIT | vk::ACCESS_SHADER_WRITE_BIT,
+                };
+                let stage = vk::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                vk::vkCmdPipelineBarrier(cb, stage, stage, 0, 1, &barrier, 0, null(), 0, null());
+            }
+            vk::vkCmdBindPipeline(cb, vk::PIPELINE_BIND_POINT_COMPUTE, k.pipeline);
+            vk::vkCmdBindDescriptorSets(cb, vk::PIPELINE_BIND_POINT_COMPUTE, k.layout, 0, 1, &set, 0, null());
+            if !push.is_empty() {
+                let bytes = (push.len() * 4) as u32;
+                vk::vkCmdPushConstants(cb, k.layout, vk::SHADER_STAGE_COMPUTE_BIT, 0, bytes, push.as_ptr() as *const c_void);
+            }
+            vk::vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
+        }
+        self.dispatches += 1;
+    }
+
+    /// c = a + b.
+    pub fn add(&mut self, a: &Buffer, b: &Buffer, c: &Buffer) {
+        let n = a.len();
+        assert!(b.len() == n && c.len() == n, "add: lengths {} {} {}", n, b.len(), c.len());
+        self.dispatch(&self.gpu.kernels.add, &[a, b, c], &[n as u32], [n.div_ceil(256) as u32, 1, 1]);
+    }
+
+    /// `c (+)= op(a) · op(b)` — как `tl_tensor::gemm`, но с выбором: прибавлять к `c` или перезаписать.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm(&mut self, a: &Buffer, a_trans: bool, b: &Buffer, b_trans: bool, c: &Buffer, m: usize, k: usize, n: usize, accumulate: bool) {
+        self.gemm_batched(a, a_trans, b, b_trans, c, 1, m, k, n, accumulate);
+    }
+
+    /// `batch` независимых умножений, лежащих в буферах подряд.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_batched(
+        &mut self,
+        a: &Buffer,
+        a_trans: bool,
+        b: &Buffer,
+        b_trans: bool,
+        c: &Buffer,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+        accumulate: bool,
+    ) {
+        assert!(a.len() >= batch * m * k && b.len() >= batch * k * n && c.len() >= batch * m * n, "gemm: buffers too small");
+        let flags = a_trans as u32 | (b_trans as u32) << 1 | (accumulate as u32) << 2;
+        let push = [m, k, n, flags as usize, m * k, k * n, m * n].map(|x| x as u32);
+        let groups = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, batch as u32];
+        self.dispatch(&self.gpu.kernels.gemm, &[a, b, c], &push, groups);
+    }
+
+    /// Отправляет пакет и ждёт. Возвращает время работы видеокарты в секундах
+    /// (по её собственным часам, без учёта записи пакета процессором).
+    pub fn submit(self) -> f64 {
+        let ctx = &self.gpu.ctx;
+        let cb = ctx.cmd[0];
+        if let Some(q) = ctx.queries {
+            unsafe { vk::vkCmdWriteTimestamp(cb, vk::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, 1) };
+        }
+        ctx.submit_and_wait(cb);
+        let mut secs = 0.0;
+        if let Some(q) = ctx.queries {
+            let mut ts = [0u64; 2];
+            let flags = vk::QUERY_RESULT_64_BIT | vk::QUERY_RESULT_WAIT_BIT;
+            ok(
+                unsafe { vk::vkGetQueryPoolResults(ctx.device, q, 0, 2, 16, ts.as_mut_ptr() as *mut c_void, 8, flags) },
+                "vkGetQueryPoolResults",
+            );
+            secs = ts[1].wrapping_sub(ts[0]) as f64 * ctx.timestamp_ns * 1e-9;
+        }
+        secs
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        // пакет, брошенный без submit, просто не выполнится: буфер команд перезапишется при следующем
+        self.gpu.busy.set(false);
+    }
+}

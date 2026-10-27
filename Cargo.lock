@@ -1084,6 +1084,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tl-gpu"
+version = "0.1.0"
+dependencies = [
+ "tl-tensor",
+]
+
+[[package]]
 name = "tl-model"
 version = "0.1.0"
 dependencies = [

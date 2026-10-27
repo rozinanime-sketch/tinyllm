@@ -1,0 +1,12 @@
+[package]
+name = "tl-gpu"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+# Ни одной сторонней зависимости: Vulkan вызывается напрямую из системной libvulkan.so,
+# шейдеры компилирует системный glslc при сборке.
+[dependencies]
+
+[dev-dependencies]
+tl-tensor = { path = "../tl-tensor" }
