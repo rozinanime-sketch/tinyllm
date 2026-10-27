@@ -77,6 +77,12 @@ impl Answerer for OwnModel {
     fn complete(&self, prompt: &str) -> Result<String> {
         Ok(tl_train::sft::answer(&self.model, &self.tok, prompt, self.max_answer_tokens))
     }
+
+    /// На видеокарте — пачками (`tl_train::sft::answer_batch`), те же ответы, что по одному.
+    fn complete_many(&self, prompts: &[String]) -> Result<Vec<String>> {
+        let prompts: Vec<&str> = prompts.iter().map(String::as_str).collect();
+        Ok(tl_train::sft::answer_batch(&self.model, &self.tok, &prompts, self.max_answer_tokens))
+    }
 }
 
 #[cfg(test)]

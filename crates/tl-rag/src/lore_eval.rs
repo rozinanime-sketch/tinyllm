@@ -91,28 +91,63 @@ pub fn run_one(
     answerer: &dyn Answerer,
     k: i64,
 ) -> Result<Outcome> {
-    let normalized = names.normalize(&q.q);
-    let query = expand_query(&normalized);
-    let hits = index.search(collection, &query, k)?;
-    let rank = position(&hits, &q.docs);
-    let (prompt, used) = answerer.prompt(&normalized, &query, &hits);
-    let in_prompt = position(&used, &q.docs);
-    let answer = if hits.is_empty() { String::new() } else { answerer.complete(&prompt)? };
-    let lower = answer.to_lowercase();
-    let correct = if q.no_answer {
-        is_no_answer(&answer)
-    } else {
-        !is_no_answer(&answer) && q.any.iter().any(|w| lower.contains(&w.to_lowercase()))
-    };
-    let shown = crate::leaks::sources(&prompt);
-    let has_answer = |n: usize| {
-        shown.get(n.wrapping_sub(1)).is_some_and(|src| {
-            let src = src.to_lowercase();
-            q.any.iter().any(|w| src.contains(&w.to_lowercase()))
-        })
-    };
-    let cited = !q.no_answer && tl_train::sft::citations(&answer).into_iter().any(has_answer);
-    Ok(Outcome { normalized, rank, in_prompt, answer, correct, cited })
+    Ok(run_all(std::slice::from_ref(q), index, collection, names, answerer, k)?.remove(0))
+}
+
+/// Все вопросы: сначала поиск и промпты, потом ответы разом (`complete_many`: своя модель
+/// на видеокарте отвечает пачками), потом проверка.
+pub fn run_all(
+    questions: &[Question],
+    index: &mut Index,
+    collection: &str,
+    names: &crate::names::Names,
+    answerer: &dyn Answerer,
+    k: i64,
+) -> Result<Vec<Outcome>> {
+    struct Asked {
+        normalized: String,
+        rank: Option<usize>,
+        in_prompt: Option<usize>,
+        prompt: String,
+        found: bool,
+    }
+    let mut asked = Vec::with_capacity(questions.len());
+    for q in questions {
+        let normalized = names.normalize(&q.q);
+        let query = expand_query(&normalized);
+        let hits = index.search(collection, &query, k)?;
+        let (prompt, used) = answerer.prompt(&normalized, &query, &hits);
+        asked.push(Asked {
+            rank: position(&hits, &q.docs),
+            in_prompt: position(&used, &q.docs),
+            normalized,
+            prompt,
+            found: !hits.is_empty(),
+        });
+    }
+    // ничего не нашлось — модель не спрашиваем, ответ пустой
+    let prompts: Vec<String> = asked.iter().filter(|a| a.found).map(|a| a.prompt.clone()).collect();
+    let mut answers = answerer.complete_many(&prompts)?.into_iter();
+    let mut out = Vec::with_capacity(questions.len());
+    for (q, a) in questions.iter().zip(asked) {
+        let answer = if a.found { answers.next().unwrap_or_default() } else { String::new() };
+        let lower = answer.to_lowercase();
+        let correct = if q.no_answer {
+            is_no_answer(&answer)
+        } else {
+            !is_no_answer(&answer) && q.any.iter().any(|w| lower.contains(&w.to_lowercase()))
+        };
+        let shown = crate::leaks::sources(&a.prompt);
+        let has_answer = |n: usize| {
+            shown.get(n.wrapping_sub(1)).is_some_and(|src| {
+                let src = src.to_lowercase();
+                q.any.iter().any(|w| src.contains(&w.to_lowercase()))
+            })
+        };
+        let cited = !q.no_answer && tl_train::sft::citations(&answer).into_iter().any(has_answer);
+        out.push(Outcome { normalized: a.normalized, rank: a.rank, in_prompt: a.in_prompt, answer, correct, cited });
+    }
+    Ok(out)
 }
 
 /// Итоги по видам вопросов и по срезам (`by:seen`, `by:unseen`, `by:ru`, `by:en`).

@@ -53,6 +53,10 @@ pub trait Answerer {
     /// Промпт и источники, которые в него вошли (в порядке их номеров [1], [2], ...).
     fn prompt(&self, question: &str, query: &str, hits: &[Hit]) -> (String, Vec<Hit>);
     fn complete(&self, prompt: &str) -> Result<String>;
+    /// Ответы на несколько промптов; по умолчанию — по одному.
+    fn complete_many(&self, prompts: &[String]) -> Result<Vec<String>> {
+        prompts.iter().map(|p| self.complete(p)).collect()
+    }
 }
 
 /// Внешняя LLM с OpenAI-совместимым API: все найденные источники, системная инструкция.

@@ -210,10 +210,20 @@ pub fn answer_batch(model: &Model, tok: &Tokenizer, prompts: &[&str], max_new: u
     }
     let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
     let ids: Vec<Vec<usize>> = prompts.iter().map(|p| tok.encode(p).into_iter().map(|t| t as usize).collect()).collect();
-    ids.chunks(QA_BATCH)
-        .flat_map(|chunk| model.generate_batch(chunk, max_new, eot))
-        .map(|out| tok.decode(&out.iter().map(|&t| t as u32).collect::<Vec<_>>()).trim().to_string())
-        .collect()
+    // промпт длиннее контекста — по одному: Session отрежет его начало, пачка так не умеет
+    let fits = |i: &usize| ids[*i].len() < model.cfg.max_seq_len;
+    let batched: Vec<usize> = (0..ids.len()).filter(fits).collect();
+    let mut out = vec![String::new(); ids.len()];
+    for chunk in batched.chunks(QA_BATCH) {
+        let part: Vec<Vec<usize>> = chunk.iter().map(|&i| ids[i].clone()).collect();
+        for (&i, toks) in chunk.iter().zip(model.generate_batch(&part, max_new, eot)) {
+            out[i] = tok.decode(&toks.iter().map(|&t| t as u32).collect::<Vec<_>>()).trim().to_string();
+        }
+    }
+    for i in (0..ids.len()).filter(|i| !fits(i)) {
+        out[i] = answer(model, tok, prompts[i], max_new);
+    }
+    out
 }
 
 /// Прогоняет первые `n` примеров и считает метрики. Примеры, не влезающие в контекст, пропускаются.

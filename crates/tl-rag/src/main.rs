@@ -29,7 +29,8 @@ const USAGE: &str = "usage:
       --backend own|openai (own)
       own:    --model M.tlm (data/models/sft/best.tlm)  --tokenizer T.bpe (data/models/arknights-ru-4k.bpe)
       openai: --llm-url URL  --llm-model M
-  tl-rag eval [questions=data/eval/lore.jsonl] [--verbose true]   whole path question -> search -> own model
+  tl-rag eval [questions=data/eval/lore.jsonl] [--verbose true] [--gpu true]   whole path question -> search -> own model
+      (--gpu: the model answers on the GPU, in batches)
   tl-rag train-rerank [out=data/models/rerank.tlb] [--threads N (10)]   reranker of search results (gradient boosting)
       ask/eval/make-qa use data/models/rerank.tlb if it exists; --rerank PATH|off to choose
   tl-rag dump-search <out.tsv> [--k N] [--from old.tsv]   search results for the eval questions and every 4th
@@ -93,6 +94,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut threads = 10usize;
     let mut rerank_path: Option<String> = None;
     let mut from_file: Option<String> = None;
+    let mut gpu = false;
     let mut llm_url = env_or("TL_LLM_URL", "http://localhost:11434/v1");
     let mut llm_model = env_or("TL_LLM_MODEL", "qwen2.5:3b");
     let mut it = args.into_iter();
@@ -113,6 +115,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--ctx" => ctx = value("--ctx")?.parse().map_err(|_| "bad --ctx")?,
             "--rerank" => rerank_path = Some(value("--rerank")?),
             "--from" => from_file = Some(value("--from")?),
+            "--gpu" => gpu = value("--gpu")?.parse().map_err(|_| "bad --gpu (true or false)")?,
             "--threads" => threads = value("--threads")?.parse().map_err(|_| "bad --threads")?,
             "--llm-url" => llm_url = value("--llm-url")?,
             "--llm-model" => llm_model = value("--llm-model")?,
@@ -207,13 +210,14 @@ fn run(args: Vec<String>) -> Result<()> {
             let path = if text.is_empty() { "data/eval/lore.jsonl" } else { text.as_str() };
             let questions = lore_eval::load(path)?;
             let answerer = OwnModel::load(&model_path, &tokenizer_path)?;
+            let device = if gpu { answerer.model.to_gpu()? } else { "CPU".to_string() };
             let names = index.names(&collection)?;
             let rr = if index.has_reranker() { "BM25 + reranker" } else { "BM25" };
-            println!("{} questions from {path}, model {model_path}, search: {rr}\n", questions.len());
+            println!("{} questions from {path}, model {model_path} ({device}), search: {rr}\n", questions.len());
             let t0 = Instant::now();
+            let outcomes = lore_eval::run_all(&questions, &mut index, &collection, &names, &answerer, k)?;
             let mut results = Vec::new();
-            for q in &questions {
-                let o = lore_eval::run_one(q, &mut index, &collection, &names, &answerer, k)?;
+            for (q, o) in questions.iter().zip(outcomes) {
                 let mark = |b: bool| if b { "+" } else { "-" };
                 let rank = o.rank.map_or("-".to_string(), |r| r.to_string());
                 let answer: String = o.answer.chars().take(90).collect();
