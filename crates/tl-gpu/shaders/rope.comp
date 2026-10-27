@@ -1,0 +1,28 @@
+// RoPE одной операцией: x [.., D], половины [x1, x2], rotate_half(x) = [−x2, x1];
+// y = x · cos + rotate_half(x) · sin. cos и sin — таблицы на cn чисел (их форма — хвост формы
+// x: [T, D] на [B, H, T, D] или вся форма), элемент i берёт cos[i % cn].
+// back = 1 — градиент: dx = g · cos + rotate_halfᵀ(g · sin).
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer C { float cs[]; };
+layout(std430, binding = 2) readonly buffer S { float sn[]; };
+layout(std430, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint d; uint cn; uint back; uint acc; };
+
+void main() {
+    uint h = d / 2u;
+    FOR_EACH(n) {
+        uint j = i % d;
+        float v;
+        if (back == 0u) {
+            float rot = j < h ? -x[i + h] : x[i - h];
+            v = x[i] * cs[i % cn] + rot * sn[i % cn];
+        } else {
+            // x — здесь градиент выхода g
+            float rot = j < h ? x[i + h] * sn[(i + h) % cn] : -x[i - h] * sn[(i - h) % cn];
+            v = x[i] * cs[i % cn] + rot;
+        }
+        o[i] = acc != 0u ? o[i] + v : v;
+    }
+}

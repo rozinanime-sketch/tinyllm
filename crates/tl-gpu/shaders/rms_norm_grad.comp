@@ -1,0 +1,22 @@
+// Градиент RMSNorm по x: dx = inv · (gγ − x̂ · Σ(gγ · x̂) / d), x̂ = x · inv. Группа на строку.
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) readonly buffer W { float gamma[]; };
+layout(std430, binding = 3) readonly buffer I { float inv[]; };
+layout(std430, binding = 4) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uint rows; uint d; uint acc; };
+
+void main() {
+    FOR_ROWS(rows) {
+        uint o = row * d;
+        float r = inv[row], dot = 0.0;
+        FOR_COLS(d) dot += g[o + j] * gamma[j] * x[o + j] * r;
+        dot = group_sum(dot) / float(d);
+        FOR_COLS(d) {
+            float v = r * (g[o + j] * gamma[j] - x[o + j] * r * dot);
+            dx[o + j] = acc != 0u ? dx[o + j] + v : v;
+        }
+    }
+}

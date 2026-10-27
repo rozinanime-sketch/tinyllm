@@ -199,6 +199,8 @@ impl Batch<'_> {
             (Binary::Div, Side::B) => 4,
         };
         let n = numel(sx);
+        // все трёх одной формы — простой путь ядра (код + 8)
+        let code = if pad4(sx) == pad4(&shape) && pad4(sy) == pad4(&shape) { code + 8 } else { code };
         check(g, numel(&shape), "binary_grad g");
         check(dx, n, "binary_grad dx");
         let mut push = Vec::with_capacity(15);
@@ -329,6 +331,64 @@ impl Batch<'_> {
         let n = ids.len() * d;
         check(out, n, "embedding out");
         self.run(&self.gpu.kernels.embedding, &[w, ids, out], &[n as u32, d as u32], flat_groups(n));
+    }
+
+    /// RMSNorm строк x [rows, d]: y = x · inv · γ; inv [rows] — для обратного прохода.
+    pub fn rms_norm(&mut self, x: &Buffer, gamma: &Buffer, rows: usize, d: usize, eps: f32, y: &Buffer, inv: &Buffer) {
+        check(x, rows * d, "rms_norm x");
+        check(gamma, d, "rms_norm gamma");
+        check(y, rows * d, "rms_norm y");
+        check(inv, rows, "rms_norm inv");
+        let push = [rows as u32, d as u32, eps.to_bits()];
+        self.run(&self.gpu.kernels.rms_norm, &[x, gamma, y, inv], &push, row_groups(rows));
+    }
+
+    /// Градиенты RMSNorm: dx (если есть) и dγ (если есть), каждый со своим `acc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_grad(
+        &mut self,
+        g: &Buffer,
+        x: &Buffer,
+        gamma: &Buffer,
+        inv: &Buffer,
+        rows: usize,
+        d: usize,
+        dx: Option<(&Buffer, bool)>,
+        dgamma: Option<(&Buffer, bool)>,
+    ) {
+        check(g, rows * d, "rms_norm_grad g");
+        if let Some((dx, acc)) = dx {
+            check(dx, rows * d, "rms_norm_grad dx");
+            let push = [rows as u32, d as u32, acc as u32];
+            self.run(&self.gpu.kernels.rms_norm_grad, &[g, x, gamma, inv, dx], &push, row_groups(rows));
+        }
+        if let Some((dw, acc)) = dgamma {
+            check(dw, d, "rms_norm_grad dgamma");
+            let push = [rows as u32, d as u32, acc as u32];
+            self.run(&self.gpu.kernels.rms_norm_grad_gamma, &[g, x, inv, dw], &push, row_groups(d));
+        }
+    }
+
+    /// RoPE: out (+)= x · cos + rotate_half(x) · sin по последней оси длины `d`; таблицы на `cn`
+    /// чисел (элемент i берёт i % cn). `back` — градиент: x — это g, out — dx.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope(&mut self, x: &Buffer, cos: &Buffer, sin: &Buffer, n: usize, d: usize, cn: usize, back: bool, out: &Buffer, acc: bool) {
+        assert!(d.is_multiple_of(2) && n.is_multiple_of(d) && cn.is_multiple_of(d), "rope: bad sizes n={n} d={d} cn={cn}");
+        check(x, n, "rope x");
+        check(cos, cn, "rope cos");
+        check(sin, cn, "rope sin");
+        check(out, n, "rope out");
+        let push = [n as u32, d as u32, cn as u32, back as u32, acc as u32];
+        self.run(&self.gpu.kernels.rope, &[x, cos, sin, out], &push, flat_groups(n));
+    }
+
+    /// silu(a) · b: mode 0 — значение, 1 — градиент по a, 2 — по b (g нужен для 1 и 2).
+    pub fn silu_mul(&mut self, a: &Buffer, b: &Buffer, g: &Buffer, n: usize, mode: u32, out: &Buffer, acc: bool) {
+        check(a, n, "silu_mul a");
+        check(b, n, "silu_mul b");
+        check(out, n, "silu_mul out");
+        let push = [n as u32, mode, acc as u32];
+        self.run(&self.gpu.kernels.silu_mul, &[a, b, g, out], &push, flat_groups(n));
     }
 
     /// Наибольшая длина кэша для [`Batch::attn_decode`] (оценки лежат в общей памяти группы).

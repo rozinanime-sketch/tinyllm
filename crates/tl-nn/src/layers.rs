@@ -112,10 +112,9 @@ impl RMSNorm {
         RMSNorm { gamma: Tensor::ones(&[dim]).into_param(), eps }
     }
 
-    /// Вход и выход [.., dim].
+    /// Вход и выход [.., dim]. Одна операция ([`Tensor::rms_norm`]) вместо шести.
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let inv_rms = (x * x).mean_last().add_scalar(self.eps).powf(-0.5);
-        &(x * &inv_rms) * &self.gamma
+        x.rms_norm(&self.gamma, self.eps)
     }
 }
 
@@ -150,8 +149,8 @@ impl SwiGLU {
     }
 
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let gate = self.w1.forward(x).silu();
-        self.w2.forward(&(&gate * &self.w3.forward(x)))
+        // silu(x·w1) ⊙ (x·w3) одной операцией: silu не хранится отдельно для обратного прохода
+        self.w2.forward(&self.w1.forward(x).silu_mul(&self.w3.forward(x)))
     }
 }
 

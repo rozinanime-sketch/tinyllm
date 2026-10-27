@@ -652,6 +652,81 @@ impl Tensor {
 }
 
 // ---------------------------------------------------------------------------
+// слитые операции: RMSNorm, RoPE, SwiGLU
+// ---------------------------------------------------------------------------
+
+impl Tensor {
+    /// RMSNorm одной операцией: x [.., D] / √(mean(x²) + eps) · γ [D]. По отдельным операциям
+    /// это шесть проходов вперёд, столько же назад и три сохранённые копии [.., D].
+    pub fn rms_norm(&self, gamma: &Tensor, eps: f32) -> Tensor {
+        let d = *self.shape().last().expect("rms_norm needs [.., D]");
+        assert_eq!(gamma.shape(), [d], "rms_norm: gamma must be [{d}]");
+        let rows = self.numel() / d;
+        if crate::gpu::any(&[self, gamma]) {
+            return crate::gpu::rms_norm(self, gamma, eps);
+        }
+        let (x, w) = (self.data(), gamma.data());
+        let inv: Vec<f32> = (0..rows)
+            .map(|r| {
+                let ss: f32 = x[r * d..(r + 1) * d].iter().map(|v| v * v).sum();
+                1.0 / (ss / d as f32 + eps).sqrt()
+            })
+            .collect();
+        let mut out = vec![0.0f32; x.len()];
+        for r in 0..rows {
+            for j in 0..d {
+                out[r * d + j] = x[r * d + j] * inv[r] * w[j];
+            }
+        }
+        drop((x, w));
+        let inv = Tensor::from_vec(inv, &[rows]);
+        Tensor::from_op(out, self.shape().to_vec(), Op::RmsNorm(self.clone(), gamma.clone(), inv))
+    }
+
+    /// RoPE по последней оси (длина D, чётная): x · cos + rotate_half(x) · sin, где
+    /// rotate_half([x1, x2]) = [−x2, x1]. Таблицы `cos` и `sin` — хвост формы x ([T, D] для
+    /// [B, H, T, D]) или вся форма; градиента у них нет. Вместо умножения на матрицу поворота.
+    pub fn rope(&self, cos: &Tensor, sin: &Tensor) -> Tensor {
+        let d = *self.shape().last().expect("rope needs [.., D]");
+        let cn = cos.numel();
+        assert!(d % 2 == 0 && cos.shape() == sin.shape() && self.numel() % cn == 0 && cn % d == 0, "rope: bad shapes");
+        if crate::gpu::any(&[self, cos, sin]) {
+            return crate::gpu::rope(self, cos, sin);
+        }
+        let out = rope_cpu(&self.data(), &cos.data(), &sin.data(), d, false);
+        Tensor::from_op(out, self.shape().to_vec(), Op::Rope(self.clone(), cos.clone(), sin.clone()))
+    }
+
+    /// silu(self) · b одной операцией (SwiGLU): silu(a) не хранится отдельно.
+    pub fn silu_mul(&self, b: &Tensor) -> Tensor {
+        assert_eq!(self.shape(), b.shape(), "silu_mul: shapes differ");
+        if crate::gpu::any(&[self, b]) {
+            return crate::gpu::silu_mul(self, b);
+        }
+        let out: Vec<f32> = self.data().iter().zip(b.data().iter()).map(|(&a, &bv)| a * sigmoid(a) * bv).collect();
+        Tensor::from_op(out, self.shape().to_vec(), Op::SiluMul(self.clone(), b.clone()))
+    }
+}
+
+/// RoPE на процессоре; `back` — градиент (x — это g): g · cos + rotate_halfᵀ(g · sin).
+fn rope_cpu(x: &[f32], cos: &[f32], sin: &[f32], d: usize, back: bool) -> Vec<f32> {
+    let (h, cn) = (d / 2, cos.len());
+    (0..x.len())
+        .map(|i| {
+            let j = i % d;
+            let rot = if !back {
+                (if j < h { -x[i + h] } else { x[i - h] }) * sin[i % cn]
+            } else if j < h {
+                x[i + h] * sin[(i + h) % cn]
+            } else {
+                -x[i - h] * sin[(i - h) % cn]
+            };
+            x[i] * cos[i % cn] + rot
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // GELU
 // ---------------------------------------------------------------------------
 
@@ -796,6 +871,53 @@ impl Tensor {
                         }
                     });
                     a.accum_grad(&ga);
+                }
+            }
+            Op::RmsNorm(xt, wt, invt) => {
+                let d = *xt.shape().last().unwrap();
+                let rows = xt.numel() / d;
+                let (x, w, inv) = (xt.data(), wt.data(), invt.data());
+                if xt.requires_grad() {
+                    let mut dx = vec![0.0f32; x.len()];
+                    for r in 0..rows {
+                        let o = r * d;
+                        let dot: f32 = (0..d).map(|j| g[o + j] * w[j] * x[o + j] * inv[r]).sum::<f32>() / d as f32;
+                        for j in 0..d {
+                            dx[o + j] = inv[r] * (g[o + j] * w[j] - x[o + j] * inv[r] * dot);
+                        }
+                    }
+                    xt.accum_grad(&dx);
+                }
+                if wt.requires_grad() {
+                    let mut dw = vec![0.0f32; d];
+                    for r in 0..rows {
+                        for j in 0..d {
+                            dw[j] += g[r * d + j] * x[r * d + j] * inv[r];
+                        }
+                    }
+                    wt.accum_grad(&dw);
+                }
+            }
+            Op::Rope(xt, ct, st) => {
+                if xt.requires_grad() {
+                    let d = *xt.shape().last().unwrap();
+                    xt.accum_grad(&rope_cpu(g, &ct.data(), &st.data(), d, true));
+                }
+            }
+            Op::SiluMul(at, bt) => {
+                let (a, b) = (at.data(), bt.data());
+                if at.requires_grad() {
+                    let da: Vec<f32> = (0..a.len())
+                        .map(|i| {
+                            let s = sigmoid(a[i]);
+                            g[i] * b[i] * s * (1.0 + a[i] * (1.0 - s))
+                        })
+                        .collect();
+                    at.accum_grad(&da);
+                }
+                if bt.requires_grad() {
+                    let db: Vec<f32> = (0..a.len()).map(|i| g[i] * a[i] * sigmoid(a[i])).collect();
+                    bt.accum_grad(&db);
                 }
             }
             Op::CausalSoftmax(a, scale) => {

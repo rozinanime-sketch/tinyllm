@@ -493,6 +493,11 @@ kernels! {
     fill: "fill", 1, 2;
     causal_softmax: "causal_softmax", 2, 3;
     causal_softmax_grad: "causal_softmax_grad", 3, 4;
+    rms_norm: "rms_norm", 4, 3;
+    rms_norm_grad: "rms_norm_grad", 5, 3;
+    rms_norm_grad_gamma: "rms_norm_grad_gamma", 4, 3;
+    rope: "rope", 4, 5;
+    silu_mul: "silu_mul", 4, 3;
     write_rows: "write_rows", 3, 5;
     attn_decode: "attn_decode", 5, 5;
 }

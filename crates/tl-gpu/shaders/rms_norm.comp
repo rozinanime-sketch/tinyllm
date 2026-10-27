@@ -1,0 +1,20 @@
+// RMSNorm одной операцией: y = x · inv · γ, inv = 1/√(mean(x²) + eps) по строке [rows, d].
+// inv строки сохраняется для обратного прохода. Одна группа на строку.
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float gamma[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) writeonly buffer I { float inv[]; };
+layout(push_constant) uniform P { uint rows; uint d; float eps; };
+
+void main() {
+    FOR_ROWS(rows) {
+        uint o = row * d;
+        float ss = 0.0;
+        FOR_COLS(d) ss += x[o + j] * x[o + j];
+        float r = inversesqrt(group_sum(ss) / float(d) + eps);
+        if (gl_LocalInvocationID.x == 0u) inv[row] = r;
+        FOR_COLS(d) y[o + j] = x[o + j] * r * gamma[j];
+    }
+}

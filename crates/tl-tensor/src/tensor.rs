@@ -105,6 +105,12 @@ pub(crate) enum Op {
     ScatterCols(Tensor, Vec<usize>),
     /// log(σ(gate) · softmax(logits) + (1 − σ(gate)) · copy + eps) построчно (копирующая голова).
     PointerMix(Tensor, Tensor, Tensor, f32),
+    /// RMSNorm: x [.., D], γ [D]; хранит inv = 1/√(mean(x²) + eps) каждой строки (тензор [rows]).
+    RmsNorm(Tensor, Tensor, Tensor),
+    /// RoPE: x [.., D], таблицы cos и sin (без градиента), см. [`Tensor::rope`].
+    Rope(Tensor, Tensor, Tensor),
+    /// silu(a) · b (SwiGLU) одной операцией.
+    SiluMul(Tensor, Tensor),
 }
 
 impl Op {
@@ -138,6 +144,9 @@ impl Op {
             Op::Embedding(..) => "embedding",
             Op::ScatterCols(..) => "scatter_cols",
             Op::PointerMix(..) => "pointer_mix",
+            Op::RmsNorm(..) => "rms_norm",
+            Op::Rope(..) => "rope",
+            Op::SiluMul(..) => "silu_mul",
         }
     }
 
@@ -148,6 +157,9 @@ impl Op {
                 vec![a, b]
             }
             Op::PointerMix(z, s, c, _) => vec![z, s, c],
+            Op::RmsNorm(x, gamma, _) => vec![x, gamma],
+            Op::Rope(x, _, _) => vec![x],
+            Op::SiluMul(a, b) => vec![a, b],
             Op::Neg(a)
             | Op::MulScalar(a, _)
             | Op::AddScalar(a)

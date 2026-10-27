@@ -4,6 +4,7 @@
 // не зависит от порядка (как на CPU).
 //   shape — форма результата, xs — форма x (обе в 4 измерениях), sy — шаги y по осям результата.
 // Коды f: 0 — g, 1 — −g, 2 — g·y, 3 — g/y, 4 — −g·y/x² (делимое по делителю).
+// +8 к коду — ничего не растянуто (x, y и g одной формы): без координат, по номеру элемента.
 #version 450
 #include "elementwise.glsl"
 layout(std430, binding = 0) readonly buffer G { float g[]; };
@@ -12,7 +13,25 @@ layout(std430, binding = 2) readonly buffer Y { float y[]; };
 layout(std430, binding = 3) buffer DX { float dx[]; };
 layout(push_constant) uniform P { uvec4 shape; uvec4 xs; uvec4 sy; uint n; uint op; uint acc; };
 
+float f(uint code, float gv, float xv, float yv) {
+    switch (code) {
+        case 0u: return gv;
+        case 1u: return -gv;
+        case 2u: return gv * yv;
+        case 3u: return gv / yv;
+        default: return -gv * yv / (xv * xv);
+    }
+}
+
 void main() {
+    if (op >= 8u) {
+        uint code = op - 8u;
+        FOR_EACH(n) {
+            float d = f(code, g[i], x[i], y[i]);
+            dx[i] = acc != 0u ? dx[i] + d : d;
+        }
+        return;
+    }
     uvec4 so = contiguous_strides(shape);
     // оси, по которым x растянут, — по ним суммируем
     uvec4 red = uvec4(xs.x == 1u && shape.x > 1u, xs.y == 1u && shape.y > 1u,

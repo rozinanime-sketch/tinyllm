@@ -83,3 +83,44 @@ fn attn_decode_matches_cpu_and_masked_softmax() {
     let scores = &q.matmul(&k.transpose()).mul_scalar(0.25) + &Tensor::from_vec(mask, &[b, h, 1, t]);
     close(&cpu.to_vec(), &scores.softmax().matmul(&v).to_vec());
 }
+
+/// Слитые операции на видеокарте: значения и градиенты как на процессоре.
+#[test]
+fn fused_ops_match_cpu_forward_and_backward() {
+    if !gpu_ok() {
+        return;
+    }
+    let mut rng = Rng::new(7);
+    // (что, формы входов, функция)
+    type F = fn(&[Tensor], &[Tensor]) -> Tensor;
+    let cases: [(&str, Vec<Vec<usize>>, F); 3] = [
+        ("rms_norm", vec![vec![300, 64], vec![64]], |x, _| x[0].rms_norm(&x[1], 1e-5)),
+        ("rope", vec![vec![2, 3, 10, 8]], |x, c| x[0].rope(&c[0], &c[1])),
+        ("silu_mul", vec![vec![1000], vec![1000]], |x, _| x[0].silu_mul(&x[1])),
+    ];
+    let tables: Vec<Vec<f32>> = (0..2).map(|_| rand(&[10, 8], &mut rng)).collect();
+    for (name, shapes, f) in cases {
+        let data: Vec<Vec<f32>> = shapes.iter().map(|s| rand(s, &mut rng)).collect();
+        let make = |gpu: bool| {
+            let xs: Vec<Tensor> = data.iter().zip(&shapes).map(|(d, s)| Tensor::from_vec(d.clone(), s).into_param()).collect();
+            let cs: Vec<Tensor> = tables.iter().map(|t| Tensor::from_vec(t.clone(), &[10, 8])).collect();
+            if gpu {
+                xs.iter().chain(&cs).for_each(Tensor::to_gpu);
+            }
+            (xs, cs)
+        };
+        let (cx, cc) = make(false);
+        let (gx, gc) = make(true);
+        let (cy, gy) = (f(&cx, &cc), f(&gx, &gc));
+        close(&gy.to_vec(), &cy.to_vec());
+        let w = rand(cy.shape(), &mut rng);
+        let (wc, wg) = (Tensor::from_vec(w.clone(), cy.shape()), Tensor::from_vec(w, cy.shape()));
+        wg.to_gpu();
+        (&cy * &wc).sum().backward();
+        (&gy * &wg).sum().backward();
+        for (i, (c, g)) in cx.iter().zip(&gx).enumerate() {
+            let (cg, gg) = (c.grad().unwrap(), g.grad().unwrap());
+            assert!(cg.iter().zip(&gg).all(|(p, q)| (p - q).abs() <= 1e-3 * (1.0 + p.abs())), "{name}: grad of input {i}");
+        }
+    }
+}

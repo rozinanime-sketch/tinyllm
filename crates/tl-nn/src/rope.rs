@@ -8,27 +8,19 @@
 //! Вектор длины D делится на половины [x1, x2]; i-я пара (x1[i], x2[i])
 //! поворачивается на угол pos · base^(-2i/D):
 //!     out = x · cos + rotate_half(x) · sin,  где rotate_half([x1, x2]) = [-x2, x1].
+//! Считается одной операцией [`Tensor::rope`] (раньше — умножением на матрицу поворота [D, D]).
 
 use tl_tensor::Tensor;
 
 pub struct Rope {
     pub head_dim: usize,
     pub base: f32,
-    /// Матрица [D, D], для которой x · rot = rotate_half(x). Так поворот
-    /// получается из уже имеющегося matmul без отдельной операции.
-    rot: Tensor,
 }
 
 impl Rope {
     pub fn new(head_dim: usize, base: f32) -> Rope {
         assert!(head_dim % 2 == 0, "RoPE needs an even head dimension, got {head_dim}");
-        let h = head_dim / 2;
-        let mut rot = vec![0.0f32; head_dim * head_dim];
-        for j in 0..h {
-            rot[(j + h) * head_dim + j] = -1.0; // out[j]     = -x[j + h]
-            rot[j * head_dim + j + h] = 1.0; //    out[j + h] =  x[j]
-        }
-        Rope { head_dim, base, rot: Tensor::from_vec(rot, &[head_dim, head_dim]) }
+        Rope { head_dim, base }
     }
 
     /// cos и sin углов позиции `pos` (D чисел каждый) — дописываются в `cos`, `sin`.
@@ -72,7 +64,7 @@ impl Rope {
             }
         }
         let (cos, sin) = (Tensor::from_vec(cos, s), Tensor::from_vec(sin, s));
-        &(x * &cos) + &(&x.matmul(&self.rot) * &sin)
+        x.rope(&cos, &sin)
     }
 
     /// Поворачивает `x` формы [.., T, D]; первая позиция по оси T имеет номер `start`.
@@ -80,6 +72,6 @@ impl Rope {
         let nd = x.ndim();
         assert!(nd >= 2 && x.shape()[nd - 1] == self.head_dim, "RoPE: bad input shape {:?}", x.shape());
         let (cos, sin) = self.tables(start, x.shape()[nd - 2]);
-        &(x * &cos) + &(&x.matmul(&self.rot) * &sin)
+        x.rope(&cos, &sin)
     }
 }

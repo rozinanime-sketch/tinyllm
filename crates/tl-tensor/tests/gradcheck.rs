@@ -262,3 +262,27 @@ fn causal_softmax_equals_scale_mask_softmax() {
         assert!((a - b).abs() < 1e-6, "{a} vs {b}");
     }
 }
+
+#[test]
+fn fused_rms_norm_rope_silu_mul() {
+    check("rms_norm", &[&[3, 8], &[8]], false, |x| x[0].rms_norm(&x[1], 1e-5));
+    // таблицы — хвост формы ([T, D] на [B, T, D]) и вся форма
+    let mut rng = Rng::new(5);
+    let (cos, sin) = (Tensor::randn(&[4, 6], 1.0, &mut rng), Tensor::randn(&[4, 6], 1.0, &mut rng));
+    check("rope", &[&[2, 4, 6]], false, |x| x[0].rope(&cos, &sin));
+    let (cf, sf) = (Tensor::randn(&[2, 4, 6], 1.0, &mut rng), Tensor::randn(&[2, 4, 6], 1.0, &mut rng));
+    check("rope full tables", &[&[2, 4, 6]], false, |x| x[0].rope(&cf, &sf));
+    check("silu_mul", &[&[3, 5], &[3, 5]], false, |x| x[0].silu_mul(&x[1]));
+}
+
+#[test]
+fn fused_ops_equal_their_unfused_versions() {
+    let mut rng = Rng::new(6);
+    let x = Tensor::randn(&[5, 8], 1.0, &mut rng);
+    let w = Tensor::randn(&[8], 1.0, &mut rng);
+    let unfused = &(&x * &(&x * &x).mean_last().add_scalar(1e-5).powf(-0.5)) * &w;
+    let close = |a: &Tensor, b: &Tensor| a.to_vec().iter().zip(b.to_vec()).all(|(p, q)| (p - q).abs() < 1e-5);
+    assert!(close(&x.rms_norm(&w, 1e-5), &unfused));
+    let (a, b) = (Tensor::randn(&[4, 3], 1.0, &mut rng), Tensor::randn(&[4, 3], 1.0, &mut rng));
+    assert!(close(&a.silu_mul(&b), &(&a.silu() * &b)));
+}

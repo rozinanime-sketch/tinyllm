@@ -430,6 +430,28 @@ pub(crate) fn scatter_cols(a: &Tensor, ids: &[usize], v: usize) -> Tensor {
     Tensor::from_gpu_op(out, vec![b, t, v], Op::ScatterCols(a.clone(), ids.to_vec()))
 }
 
+pub(crate) fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f32) -> Tensor {
+    let d = *x.shape().last().unwrap();
+    let rows = x.numel() / d;
+    let (bx, bw, out, inv) = (buf(x), buf(gamma), alloc(x.numel()), alloc(rows));
+    record(|r| r.rms_norm(&bx, &bw, rows, d, eps, &out, &inv));
+    let inv = Tensor::from_gpu_op(inv, vec![rows], Op::Leaf);
+    Tensor::from_gpu_op(out, x.shape().to_vec(), Op::RmsNorm(x.clone(), gamma.clone(), inv))
+}
+
+pub(crate) fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
+    let d = *x.shape().last().unwrap();
+    let (bx, bc, bs, out) = (buf(x), buf(cos), buf(sin), alloc(x.numel()));
+    record(|r| r.rope(&bx, &bc, &bs, x.numel(), d, cos.numel(), false, &out, false));
+    Tensor::from_gpu_op(out, x.shape().to_vec(), Op::Rope(x.clone(), cos.clone(), sin.clone()))
+}
+
+pub(crate) fn silu_mul(a: &Tensor, b: &Tensor) -> Tensor {
+    let (ba, bb, out) = (buf(a), buf(b), alloc(a.numel()));
+    record(|r| r.silu_mul(&ba, &bb, &ba, a.numel(), 0, &out, false));
+    Tensor::from_gpu_op(out, a.shape().to_vec(), Op::SiluMul(a.clone(), b.clone()))
+}
+
 /// См. [`Tensor::attn_decode`].
 pub(crate) fn attn_decode(q: &Tensor, k: &Tensor, v: &Tensor, pos: &[usize], scale: f32) -> Tensor {
     let (b, h, t, d) = (k.shape()[0], k.shape()[1], k.shape()[2], k.shape()[3]);
@@ -614,6 +636,35 @@ pub(crate) fn backward_step(t: &Tensor) {
                 let y = y();
                 record(|r| r.softmax_grad(&g, &y, a.numel() / d, d, &s.buf, s.acc));
                 s.done();
+            }
+        }
+        Op::RmsNorm(x, gamma, inv) => {
+            let d = *x.shape().last().unwrap();
+            let rows = x.numel() / d;
+            let (bx, bw, bi) = (buf(x), buf(gamma), buf(inv));
+            let (sx, sw) = (slot(x), slot(gamma));
+            record(|r| {
+                let dx = sx.as_ref().map(|s| (&*s.buf, s.acc));
+                let dw = sw.as_ref().map(|s| (&*s.buf, s.acc));
+                r.rms_norm_grad(&g, &bx, &bw, &bi, rows, d, dx, dw);
+            });
+            sx.into_iter().chain(sw).for_each(Slot::done);
+        }
+        Op::Rope(x, cos, sin) => {
+            if let Some(s) = slot(x) {
+                let d = *x.shape().last().unwrap();
+                let (bc, bs) = (buf(cos), buf(sin));
+                record(|r| r.rope(&g, &bc, &bs, x.numel(), d, cos.numel(), true, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::SiluMul(a, b) => {
+            let (ba, bb) = (buf(a), buf(b));
+            for (mode, p) in [(1u32, a), (2, b)] {
+                if let Some(s) = slot(p) {
+                    record(|r| r.silu_mul(&ba, &bb, &g, a.numel(), mode, &s.buf, s.acc));
+                    s.done();
+                }
             }
         }
         Op::CausalSoftmax(a, scale) => {
