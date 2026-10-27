@@ -8,6 +8,7 @@
 pub mod chunk;
 pub mod index;
 pub mod llm;
+pub mod leaks;
 pub mod lore_eval;
 pub mod names;
 pub mod own;

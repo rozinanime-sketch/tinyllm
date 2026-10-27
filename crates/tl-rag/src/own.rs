@@ -41,24 +41,37 @@ impl OwnModel {
     }
 }
 
+/// Источники для своей модели: первые `n_sources` найденных фрагментов, сжатые под запрос;
+/// если промпт не влезает в контекст `ctx` с запасом под ответ, источники отбрасываются с конца.
+/// Тем же путём собираются обучающие пары из поиска (`tl-rag make-qa --retrieved`).
+pub fn select_sources(
+    tok: &Tokenizer,
+    ctx: usize,
+    n_sources: usize,
+    source_words: usize,
+    question: &str,
+    query: &str,
+    hits: &[Hit],
+) -> (Vec<String>, Vec<Hit>) {
+    let mut used: Vec<Hit> = hits.iter().take(n_sources).cloned().collect();
+    loop {
+        let sources: Vec<String> = used.iter().map(|h| compress(query, &h.text, source_words)).collect();
+        let fits = tok.encode(&format_prompt(&sources, question)).len() + ANSWER_RESERVE <= ctx;
+        if fits || used.len() <= 1 {
+            return (sources, used);
+        }
+        used.pop();
+    }
+}
+
 impl Answerer for OwnModel {
     fn name(&self) -> String {
         format!("own model ({} params, context {})", tl_nn::Module::num_params(&self.model), self.model.cfg.max_seq_len)
     }
 
-    /// Берёт первые `n_sources` найденных фрагментов; если промпт не влезает в контекст
-    /// модели с запасом под ответ, отбрасывает источники с конца.
     fn prompt(&self, question: &str, query: &str, hits: &[Hit]) -> (String, Vec<Hit>) {
-        let mut used: Vec<Hit> = hits.iter().take(self.n_sources).cloned().collect();
-        loop {
-            let sources: Vec<String> = used.iter().map(|h| compress(query, &h.text, self.source_words)).collect();
-            let prompt = format_prompt(&sources, question);
-            let fits = self.tok.encode(&prompt).len() + ANSWER_RESERVE <= self.model.cfg.max_seq_len;
-            if fits || used.len() <= 1 {
-                return (prompt, used);
-            }
-            used.pop();
-        }
+        let (sources, used) = select_sources(&self.tok, self.model.cfg.max_seq_len, self.n_sources, self.source_words, question, query, hits);
+        (format_prompt(&sources, question), used)
     }
 
     fn complete(&self, prompt: &str) -> Result<String> {

@@ -34,11 +34,20 @@ CREATE TABLE IF NOT EXISTS rag_stats (
     n_chunks   INT NOT NULL,
     avg_words  REAL NOT NULL
 );
+-- обратный индекс: для каждого слова — фрагменты, где оно есть, и сколько раз.
+-- Поиск трогает только списки слов запроса, а не весь текст каждого кандидата
+CREATE TABLE IF NOT EXISTS rag_postings (
+    collection TEXT NOT NULL,
+    lexeme     TEXT NOT NULL,
+    chunk_id   BIGINT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    tf         INT NOT NULL,
+    PRIMARY KEY (collection, lexeme, chunk_id)
+);
 ";
 
 /// BM25 по фрагментам коллекции. Кандидаты — фрагменты, где есть хотя бы одно слово
 /// запроса (запрос из websearch_to_tsquery с заменой «И» на «ИЛИ»), фразы вроде
-/// «kal'tsit» остаются фразами.
+/// «kal'tsit» остаются фразами. Частоты слов берутся из обратного индекса `rag_postings`.
 const SEARCH: &str = "
 WITH q AS (
     SELECT replace(websearch_to_tsquery('english', $2)::text, ' & ', ' | ')::tsquery AS query
@@ -48,17 +57,34 @@ terms AS (
     FROM unnest(to_tsvector('english', $2)) t
     JOIN rag_idf i ON i.collection = $1 AND i.lexeme = t.lexeme
 ),
-stats AS (SELECT avg_words FROM rag_stats WHERE collection = $1)
-SELECT c.id, d.title, d.canon, c.text,
-       sum(terms.idf * (u.tf * 2.2) / (u.tf + 1.2 * (0.25 + 0.75 * c.n_words / stats.avg_words)))::REAL AS score
-FROM q, stats, chunks c
+stats AS (SELECT avg_words FROM rag_stats WHERE collection = $1),
+scored AS (
+    SELECT p.chunk_id,
+           sum(terms.idf * (p.tf * 2.2) / (p.tf + 1.2 * (0.25 + 0.75 * c.n_words / stats.avg_words)))::REAL AS score
+    FROM terms
+    JOIN rag_postings p ON p.collection = $1 AND p.lexeme = terms.lexeme
+    JOIN chunks c ON c.id = p.chunk_id
+    CROSS JOIN stats
+    GROUP BY p.chunk_id
+)
+SELECT c.id, d.title, d.canon, c.text, scored.score
+FROM scored
+JOIN chunks c ON c.id = scored.chunk_id
 JOIN documents d ON d.id = c.doc_id
-CROSS JOIN LATERAL (SELECT lexeme, array_length(positions, 1) AS tf FROM unnest(c.tsv)) u
-JOIN terms ON terms.lexeme = u.lexeme
+CROSS JOIN q
 WHERE d.collection = $1 AND c.tsv @@ q.query
-GROUP BY c.id, d.title, d.canon, c.text
-ORDER BY score DESC
+ORDER BY score DESC, c.id
 LIMIT $3
+";
+
+/// Заполняет обратный индекс коллекции по уже построенным фрагментам.
+const FILL_POSTINGS: &str = "
+INSERT INTO rag_postings (collection, lexeme, chunk_id, tf)
+SELECT $1, u.lexeme, c.id, coalesce(array_length(u.positions, 1), 1)
+FROM chunks c
+JOIN documents d ON d.id = c.doc_id
+CROSS JOIN LATERAL unnest(c.tsv) u
+WHERE d.collection = $1
 ";
 
 #[derive(Clone, Debug)]
@@ -74,13 +100,15 @@ pub struct Index {
     client: Client,
     /// Имена операторов коллекции (из названий досье) — для поиска по сущности.
     operators: std::collections::HashMap<String, Vec<String>>,
+    /// Коллекции, у которых обратный индекс точно заполнен.
+    postings: std::collections::HashSet<String>,
 }
 
 impl Index {
     pub fn connect(url: &str) -> Result<Index> {
         let mut client = Client::connect(url, NoTls)?;
         client.batch_execute(SCHEMA)?;
-        Ok(Index { client, operators: Default::default() })
+        Ok(Index { client, operators: Default::default(), postings: Default::default() })
     }
 
     /// Перестраивает фрагменты коллекции из таблицы documents и пересчитывает статистику BM25.
@@ -106,6 +134,8 @@ impl Index {
             }
         }
 
+        tx.execute("DELETE FROM rag_postings WHERE collection = $1", &[&collection])?;
+        tx.execute(FILL_POSTINGS, &[&collection])?;
         tx.execute("DELETE FROM rag_idf WHERE collection = $1", &[&collection])?;
         tx.execute(
             "INSERT INTO rag_idf (collection, lexeme, idf)
@@ -122,7 +152,24 @@ impl Index {
             &[&collection],
         )?;
         tx.commit()?;
+        self.postings.insert(collection.to_string());
         Ok((docs.len(), n_chunks))
+    }
+
+    /// Индексы, построенные до появления `rag_postings`, дополняются при первом поиске.
+    fn ensure_postings(&mut self, collection: &str) -> Result<()> {
+        if self.postings.contains(collection) {
+            return Ok(());
+        }
+        let filled: bool = self
+            .client
+            .query_one("SELECT EXISTS (SELECT 1 FROM rag_postings WHERE collection = $1)", &[&collection])?
+            .get(0);
+        if !filled {
+            self.client.execute(FILL_POSTINGS, &[&collection])?;
+        }
+        self.postings.insert(collection.to_string());
+        Ok(())
     }
 
     /// Проверенные русские названия коллекции (`tl-data aliases`). Если таблицы ещё нет — пусто.
@@ -152,6 +199,7 @@ impl Index {
     /// фрагменты его досье, затем обычная выдача BM25. Без этого имя тонет в десятках сцен,
     /// где персонаж просто говорит, и досье не попадает даже в первую шестёрку.
     pub fn search(&mut self, collection: &str, query: &str, limit: i64) -> Result<Vec<Hit>> {
+        self.ensure_postings(collection)?;
         let names = find_names(query, self.operator_names(collection)?);
         let mut hits: Vec<Hit> = Vec::new();
         if !names.is_empty() {
@@ -185,6 +233,51 @@ impl Index {
         }
         Ok(&self.operators[collection])
     }
+}
+
+/// Много поисков сразу: `threads` потоков, у каждого своё соединение с базой (у Postgres
+/// на соединение — отдельный процесс, так что запросы правда идут параллельно).
+/// Повторяющиеся запросы выполняются один раз. Прогресс печатается в stderr.
+pub fn search_many(
+    url: &str,
+    collection: &str,
+    queries: &[String],
+    limit: i64,
+    threads: usize,
+) -> Result<std::collections::HashMap<String, Vec<Hit>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut unique: Vec<&String> = queries.iter().collect();
+    unique.sort();
+    unique.dedup();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let t0 = std::time::Instant::now();
+    type Found = Vec<(String, Vec<Hit>)>;
+    let parts: Vec<Result<Found>> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads.max(1))
+            .map(|_| {
+                s.spawn(|| -> Result<Found> {
+                    let mut index = Index::connect(url)?;
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(q) = unique.get(i) else { return Ok(out) };
+                        out.push(((*q).clone(), index.search(collection, q, limit)?));
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_multiple_of(500) || n == unique.len() {
+                            eprintln!("search: {n}/{} ({:.0}s)", unique.len(), t0.elapsed().as_secs_f64());
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().expect("search thread panicked")).collect()
+    });
+    let mut all = std::collections::HashMap::new();
+    for part in parts {
+        all.extend(part?);
+    }
+    Ok(all)
 }
 
 const OPERATOR_FILE: &str = "Operator file: ";

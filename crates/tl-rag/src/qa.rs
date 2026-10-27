@@ -363,16 +363,17 @@ impl Default for QaConfig {
 
 /// Черновик примера: вопрос на английском нужен для сжатия источников
 /// (поиск и сжатие работают по английским словам), вопрос на нужном языке — для модели.
-struct Draft {
-    kind: String,
-    lang: &'static str,
-    entity: String,
+pub struct Draft {
+    pub kind: String,
+    pub lang: &'static str,
+    pub entity: String,
     query_en: String,
-    question: String,
-    answer: String,
+    pub question: String,
+    /// Ответ с `{i}` на месте номера источника.
+    pub answer: String,
     gold_chunk: String,
     /// Что обязано остаться в сжатом нужном источнике (значение поля, реплика...).
-    must_contain: String,
+    pub must_contain: String,
     /// Откуда брать отвлекающие источники.
     pool: Pool,
 }
@@ -384,7 +385,22 @@ enum Pool {
     Lines,
 }
 
+/// Доля примеров, где отвлекающие источники любого вида (досье, сцены, реплики).
+const MIXED_DISTRACTORS: f32 = 0.5;
+
 pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
+    generate_mixed(docs, cfg, rng, &mut |_, _| None)
+}
+
+/// Как [`generate`], но каждый черновик сначала предлагается `retrieve`: если он вернёт
+/// `Some`, пример собран им (например, из настоящего поиска, см. [`assemble_retrieved`];
+/// `Some(None)` — выбросить), иначе — из случайных отвлекающих источников.
+pub fn generate_mixed(
+    docs: &[Doc],
+    cfg: &QaConfig,
+    rng: &mut Rng,
+    retrieve: &mut dyn FnMut(&Draft, &mut Rng) -> Option<Option<QaExample>>,
+) -> Vec<QaExample> {
     let mut operators: Vec<Operator> =
         docs.iter().filter(|d| d.kind == "operator_file").filter_map(|d| parse_operator(d, &cfg.chunk)).collect();
     let real = operators.len();
@@ -403,6 +419,9 @@ pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
         .collect();
     let line_pool: Vec<(&str, &str)> =
         scenes.iter().flat_map(|s| s.chunks.iter().map(move |c| (s.title.as_str(), c.as_str()))).collect();
+    // всё вперемешку: иначе тип вопроса угадывается по виду источников (досье рядом только
+    // с вопросами о досье, сцены — только с вопросами о сценах), и модель не читает вопрос
+    let mixed_pool: Vec<(&str, &str)> = op_pool.iter().chain(&sum_pool).chain(&line_pool).copied().collect();
 
     let mut drafts = Vec::new();
     for op in &operators {
@@ -506,7 +525,14 @@ pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
         .into_iter()
         .filter_map(|d| {
             let kind = d.kind.clone();
+            if let Some(ex) = retrieve(&d, rng) {
+                if ex.is_none() {
+                    *dropped.entry(kind).or_default() += 1;
+                }
+                return ex;
+            }
             let pool = match d.pool {
+                _ if rng.next_f32() < MIXED_DISTRACTORS => &mixed_pool,
                 Pool::Operators => &op_pool,
                 Pool::Summaries => &sum_pool,
                 Pool::Lines => &line_pool,
@@ -566,17 +592,77 @@ fn assemble(d: Draft, pool: &[(&str, &str)], cfg: &QaConfig, rng: &mut Rng) -> O
     Some(QaExample { kind: d.kind, lang: d.lang, entity: d.entity, sources, question: d.question, answer, gold })
 }
 
+/// Пример из источников, найденных настоящим поиском (как при ответе на вопрос).
+/// С `shuffle` порядок источников перемешивается: иначе нужный почти всегда первый,
+/// и модель учит «ссылайся на [1]» вместо «ссылайся туда, где написан ответ».
+/// Нужный источник — первый, где после сжатия есть `must_contain`; если такого нет,
+/// правильный ответ — «в источниках нет ответа».
+pub fn assemble_retrieved(d: &Draft, question: &str, mut sources: Vec<String>, shuffle: bool, rng: &mut Rng) -> QaExample {
+    if shuffle {
+        for i in (1..sources.len()).rev() {
+            sources.swap(i, rng.gen_range(i + 1));
+        }
+    }
+    let gold = sources.iter().position(|s| s.contains(&d.must_contain)).map_or(0, |p| p + 1);
+    let answer = match gold {
+        0 if d.lang == "ru" => NO_ANSWER_RU.to_string(),
+        0 => NO_ANSWER_EN.to_string(),
+        g => d.answer.replace("{i}", &g.to_string()),
+    };
+    QaExample {
+        kind: d.kind.clone(),
+        lang: d.lang,
+        entity: d.entity.clone(),
+        sources,
+        question: question.to_string(),
+        answer,
+        gold,
+    }
+}
+
 /// Делит по сущностям: все вопросы об одном персонаже или сцене попадают в одну часть.
 /// Так оценка проверяет умение читать источники, а не память о конкретных ответах.
 pub fn is_eval(entity: &str, every: u64) -> bool {
-    // FNV-1a: стабильный хэш, не зависящий от версии Rust
-    let h = entity.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    h % every == 0
+    stable_hash(entity).is_multiple_of(every)
+}
+
+/// FNV-1a: стабильный хэш, не зависящий от версии Rust и от порядка обработки.
+pub fn stable_hash(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draft(must: &str) -> Draft {
+        Draft {
+            kind: "field:race".into(),
+            lang: "en",
+            entity: "Amiya".into(),
+            query_en: String::new(),
+            question: "What race is Amiya?".into(),
+            answer: "The race of Amiya is Cautus [{i}].".into(),
+            gold_chunk: String::new(),
+            must_contain: must.into(),
+            pool: Pool::Operators,
+        }
+    }
+
+    #[test]
+    fn retrieved_example_cites_the_first_source_with_the_answer() {
+        let sources = vec!["Shatterpoint: Amiya runs.".to_string(), "[Race] Cautus".into(), "[Race] Cautus again".into()];
+        let ex = assemble_retrieved(&draft("[Race] Cautus"), "q", sources.clone(), false, &mut Rng::new(0));
+        assert_eq!((ex.gold, ex.answer.as_str()), (2, "The race of Amiya is Cautus [2]."));
+        let none = assemble_retrieved(&draft("[Race] Feline"), "q", sources.clone(), false, &mut Rng::new(0));
+        assert_eq!((none.gold, none.answer.as_str()), (0, NO_ANSWER_EN));
+        // при перемешивании номер следует за источником
+        for seed in 0..10 {
+            let ex = assemble_retrieved(&draft("[Race] Cautus"), "q", sources.clone(), true, &mut Rng::new(seed));
+            assert!(ex.sources[ex.gold - 1].contains("[Race] Cautus"));
+            assert!(ex.sources[..ex.gold - 1].iter().all(|s| !s.contains("[Race] Cautus")));
+        }
+    }
 
     fn op_doc(name: &str, race: &str) -> Doc {
         Doc {
@@ -660,6 +746,12 @@ mod tests {
         let race = ex.iter().find(|e| e.kind == "field:race" && e.gold > 0 && e.lang == "en").unwrap();
         let value = race.answer.split(" is ").nth(1).unwrap().split(" [").next().unwrap();
         assert!(race.sources[race.gold - 1].contains(value), "{race:?}");
+
+        // тип вопроса не угадывается по виду источников: рядом с вопросами о досье бывают
+        // сцены, рядом с вопросами о репликах — досье
+        let is_story = |src: &String| !src.starts_with("Operator file");
+        assert!(ex.iter().any(|e| e.kind.starts_with("field") && e.sources.iter().any(is_story)));
+        assert!(ex.iter().any(|e| e.kind == "who_said" && !e.sources.iter().all(is_story)));
     }
 
     #[test]

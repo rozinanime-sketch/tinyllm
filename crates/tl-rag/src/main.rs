@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use tl_rag::{
-    expand_query, lore_eval, needs_translation, qa, translate_query, Answerer, ChunkConfig, ExternalLlm, Index, OpenAiCompatible,
+    expand_query, lore_eval, needs_translation, own::select_sources, qa, translate_query, Answerer, ChunkConfig, ExternalLlm, Index, OpenAiCompatible,
     OwnModel, Result,
 };
 
@@ -30,7 +30,11 @@ const USAGE: &str = "usage:
       own:    --model M.tlm (data/models/sft/best.tlm)  --tokenizer T.bpe (data/models/arknights-ru-4k.bpe)
       openai: --llm-url URL  --llm-model M
   tl-rag eval [questions=data/eval/lore.jsonl] [--verbose true]   whole path question -> search -> own model
-  tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)";
+  tl-rag leaks <pairs.jsonl>   prompt features that give away the answer without reading the question (shortcuts)
+  tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)
+      --retrieved F (0)  share of pairs whose sources come from the real search, as when answering
+                         (needs --tokenizer and --ctx N (512) of the model: sources are cut to fit it;
+                         --threads N (10) parallel database connections)";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -63,6 +67,9 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut qa_cfg = qa::QaConfig::default();
     let mut verbose = false;
     let mut collection = "arknights".to_string();
+    let mut retrieved = 0.0f32;
+    let mut ctx = 512usize;
+    let mut threads = 10usize;
     let mut llm_url = env_or("TL_LLM_URL", "http://localhost:11434/v1");
     let mut llm_model = env_or("TL_LLM_MODEL", "qwen2.5:3b");
     let mut it = args.into_iter();
@@ -79,6 +86,9 @@ fn run(args: Vec<String>) -> Result<()> {
             "--verbose" => verbose = value("--verbose")?.parse().map_err(|_| "bad --verbose (true or false)")?,
             "--sources" => qa_cfg.n_sources = value("--sources")?.parse().ok().filter(|&n| n >= 1).ok_or("bad --sources")?,
             "--collection" => collection = value("--collection")?,
+            "--retrieved" => retrieved = value("--retrieved")?.parse().ok().filter(|f| (0.0..=1.0).contains(f)).ok_or("bad --retrieved (0..1)")?,
+            "--ctx" => ctx = value("--ctx")?.parse().map_err(|_| "bad --ctx")?,
+            "--threads" => threads = value("--threads")?.parse().map_err(|_| "bad --threads")?,
             "--llm-url" => llm_url = value("--llm-url")?,
             "--llm-model" => llm_model = value("--llm-model")?,
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}").into()),
@@ -189,7 +199,11 @@ fn run(args: Vec<String>) -> Result<()> {
                 results.push((q, o));
             }
             println!("\n{:<12} {:>5} {:>8} {:>8} {:>8} {:>8}", "kind", "n", "search", "prompt", "answer", "cite");
-            for (kind, t) in lore_eval::tally(&results) {
+            let table = lore_eval::tally(&results);
+            // сначала виды вопросов, потом срезы
+            let rows = table.iter().filter(|(k, _)| !k.starts_with("by:")).chain(table.iter().filter(|(k, _)| k.starts_with("by:")));
+            for (kind, t) in rows {
+                let t = *t;
                 let pct = |x: usize, n: usize| if n == 0 { String::new() } else { format!("{:.0}%", 100.0 * x as f32 / n as f32) };
                 // у вопросов без ответа нет нужного документа: поиск и ссылки считаются без них
                 let (f, p, c) = (pct(t.found, t.with_doc), pct(t.in_prompt, t.with_doc), pct(t.cited, t.with_doc));
@@ -199,10 +213,70 @@ fn run(args: Vec<String>) -> Result<()> {
             println!("answer: key words present (or \"no answer\" where there is none); cite: [n] points to it.");
             println!("({:.1}s)", t0.elapsed().as_secs_f32());
         }
+        "leaks" => {
+            let rows = tl_rag::leaks::load(&text)?;
+            println!("{} examples. Guessing by majority for each feature value, vs without it:\n", rows.len());
+            let mut last = "";
+            for l in tl_rag::leaks::measure(&rows) {
+                if l.target != last {
+                    println!("{:<34} {:>8} {:>8}   ({})", "feature", "guessed", "without", l.target);
+                    last = l.target;
+                }
+                // признак, который угадывает заметно лучше, чем ничего, — подсказка
+                let expected = l.feature.ends_with("(expected)");
+                let flag = if !expected && l.accuracy - l.baseline > 0.2 { "  <-- shortcut" } else { "" };
+                println!("{:<34} {:>7.0}% {:>7.0}%{flag}", l.feature, 100.0 * l.accuracy, 100.0 * l.baseline);
+                if l.feature.ends_with("(expected)") {
+                    println!();
+                }
+            }
+            println!("question kind by source types:");
+            for (types, kinds) in tl_rag::leaks::crosstab(&rows, "any scene", "question kind") {
+                println!("  any scene = {types:<5} {kinds:?}");
+            }
+        }
         "make-qa" => {
             let out_dir = std::path::PathBuf::from(if text.is_empty() { "data/sft" } else { text.as_str() });
             let docs = index.documents(&collection)?;
-            let examples = qa::generate(&docs, &qa_cfg, &mut tl_tensor::Rng::new(1));
+            let mut rng = tl_tensor::Rng::new(1);
+            let examples = if retrieved > 0.0 {
+                // как при ответе: имена → поиск → источники, сжатые под контекст модели.
+                // Решения по черновику (брать ли из поиска, перемешивать ли) зависят только от него
+                // самого: тогда первый проход собирает запросы, а второй строит те же примеры
+                let names = index.names(&collection)?;
+                let tok = tl_tokenizer::Tokenizer::load(&tokenizer_path)?;
+                let plan = |d: &qa::Draft| {
+                    let mut own = tl_tensor::Rng::new(qa::stable_hash(&format!("{}|{}|{}", d.kind, d.lang, d.question)));
+                    if own.next_f32() >= retrieved {
+                        return None;
+                    }
+                    let normalized = names.normalize(&d.question);
+                    let query = expand_query(&normalized);
+                    Some((normalized, query, own))
+                };
+                let mut queries = Vec::new();
+                qa::generate_mixed(&docs, &qa_cfg, &mut tl_tensor::Rng::new(1), &mut |d, _| {
+                    plan(d).map(|(_, q, _)| {
+                        queries.push(q);
+                        None
+                    })
+                });
+                eprintln!("{} drafts from the real search, {threads} threads", queries.len());
+                let db = env_or("DATABASE_URL", DEFAULT_DB);
+                let found = tl_rag::index::search_many(&db, &collection, &queries, k, threads)?;
+                qa::generate_mixed(&docs, &qa_cfg, &mut rng, &mut |d, _| {
+                    let (normalized, query, mut own) = plan(d)?;
+                    let hits = found.get(&query).filter(|h| !h.is_empty());
+                    Some(hits.map(|hits| {
+                        let (sources, _) =
+                            select_sources(&tok, ctx, qa_cfg.n_sources, qa_cfg.source_words, &normalized, &query, hits);
+                        let shuffle = own.next_f32() < 0.5;
+                        qa::assemble_retrieved(d, &normalized, sources, shuffle, &mut own)
+                    }))
+                })
+            } else {
+                qa::generate(&docs, &qa_cfg, &mut rng)
+            };
             std::fs::create_dir_all(&out_dir)?;
             let mut train = BufWriter::new(File::create(out_dir.join("train.jsonl"))?);
             let mut eval = BufWriter::new(File::create(out_dir.join("eval.jsonl"))?);
@@ -226,6 +300,11 @@ fn run(args: Vec<String>) -> Result<()> {
                 let get = |ev: bool| counts.get(&(k.clone(), l, ev)).copied().unwrap_or(0);
                 println!("{k:<10} {l:<4} {:>7} {:>6}", get(false), get(true));
             }
+            let mut gold_at: BTreeMap<usize, usize> = BTreeMap::new();
+            for e in &examples {
+                *gold_at.entry(e.gold).or_default() += 1;
+            }
+            println!("needed source at position (0 = none): {gold_at:?}");
             let negatives = examples.iter().filter(|e| e.gold == 0).count();
             println!("total {} examples, {negatives} without an answer in the sources -> {}", examples.len(), out_dir.display());
         }

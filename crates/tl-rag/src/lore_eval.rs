@@ -5,6 +5,8 @@
 //! Формат вопросов (jsonl):
 //! `{"id", "kind", "q", "doc": [части названия нужного документа], "any": [ключевые слова ответа]}`
 //! или `{"id", "kind", "q", "no_answer": true}` — ответа в текстах игры нет.
+//! Необязательные поля: `"seen": false` — сущность не попадала в обучающую часть SFT
+//! (проверка чтения источника, а не памяти), `"lang": "ru" | "en"`.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +23,8 @@ pub struct Question {
     pub docs: Vec<String>,
     pub any: Vec<String>,
     pub no_answer: bool,
+    pub seen: bool,
+    pub lang: String,
 }
 
 pub fn load(path: &str) -> Result<Vec<Question>> {
@@ -38,6 +42,8 @@ pub fn load(path: &str) -> Result<Vec<Question>> {
             docs: strings(&v["doc"]),
             any: strings(&v["any"]),
             no_answer: v["no_answer"].as_bool().unwrap_or(false),
+            seen: v["seen"].as_bool().unwrap_or(true),
+            lang: v["lang"].as_str().unwrap_or("").to_string(),
         };
         if !q.no_answer && (q.docs.is_empty() || q.any.is_empty()) {
             return Err(format!("{path}:{}: needs \"doc\" and \"any\", or \"no_answer\": true", i + 1).into());
@@ -56,7 +62,9 @@ pub struct Outcome {
     pub in_prompt: Option<usize>,
     pub answer: String,
     pub correct: bool,
-    /// Ссылка [n] в ответе указывает на нужный источник.
+    /// Ссылка [n] в ответе указывает на источник, где (в том виде, как его видит модель)
+    /// действительно есть ответ. Нужный документ может быть не один: у Texas и
+    /// Texas the Omertosa одна родина.
     pub cited: bool,
 }
 
@@ -96,12 +104,20 @@ pub fn run_one(
     } else {
         !is_no_answer(&answer) && q.any.iter().any(|w| lower.contains(&w.to_lowercase()))
     };
-    let cited = in_prompt.is_some_and(|n| tl_train::sft::citations(&answer).contains(&n));
+    let shown = crate::leaks::sources(&prompt);
+    let has_answer = |n: usize| {
+        shown.get(n.wrapping_sub(1)).is_some_and(|src| {
+            let src = src.to_lowercase();
+            q.any.iter().any(|w| src.contains(&w.to_lowercase()))
+        })
+    };
+    let cited = !q.no_answer && tl_train::sft::citations(&answer).into_iter().any(has_answer);
     Ok(Outcome { normalized, rank, in_prompt, answer, correct, cited })
 }
 
-/// Итоги по видам вопросов. Поиск, промпт и ссылки считаются только по вопросам,
-/// у которых есть нужный документ (`with_doc`); верность ответа — по всем.
+/// Итоги по видам вопросов и по срезам (`by:seen`, `by:unseen`, `by:ru`, `by:en`).
+/// Поиск, промпт и ссылки считаются только по вопросам, у которых есть нужный документ
+/// (`with_doc`); верность ответа — по всем.
 #[derive(Default, Clone, Copy)]
 pub struct Tally {
     pub total: usize,
@@ -115,7 +131,12 @@ pub struct Tally {
 pub fn tally(results: &[(&Question, Outcome)]) -> BTreeMap<String, Tally> {
     let mut by_kind: BTreeMap<String, Tally> = BTreeMap::new();
     for (q, o) in results {
-        for key in [q.kind.clone(), "ALL".to_string()] {
+        let split = if q.seen { "by:seen" } else { "by:unseen" };
+        let mut keys = vec![q.kind.clone(), "ALL".to_string(), split.to_string()];
+        if !q.lang.is_empty() {
+            keys.push(format!("by:{}", q.lang));
+        }
+        for key in keys {
             let t = by_kind.entry(key).or_default();
             t.total += 1;
             t.with_doc += !q.no_answer as usize;
