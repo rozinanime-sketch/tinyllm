@@ -1,10 +1,12 @@
-// out[r] = Σ_j x[r, j] (или Σ x² при sq = 1 — для нормы градиента):
+// out[off + r] = Σ_j x[r, j] (или Σ x² при sq = 1 — для нормы градиента):
 // sum_last при rows строк, сумма всего тензора при rows = 1.
+// off — куда писать: суммы квадратов всех градиентов ложатся в один буфер по ячейке
+// на параметр, и норма считается без синхронизации на каждый параметр.
 #version 450
 #include "common.glsl"
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) writeonly buffer O { float o[]; };
-layout(push_constant) uniform P { uint rows; uint d; uint sq; };
+layout(push_constant) uniform P { uint rows; uint d; uint sq; uint off; };
 
 void main() {
     FOR_ROWS(rows) {
@@ -14,6 +16,6 @@ void main() {
             s += sq != 0u ? v * v : v;
         }
         s = group_sum(s);
-        if (gl_LocalInvocationID.x == 0u) o[row] = s;
+        if (gl_LocalInvocationID.x == 0u) o[off + row] = s;
     }
 }

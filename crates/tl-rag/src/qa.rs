@@ -64,6 +64,10 @@ const STOPWORDS: &[&str] = &[
     "me", "you", "i", "on", "at", "or", "by", "as", "long", "been",
 ];
 
+/// Слова вопроса о сцене целиком («что происходит в …», «summarize …»).
+pub const SCENE_WORDS: &[&str] =
+    &["happens", "happen", "happened", "summarize", "summary", "about", "происходит", "перескажи", "пересказ", "сцена", "сцене"];
+
 /// Слова вопроса, которые в источнике пишутся иначе: «How tall» ищет строку [Height].
 pub const EXPANSIONS: &[(&str, &[&str])] = &[
     ("tall", &["height"]),
@@ -102,9 +106,18 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
 
     let mut keep = vec![false; lines.len()];
     let mut budget = max_words;
+    // вопрос о сцене: краткое содержание (первая строка первого куска) остаётся всегда —
+    // слов вопроса в нём обычно нет, и раньше оно выбрасывалось, а ответа без него нет
+    let summary_first = !heading.starts_with("Operator file")
+        && lines.first().is_some_and(|l| !is_dialogue(l) && l.split_whitespace().count() >= 8)
+        && words(query).any(|w| SCENE_WORDS.contains(&w.as_str()));
+    if summary_first {
+        keep[0] = true;
+        budget = budget.saturating_sub(lines[0].split_whitespace().count());
+    }
     for &i in &order {
         let w = lines[i].split_whitespace().count();
-        if w <= budget {
+        if !keep[i] && w <= budget {
             keep[i] = true;
             budget -= w;
         }
@@ -704,6 +717,18 @@ mod tests {
         // бюджет 5 слов: две совпавшие строки (3 + 2 слова), остальное не влезает
         let c = compress("What is Amiya's race?", chunk, 5);
         assert_eq!(c, "Operator file: Amiya (Caster)\n[Code Name] Amiya\n[Race] Cautus/Chimera");
+    }
+
+    #[test]
+    fn compress_keeps_the_scene_summary_for_scene_questions() {
+        let chunk = "Story — GT-1 High Noon\nGrani rescues Carol from bounty hunters who hunt for the Knights' Treasures.\n\
+                     ???: It burns...\nBounty Hunter: Speak up!\nCarol: I'm not telling you anything.";
+        let summary = "Grani rescues Carol";
+        assert!(compress("Summarize GT-1 High Noon.", chunk, 5).contains(summary));
+        assert!(compress("Что происходит в GT-1 High Noon? happens", chunk, 5).contains(summary));
+        // в вопросе о реплике место — для реплики
+        let c = compress("Who says \"Speak up!\"? says", chunk, 4);
+        assert!(c.contains("Bounty Hunter: Speak up!") && !c.contains(summary), "{c}");
     }
 
     #[test]

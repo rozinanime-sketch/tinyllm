@@ -361,6 +361,14 @@ impl Tensor {
         self.0.grad.borrow().as_ref().map_or(0.0, |g| g.iter().map(|&x| (x as f64) * (x as f64)).sum())
     }
 
+    /// Σ градиент² по всем тензорам: градиенты на видеокарте считаются там и скачивается
+    /// одно число (одна синхронизация на все параметры, а не по одной на каждый).
+    pub fn grad_sq_sum_all(params: &[Tensor]) -> f64 {
+        let on_gpu: Vec<Rc<tl_gpu::Buffer>> = params.iter().filter_map(|p| p.0.grad_gpu.borrow().clone()).collect();
+        let cpu: f64 = params.iter().filter(|p| p.0.grad_gpu.borrow().is_none()).map(Tensor::grad_sq_sum).sum();
+        cpu + crate::gpu::sum_squares_all(&on_gpu) as f64
+    }
+
     /// Применяет `f(данные, градиент)` к параметру. Нужен оптимизаторам.
     /// Если градиента нет, ничего не делает. У тензора на видеокарте данные копируются
     /// туда и обратно — для обучения там есть [`Tensor::adamw_step`].

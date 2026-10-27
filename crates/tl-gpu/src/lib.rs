@@ -433,7 +433,7 @@ kernels! {
     binary_grad: "binary_grad", 4, 15;
     permute: "permute", 2, 10;
     expand_rows: "expand_rows", 2, 3;
-    sum_rows: "sum_rows", 2, 3;
+    sum_rows: "sum_rows", 2, 4;
     softmax: "softmax", 2, 2;
     softmax_grad: "softmax_grad", 3, 3;
     cross_entropy: "cross_entropy", 4, 2;

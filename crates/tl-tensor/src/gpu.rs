@@ -135,9 +135,23 @@ pub(crate) fn scale_in_place(g: &Rc<Buffer>, s: f32) {
 }
 
 pub(crate) fn sum_squares(g: &Rc<Buffer>) -> f32 {
-    let out = alloc(1);
-    record(|r| r.sum_squares(g, 1, g.len(), &out));
-    download(&out)[0]
+    sum_squares_all(&[g.clone()])
+}
+
+/// Σ квадратов всех буферов одной синхронизацией: каждая сумма — в свою ячейку,
+/// ячейки — в одно число, скачивается только оно.
+pub(crate) fn sum_squares_all(grads: &[Rc<Buffer>]) -> f32 {
+    if grads.is_empty() {
+        return 0.0;
+    }
+    let (cells, total) = (alloc(grads.len()), alloc(1));
+    record(|r| {
+        for (i, g) in grads.iter().enumerate() {
+            r.sum_squares(g, 1, g.len(), &cells, i);
+        }
+        r.sum_rows(&cells, 1, grads.len(), &total);
+    });
+    download(&total)[0]
 }
 
 pub(crate) fn adamw(w: &Tensor, m: &Tensor, v: &Tensor, cfg: tl_gpu::AdamW) {

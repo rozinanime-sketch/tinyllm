@@ -77,7 +77,7 @@ impl AdamW {
 /// Если общая L2-норма градиентов больше `max_norm`, уменьшает их до `max_norm`.
 /// Возвращает норму до отсечения: её полезно печатать в логах обучения.
 pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
-    let sq: f64 = params.iter().map(Tensor::grad_sq_sum).sum();
+    let sq = Tensor::grad_sq_sum_all(params);
     let norm = sq.sqrt() as f32;
     if norm > max_norm {
         let s = max_norm / (norm + 1e-6);

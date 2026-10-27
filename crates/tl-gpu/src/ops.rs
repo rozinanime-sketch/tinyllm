@@ -230,18 +230,20 @@ impl Batch<'_> {
 
     /// out[r] = Σ x[r, ..d]: sum_last при rows строк, сумма всего при rows = 1.
     pub fn sum_rows(&mut self, x: &Buffer, rows: usize, d: usize, out: &Buffer) {
-        self.reduce_rows(x, rows, d, out, false);
+        self.reduce_rows(x, rows, d, out, false, 0);
     }
 
-    /// out[r] = Σ x[r, ..d]² — для нормы градиента.
-    pub fn sum_squares(&mut self, x: &Buffer, rows: usize, d: usize, out: &Buffer) {
-        self.reduce_rows(x, rows, d, out, true);
+    /// out[off + r] = Σ x[r, ..d]² — для нормы градиента: суммы всех параметров можно
+    /// сложить в один буфер (по ячейке на параметр) и скачать одно итоговое число.
+    pub fn sum_squares(&mut self, x: &Buffer, rows: usize, d: usize, out: &Buffer, off: usize) {
+        self.reduce_rows(x, rows, d, out, true, off);
     }
 
-    fn reduce_rows(&mut self, x: &Buffer, rows: usize, d: usize, out: &Buffer, sq: bool) {
+    fn reduce_rows(&mut self, x: &Buffer, rows: usize, d: usize, out: &Buffer, sq: bool, off: usize) {
         check(x, rows * d, "sum_rows x");
-        check(out, rows, "sum_rows out");
-        self.run(&self.gpu.kernels.sum_rows, &[x, out], &[rows as u32, d as u32, sq as u32], row_groups(rows));
+        check(out, off + rows, "sum_rows out");
+        let push = [rows as u32, d as u32, sq as u32, off as u32];
+        self.run(&self.gpu.kernels.sum_rows, &[x, out], &push, row_groups(rows));
     }
 
     /// dx[i] (+)= g[i / d], i < n — обратный проход sum_rows.

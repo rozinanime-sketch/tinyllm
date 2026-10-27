@@ -40,7 +40,6 @@ const FIELDS: &[(&[&str], &str)] = &[
     (&["combat", "experience", "fighting", "опыт", "боевой"], "[Combat Experience]"),
 ];
 const CLASS_WORDS: &[&str] = &["class", "класс", "класса", "классу"];
-const SCENE_WORDS: &[&str] = &["happens", "happen", "summarize", "about", "происходит", "перескажи", "сцена"];
 
 fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
@@ -113,7 +112,7 @@ pub fn features(query: &str, names: &[String], hit: &Hit, rank: usize, best: f32
         quote as u8 as f32,
         field as f32,
         has_field,
-        q_words.iter().any(|w| SCENE_WORDS.contains(&w.as_str())) as u8 as f32,
+        q_words.iter().any(|w| crate::qa::SCENE_WORDS.contains(&w.as_str())) as u8 as f32,
         (short_title.len() > 3 && query.contains(short_title)) as u8 as f32,
         overlap,
         tri_overlap,

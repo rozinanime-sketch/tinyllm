@@ -247,12 +247,20 @@ fn adamw_matches_tl_nn_over_several_steps() {
 #[test]
 fn grad_norm_sum_of_squares() {
     let Some(gpu) = gpu() else { return };
-    let xs = random(3000, &mut Rng::new(8), -1.0, 1.0);
-    let (gx, out) = (gpu.upload(&xs), gpu.alloc(1));
+    // несколько «градиентов» — в свои ячейки одного буфера, потом одна общая сумма
+    let mut rng = Rng::new(8);
+    let parts: Vec<Vec<f32>> = [3000, 7, 600].iter().map(|&n| random(n, &mut rng, -1.0, 1.0)).collect();
+    let (cells, total) = (gpu.alloc(parts.len()), gpu.alloc(1));
+    let bufs: Vec<_> = parts.iter().map(|p| gpu.upload(p)).collect();
     let mut b = gpu.batch();
-    b.sum_squares(&gx, 1, 3000, &out);
+    for (i, (buf, p)) in bufs.iter().zip(&parts).enumerate() {
+        b.sum_squares(buf, 1, p.len(), &cells, i);
+    }
+    b.sum_rows(&cells, 1, parts.len(), &total);
     b.submit();
-    close(&out.download(), &[xs.iter().map(|x| x * x).sum()], "sum of squares");
+    let each: Vec<f32> = parts.iter().map(|p| p.iter().map(|x| x * x).sum()).collect();
+    close(&cells.download(), &each, "sum of squares per part");
+    close(&total.download(), &[each.iter().sum()], "sum of squares");
 }
 
 #[test]

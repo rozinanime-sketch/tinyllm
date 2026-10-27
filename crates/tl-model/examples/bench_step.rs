@@ -1,5 +1,6 @@
 //! Сколько времени занимает один шаг обучения (forward + backward + AdamW).
-//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small|medium] [batch] [seq] [copy] [gpu]
+//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small|medium] [batch] [seq] [copy] [gpu] [clip|clip-old]
+//! clip — с отсечением нормы градиентов (одна синхронизация), clip-old — норма по одному параметру
 
 use std::time::Instant;
 
@@ -29,6 +30,8 @@ fn main() {
     let targets: Vec<usize> = (0..n).map(|_| rng.gen_range(cfg.vocab_size)).collect();
 
     println!("{} params, batch {batch} × seq {seq} = {n} tokens/step", model.num_params());
+    let clip = args.iter().find(|a| a.starts_with("clip")).cloned();
+    let params = model.parameters();
     let steps = 5;
     // первый шаг — прогрев (видеокарта поднимает частоту, пул буферов заполняется)
     let loss = model.loss(&ids, &targets, batch);
@@ -45,6 +48,16 @@ fn main() {
         let t1 = Instant::now();
         opt.zero_grad();
         loss.backward();
+        match clip.as_deref() {
+            Some("clip-old") => {
+                let sq: f64 = params.iter().map(tl_tensor::Tensor::grad_sq_sum).sum();
+                std::hint::black_box(sq);
+            }
+            Some(_) => {
+                tl_nn::clip_grad_norm(&params, f32::MAX); // только норма, без масштабирования — как в clip-old
+            }
+            None => {}
+        }
         opt.step();
         tl_tensor::gpu::flush();
         fwd += (t1 - t0).as_secs_f64();
