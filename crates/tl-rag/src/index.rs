@@ -72,13 +72,15 @@ pub struct Hit {
 
 pub struct Index {
     client: Client,
+    /// Имена операторов коллекции (из названий досье) — для поиска по сущности.
+    operators: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Index {
     pub fn connect(url: &str) -> Result<Index> {
         let mut client = Client::connect(url, NoTls)?;
         client.batch_execute(SCHEMA)?;
-        Ok(Index { client })
+        Ok(Index { client, operators: Default::default() })
     }
 
     /// Перестраивает фрагменты коллекции из таблицы documents и пересчитывает статистику BM25.
@@ -146,11 +148,91 @@ impl Index {
         Ok(rows.iter().map(|r| crate::qa::Doc { title: r.get(0), kind: r.get(1), body: r.get(2) }).collect())
     }
 
+    /// Поиск с учётом сущностей: если в запросе есть имя оператора, сначала идут лучшие
+    /// фрагменты его досье, затем обычная выдача BM25. Без этого имя тонет в десятках сцен,
+    /// где персонаж просто говорит, и досье не попадает даже в первую шестёрку.
     pub fn search(&mut self, collection: &str, query: &str, limit: i64) -> Result<Vec<Hit>> {
-        let rows = self.client.query(SEARCH, &[&collection, &query, &limit])?;
-        Ok(rows
-            .iter()
-            .map(|r| Hit { chunk_id: r.get(0), title: r.get(1), canon: r.get(2), text: r.get(3), score: r.get(4) })
-            .collect())
+        let names = find_names(query, self.operator_names(collection)?);
+        let mut hits: Vec<Hit> = Vec::new();
+        if !names.is_empty() {
+            let titles: Vec<String> = names.iter().map(|n| format!("{OPERATOR_FILE}{n}")).collect();
+            let per_name = (ENTITY_CHUNKS * names.len()) as i64;
+            let sql = SEARCH.replace("WHERE d.collection = $1", "WHERE d.collection = $1 AND d.title = ANY($4)");
+            hits = rows_to_hits(&self.client.query(&sql, &[&collection, &query, &per_name.min(limit), &titles])?);
+        }
+        for h in rows_to_hits(&self.client.query(SEARCH, &[&collection, &query, &limit])?) {
+            if hits.len() as i64 >= limit {
+                break;
+            }
+            if !hits.iter().any(|x| x.chunk_id == h.chunk_id) {
+                hits.push(h);
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Имена из названий досье «Operator file: X», длинные первыми (запоминаются на сеанс).
+    fn operator_names(&mut self, collection: &str) -> Result<&[String]> {
+        if !self.operators.contains_key(collection) {
+            let rows = self.client.query(
+                "SELECT DISTINCT substr(title, length($2) + 1) FROM documents
+                 WHERE collection = $1 AND starts_with(title, $2)",
+                &[&collection, &OPERATOR_FILE],
+            )?;
+            let mut names: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+            names.sort_by_key(|n: &String| std::cmp::Reverse(n.len()));
+            self.operators.insert(collection.to_string(), names);
+        }
+        Ok(&self.operators[collection])
+    }
+}
+
+const OPERATOR_FILE: &str = "Operator file: ";
+/// Сколько фрагментов досье брать на каждое имя из запроса.
+const ENTITY_CHUNKS: usize = 2;
+
+fn rows_to_hits(rows: &[postgres::Row]) -> Vec<Hit> {
+    rows.iter()
+        .map(|r| Hit { chunk_id: r.get(0), title: r.get(1), canon: r.get(2), text: r.get(3), score: r.get(4) })
+        .collect()
+}
+
+/// Имена из `names` (длинные первыми), встречающиеся в тексте целым словом и с учётом регистра:
+/// «W» находится в «Где родилась W?», но не в «What» и не в «Warfarin»; «Ch'en's» даёт «Ch'en».
+/// Найденный участок текста закрывается, так что «Ch'en the Holungday» не даст ещё и «Ch'en».
+pub fn find_names(text: &str, names: &[String]) -> Vec<String> {
+    let mut taken = vec![false; text.len()];
+    let mut out = Vec::new();
+    for name in names {
+        for (i, _) in text.match_indices(name.as_str()) {
+            let end = i + name.len();
+            let before_ok = !text[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+            let after_ok = !text[end..].chars().next().is_some_and(char::is_alphanumeric);
+            if before_ok && after_ok && !taken[i..end].iter().any(|&t| t) {
+                taken[i..end].iter_mut().for_each(|t| *t = true);
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_whole_names_longest_first() {
+        let names: Vec<String> =
+            ["Ch'en the Holungday", "Ch'en", "Amiya", "W", "Warfarin"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(find_names("What race is Ch'en?", &names), ["Ch'en"]);
+        assert_eq!(find_names("When is Ch'en's birthday?", &names), ["Ch'en"]);
+        assert_eq!(find_names("Где родилась W?", &names), ["W"]);
+        assert_eq!(find_names("What is Warfarin's class?", &names), ["Warfarin"]);
+        assert_eq!(find_names("Who is Ch'en the Holungday?", &names), ["Ch'en the Holungday"]);
+        assert_eq!(find_names("Amiya and W", &names), ["Amiya", "W"]);
+        assert!(find_names("Who is Amiyas?", &names).is_empty());
     }
 }

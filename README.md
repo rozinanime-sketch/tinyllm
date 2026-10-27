@@ -132,7 +132,7 @@ ollama pull qwen2.5:3b
 ## Обучающие пары для своей модели
 
 ```sh
-cargo run --release -p tl-rag -- make-qa data/sft   # -> data/sft/train.jsonl, data/sft/eval.jsonl
+cargo run --release -p tl-rag -- make-qa data/sft-v2   # -> train.jsonl, eval.jsonl
 ```
 
 Около 14,7 тыс. примеров (EN + RU): поля досье (раса, рост, место и дата рождения, пол, боевой опыт, класс),
@@ -152,6 +152,27 @@ cargo run --release -p tl-train -- eval-qa data/models/sft/best.tlm data/models/
 ```
 
 Новую модель с другим контекстом можно создать флагом `--ctx`: `train --config small --ctx 512`.
+
+## Копирование из источников
+
+Маленькая модель после обычного SFT подставляла запомненные имена и значения вместо тех, что в источнике
+(«12F» → «Fartooth»). Известная проблема: Longpre и др. 2021 (knowledge conflicts), Chan и др. 2022
+(in-context vs in-weights learning). Что сделано:
+
+- **Шаблоны ответов**: имя стоит после пробела, как в вопросе («The race of 12F is…»), иначе BPE режет его
+  на другие токены и скопировать его нельзя.
+- **Копирующая голова** (`--copy-head true`, `crates/tl-model/src/copy.rs`): pointer sentinel
+  (Merity и др. 2016) — модель смешивает предсказание по словарю с копированием любого токена контекста.
+  Две операции в `tl-tensor` (`scatter_cols`, `pointer_mix`) держат цену головы около 13% времени шага.
+- **Подмесь в предобучение** (Olsson и др. 2022; Allen-Zhu, Li 2024): `--copy-rate` — строки с куском корпуса,
+  повторённым дважды (растит induction heads), `--qa-rate` + `--qa-data` — строки с QA-парами из train.jsonl.
+
+```sh
+scripts/pretrain_copy.sh   # small-copy (предобучение) -> sft-copy (SFT), логи в data/models/*-train.log
+```
+
+Синтетический тест механизма копирования: `cargo run --release -p tl-model --example copy_task`.
+`make-qa` умеет `--sources N` (число источников в примере) и `--synthetic N` (выдуманные досье; не используется).
 
 ## Токенизатор с русским (основной для small и SFT)
 

@@ -10,7 +10,8 @@ use tl_model::{Config, Model};
 use tl_tensor::Rng;
 use tl_tokenizer::Tokenizer;
 use tl_train::{
-    eval_qa, generate, load_jsonl, prepare, train, Result, Sampler, SftData, TokenData, TrainConfig, Windows,
+    eval_qa, generate, load_jsonl, prepare, train, Batches, CopyTask, Mix, Result, Sampler, SftData, TokenData,
+    TrainConfig, Windows,
 };
 
 const USAGE: &str = "usage:
@@ -21,6 +22,9 @@ const USAGE: &str = "usage:
       --lr F (1e-3)  --min-lr F (lr/10)  --warmup N (100)  --wd F (0.1)  --clip F (1.0)
       --log-every N (10)  --eval-every N (200)  --eval-batches N (20)
       --prompt TEXT (\"Amiya:\")  --sample-tokens N (60)  --out DIR (data/models/run)  --seed N (1)
+      --copy-head true  add a copy head (pointer) to a new or loaded model
+      --copy-rate F (0)  share of batch rows with the copy task (a corpus piece repeated twice)
+      --qa-data DIR --qa-rate F (0)  share of rows with QA pairs from DIR/train.jsonl; --eval-qa N (100) on DIR/eval.jsonl
   tl-train sft --init <model.tlm> --tokenizer <tok.bpe> [--data DIR (data/sft)] [--eval-qa N (100)]
       same training options; defaults: --steps 2000 --batch 8 --lr 3e-4 --warmup 50 --eval-every 250
   tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)]
@@ -105,10 +109,49 @@ fn run(args: Vec<String>) -> Result<()> {
             if seq > model.cfg.max_seq_len {
                 return Err(format!("--seq {seq} exceeds the model context {}", model.cfg.max_seq_len).into());
             }
+            let copy_rate = a.get("copy-rate", 0.0f32)?;
+            let qa_rate = a.get("qa-rate", 0.0f32)?;
+            let qa_dir = a.opt("qa-data");
+            let qa_n = a.get("eval-qa", 100usize)?;
             let cfg = train_config(&mut a, TrainConfig::default())?;
             a.finish()?;
-            let (tr, va) = (Windows { data: &train_data, seq_len: seq }, Windows { data: &val_data, seq_len: seq });
-            train(&model, &tok, &tr, &va, &cfg, &mut |_| String::new())?;
+            if copy_rate < 0.0 || qa_rate < 0.0 || copy_rate + qa_rate >= 1.0 {
+                return Err("--copy-rate and --qa-rate must be ≥ 0 and sum to less than 1".into());
+            }
+            if qa_rate > 0.0 && qa_dir.is_none() {
+                return Err("--qa-rate needs --qa-data DIR".into());
+            }
+
+            // QA-пары из train.jsonl подмешиваются в предобучение (Allen-Zhu, Li 2024),
+            // по eval.jsonl после каждой оценки считается точность ответов
+            let qa_dir = qa_dir.map(PathBuf::from);
+            let qa_train = match &qa_dir {
+                Some(d) => Some(SftData::new(&load_jsonl(&d.join("train.jsonl").display().to_string())?, &tok, seq)?),
+                None => None,
+            };
+            let qa_eval = match &qa_dir {
+                Some(d) => load_jsonl(&d.join("eval.jsonl").display().to_string())?,
+                None => Vec::new(),
+            };
+            let windows = Windows { data: &train_data, seq_len: seq };
+            let copy = CopyTask { data: &train_data, seq_len: seq };
+            let mut parts: Vec<(&dyn Batches, f32)> = vec![(&windows, 1.0 - copy_rate - qa_rate)];
+            if copy_rate > 0.0 {
+                parts.push((&copy, copy_rate));
+            }
+            if let Some(q) = &qa_train {
+                if qa_rate > 0.0 {
+                    parts.push((q, qa_rate));
+                }
+            }
+            let pad = tok.special_id("<|endoftext|>").ok_or("tokenizer has no <|endoftext|>")? as usize;
+            let tr = Mix { parts, seq_len: seq, pad };
+            // val — только корпус, чтобы loss можно было сравнивать с прошлыми запусками
+            let va = Windows { data: &val_data, seq_len: seq };
+            let mut on_eval = |m: &Model| {
+                if qa_eval.is_empty() || qa_n == 0 { String::new() } else { eval_qa(m, &tok, &qa_eval, qa_n, 0).report() }
+            };
+            train(&model, &tok, &tr, &va, &cfg, &mut on_eval)?;
         }
         ["sft"] => {
             let data_dir = PathBuf::from(a.get("data", "data/sft".to_string())?);
@@ -204,6 +247,18 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
             a.flags.insert("seed".into(), seed.to_string()); // нужен и ниже, для батчей
             Model::new(cfg, &mut Rng::new(seed))
         }
+    };
+    let model = if a.get("copy-head", false)? {
+        let had = model.copy.is_some();
+        // сид только читаем, не забирая: он нужен и ниже, для батчей
+        let seed = a.flags.get("seed").and_then(|v| v.parse().ok()).unwrap_or(1u64);
+        let m = model.with_copy_head(&mut Rng::new(seed));
+        if !had {
+            println!("added a copy head ({} parameters)", tl_model::CopyHead::num_params(&m.cfg));
+        }
+        m
+    } else {
+        model
     };
     if model.cfg.vocab_size != tok.vocab_size() {
         return Err("model and tokenizer vocab sizes differ".into());

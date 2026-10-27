@@ -50,7 +50,7 @@ fn bad(msg: impl Into<String>) -> CheckpointError {
 impl Config {
     fn to_header(&self) -> String {
         format!(
-            "vocab_size={}\nd_model={}\nn_layers={}\nn_heads={}\nd_ff={}\nmax_seq_len={}\nrope_base={}\nnorm_eps={}\n",
+            "vocab_size={}\nd_model={}\nn_layers={}\nn_heads={}\nd_ff={}\nmax_seq_len={}\nrope_base={}\nnorm_eps={}\ncopy_head={}\n",
             self.vocab_size,
             self.d_model,
             self.n_layers,
@@ -58,7 +58,8 @@ impl Config {
             self.d_ff,
             self.max_seq_len,
             self.rope_base,
-            self.norm_eps
+            self.norm_eps,
+            self.copy_head as u8
         )
     }
 
@@ -79,6 +80,12 @@ impl Config {
             max_seq_len: int("max_seq_len")?,
             rope_base: float("rope_base")?,
             norm_eps: float("norm_eps")?,
+            // в старых файлах ключа нет: модели без копирующей головы
+            copy_head: get("copy_head").map_or(Ok(false), |v| match v {
+                "0" => Ok(false),
+                "1" => Ok(true),
+                _ => Err(bad("bad 'copy_head'")),
+            })?,
         })
     }
 }

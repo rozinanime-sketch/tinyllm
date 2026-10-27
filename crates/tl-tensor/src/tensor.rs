@@ -65,6 +65,10 @@ pub(crate) enum Op {
     CrossEntropy(Tensor, Vec<usize>, Vec<f32>),
     /// Выборка строк: weight [V, D], ids длины N -> [N, D].
     Embedding(Tensor, Vec<usize>),
+    /// Раскладка по столбцам: a [B, T, S], ids [B, S] -> [B, T, V], out[b, t, ids[b, s]] += a[b, t, s].
+    ScatterCols(Tensor, Vec<usize>),
+    /// log(σ(gate) · softmax(logits) + (1 − σ(gate)) · copy + eps) построчно (копирующая голова).
+    PointerMix(Tensor, Tensor, Tensor, f32),
 }
 
 impl Op {
@@ -95,6 +99,8 @@ impl Op {
             Op::Softmax(_) => "softmax",
             Op::CrossEntropy(..) => "cross_entropy",
             Op::Embedding(..) => "embedding",
+            Op::ScatterCols(..) => "scatter_cols",
+            Op::PointerMix(..) => "pointer_mix",
         }
     }
 
@@ -104,6 +110,7 @@ impl Op {
             Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::MatMul(a, b) => {
                 vec![a, b]
             }
+            Op::PointerMix(z, s, c, _) => vec![z, s, c],
             Op::Neg(a)
             | Op::MulScalar(a, _)
             | Op::AddScalar(a)
@@ -121,7 +128,8 @@ impl Op {
             | Op::SumLast(a)
             | Op::Softmax(a)
             | Op::CrossEntropy(a, _, _)
-            | Op::Embedding(a, _) => vec![a],
+            | Op::Embedding(a, _)
+            | Op::ScatterCols(a, _) => vec![a],
         }
     }
 }

@@ -3,6 +3,7 @@
 //!   tl-rag index [коллекция]
 //!   tl-rag search <запрос...>
 //!   tl-rag make-qa [каталог]
+//!   tl-rag eval [вопросы.jsonl] [--verbose true]
 //!   tl-rag ask <вопрос...> [--dry-run] [--k N] [--collection C] [--llm-url URL] [--llm-model M]
 //!
 //! База — DATABASE_URL (по умолчанию контейнер tinyllm-pg на 5434).
@@ -16,7 +17,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use tl_rag::{
-    expand_query, needs_translation, qa, translate_query, Answerer, ChunkConfig, ExternalLlm, Index, OpenAiCompatible,
+    expand_query, lore_eval, needs_translation, qa, translate_query, Answerer, ChunkConfig, ExternalLlm, Index, OpenAiCompatible,
     OwnModel, Result,
 };
 
@@ -28,7 +29,8 @@ const USAGE: &str = "usage:
       --backend own|openai (own)
       own:    --model M.tlm (data/models/sft/best.tlm)  --tokenizer T.bpe (data/models/arknights-ru-4k.bpe)
       openai: --llm-url URL  --llm-model M
-  tl-rag make-qa [out_dir=data/sft]   training pairs for the own model (train.jsonl, eval.jsonl)";
+  tl-rag eval [questions=data/eval/lore.jsonl] [--verbose true]   whole path question -> search -> own model
+  tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -58,6 +60,8 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut model_path = env_or("TL_MODEL", "data/models/sft/best.tlm");
     let mut tokenizer_path = env_or("TL_TOKENIZER", "data/models/arknights-ru-4k.bpe");
     let mut k: i64 = 6;
+    let mut qa_cfg = qa::QaConfig::default();
+    let mut verbose = false;
     let mut collection = "arknights".to_string();
     let mut llm_url = env_or("TL_LLM_URL", "http://localhost:11434/v1");
     let mut llm_model = env_or("TL_LLM_MODEL", "qwen2.5:3b");
@@ -71,6 +75,9 @@ fn run(args: Vec<String>) -> Result<()> {
             "--model" => model_path = value("--model")?,
             "--tokenizer" => tokenizer_path = value("--tokenizer")?,
             "--k" => k = value("--k")?.parse().map_err(|_| "bad --k")?,
+            "--synthetic" => qa_cfg.synthetic = value("--synthetic")?.parse().map_err(|_| "bad --synthetic")?,
+            "--verbose" => verbose = value("--verbose")?.parse().map_err(|_| "bad --verbose (true or false)")?,
+            "--sources" => qa_cfg.n_sources = value("--sources")?.parse().ok().filter(|&n| n >= 1).ok_or("bad --sources")?,
             "--collection" => collection = value("--collection")?,
             "--llm-url" => llm_url = value("--llm-url")?,
             "--llm-model" => llm_model = value("--llm-model")?,
@@ -151,10 +158,51 @@ fn run(args: Vec<String>) -> Result<()> {
                 println!("  [{}] {}{}", i + 1, h.title, if h.canon { "" } else { " (fan)" });
             }
         }
+        "eval" => {
+            let path = if text.is_empty() { "data/eval/lore.jsonl" } else { text.as_str() };
+            let questions = lore_eval::load(path)?;
+            let answerer = OwnModel::load(&model_path, &tokenizer_path)?;
+            let names = index.names(&collection)?;
+            println!("{} questions from {path}, model {model_path}\n", questions.len());
+            let t0 = Instant::now();
+            let mut results = Vec::new();
+            for q in &questions {
+                let o = lore_eval::run_one(q, &mut index, &collection, &names, &answerer, k)?;
+                let mark = |b: bool| if b { "+" } else { "-" };
+                let rank = o.rank.map_or("-".to_string(), |r| r.to_string());
+                let answer: String = o.answer.chars().take(90).collect();
+                if q.no_answer {
+                    println!("{} {:<26} answer {}  {answer}", mark(o.correct), q.id, mark(o.correct));
+                } else {
+                    println!(
+                        "{} {:<26} search {rank:>2} | prompt {} | answer {} | cite {}  {answer}",
+                        mark(o.correct),
+                        q.id,
+                        o.in_prompt.map_or("-".to_string(), |n| format!("[{n}]")),
+                        mark(o.correct),
+                        mark(o.cited)
+                    );
+                }
+                if verbose {
+                    println!("    Q: {}\n    normalized: {}\n    answer: {}", q.q, o.normalized, o.answer);
+                }
+                results.push((q, o));
+            }
+            println!("\n{:<12} {:>5} {:>8} {:>8} {:>8} {:>8}", "kind", "n", "search", "prompt", "answer", "cite");
+            for (kind, t) in lore_eval::tally(&results) {
+                let pct = |x: usize, n: usize| if n == 0 { String::new() } else { format!("{:.0}%", 100.0 * x as f32 / n as f32) };
+                // у вопросов без ответа нет нужного документа: поиск и ссылки считаются без них
+                let (f, p, c) = (pct(t.found, t.with_doc), pct(t.in_prompt, t.with_doc), pct(t.cited, t.with_doc));
+                println!("{kind:<12} {:>5} {f:>8} {p:>8} {:>8} {c:>8}", t.total, pct(t.correct, t.total));
+            }
+            println!("\nsearch: needed document in top {k}; prompt: it is among the sources the model sees;");
+            println!("answer: key words present (or \"no answer\" where there is none); cite: [n] points to it.");
+            println!("({:.1}s)", t0.elapsed().as_secs_f32());
+        }
         "make-qa" => {
             let out_dir = std::path::PathBuf::from(if text.is_empty() { "data/sft" } else { text.as_str() });
             let docs = index.documents(&collection)?;
-            let examples = qa::generate(&docs, &qa::QaConfig::default(), &mut tl_tensor::Rng::new(1));
+            let examples = qa::generate(&docs, &qa_cfg, &mut tl_tensor::Rng::new(1));
             std::fs::create_dir_all(&out_dir)?;
             let mut train = BufWriter::new(File::create(out_dir.join("train.jsonl"))?);
             let mut eval = BufWriter::new(File::create(out_dir.join("eval.jsonl"))?);

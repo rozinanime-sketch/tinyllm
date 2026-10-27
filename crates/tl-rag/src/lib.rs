@@ -8,6 +8,7 @@
 pub mod chunk;
 pub mod index;
 pub mod llm;
+pub mod lore_eval;
 pub mod names;
 pub mod own;
 pub mod qa;
@@ -85,8 +86,8 @@ const RU_GLOSSARY: &[(&[&str], &str)] = &[
     (&["происходит", "перескажи", "пересказ"], "happens"),
 ];
 
-/// Дописывает к русскому вопросу английские слова из словаря: «Какая раса у Amiya?» ->
-/// «Какая раса у Amiya? race». Английский вопрос возвращается как есть.
+/// Дописывает к вопросу английские слова, которыми то же самое написано в текстах игры:
+/// «Какая раса у Amiya?» -> «Какая раса у Amiya? race», «How tall is Texas?» -> «… height».
 pub fn expand_query(question: &str) -> String {
     let mut extra: Vec<&str> = Vec::new();
     for w in question.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase) {
@@ -95,7 +96,14 @@ pub fn expand_query(question: &str) -> String {
                 extra.push(en);
             }
         }
+        // английские слова вопроса, которые в досье написаны иначе: «tall» -> [Height]
+        for (word, en) in qa::EXPANSIONS {
+            if *word == w {
+                extra.extend(en.iter().filter(|e| !question.to_lowercase().contains(**e)).copied());
+            }
+        }
     }
+    extra.dedup();
     if extra.is_empty() {
         question.to_string()
     } else {
@@ -146,6 +154,8 @@ mod tests {
         // «расскажи» не путается с «раса»: сравниваются целые слова
         assert_eq!(expand_query("Расскажи про Amiya"), "Расскажи про Amiya");
         assert_eq!(expand_query("What is Amiya's race?"), "What is Amiya's race?");
+        assert_eq!(expand_query("How tall is Hoshiguma?"), "How tall is Hoshiguma? height");
+        assert_eq!(expand_query("Where was Saria born?"), "Where was Saria born? birth");
     }
 
     #[test]

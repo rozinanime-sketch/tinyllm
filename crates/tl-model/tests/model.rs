@@ -13,6 +13,7 @@ fn tiny() -> Config {
         max_seq_len: 6,
         rope_base: 10000.0,
         norm_eps: 1e-5,
+        copy_head: false,
     }
 }
 
@@ -71,9 +72,22 @@ fn batch_items_are_independent() {
     }
 }
 
+fn with_copy() -> Config {
+    Config { copy_head: true, ..tiny() }
+}
+
 #[test]
 fn whole_model_gradcheck() {
-    let model = Model::new(tiny(), &mut Rng::new(5));
+    check_gradients(tiny());
+}
+
+#[test]
+fn whole_model_gradcheck_with_copy_head() {
+    check_gradients(with_copy());
+}
+
+fn check_gradients(cfg: Config) {
+    let model = Model::new(cfg, &mut Rng::new(5));
     // при стандартной инициализации 0.02 градиенты слишком малы для численных разностей во f32
     let mut rng = Rng::new(6);
     for p in model.parameters() {
@@ -146,8 +160,13 @@ fn memorizes_a_sequence_and_generates_it() {
 
 #[test]
 fn save_and_load_roundtrip() {
-    let model = Model::new(tiny(), &mut Rng::new(8));
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("roundtrip.tlm");
+    roundtrip(tiny(), "roundtrip.tlm");
+    roundtrip(with_copy(), "roundtrip-copy.tlm");
+}
+
+fn roundtrip(cfg: Config, file: &str) {
+    let model = Model::new(cfg, &mut Rng::new(8));
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(file);
     model.save(&path).unwrap();
     let loaded = Model::load(&path).unwrap();
     assert_eq!(loaded.cfg, model.cfg);
@@ -161,7 +180,12 @@ fn save_and_load_roundtrip() {
 
 #[test]
 fn kv_cache_matches_full_forward() {
-    let model = Model::new(tiny(), &mut Rng::new(9));
+    check_cache(tiny());
+    check_cache(with_copy());
+}
+
+fn check_cache(cfg: Config) {
+    let model = Model::new(cfg, &mut Rng::new(9));
     for p in model.parameters() {
         // крупнее стандартных весов, чтобы расхождение было заметно, если оно есть
         p.set_data(Tensor::randn(p.shape(), 0.3, &mut Rng::new(p.numel() as u64)).to_vec());
@@ -196,3 +220,17 @@ fn session_survives_context_overflow() {
     let mut cache = tl_model::KvCache::new(&model.cfg);
     assert_eq!(logits, model.forward_cached(window, &mut cache));
 }
+
+#[test]
+fn copy_head_is_added_to_a_trained_model() {
+    let model = Model::new(tiny(), &mut Rng::new(11));
+    let before = model.forward(&[1, 2, 3], 1).softmax().to_vec();
+    let model = model.with_copy_head(&mut Rng::new(12));
+    assert!(model.cfg.copy_head);
+    assert_eq!(model.num_params(), model.cfg.num_params());
+    // затвор почти закрыт: распределение почти то же, что без головы
+    let after = model.forward(&[1, 2, 3], 1).softmax().to_vec();
+    let max_diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(max_diff < 0.15, "max diff {max_diff}");
+}
+

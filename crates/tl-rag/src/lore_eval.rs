@@ -1,0 +1,153 @@
+//! Проверка всего пути «вопрос → ответ» на вопросах, заданных как их задал бы человек:
+//! нормализация имён → поиск → промпт → ответ модели. В отличие от `tl-train eval-qa`,
+//! источники здесь находит поиск, поэтому видно, кто ошибается: поиск или модель.
+//!
+//! Формат вопросов (jsonl):
+//! `{"id", "kind", "q", "doc": [части названия нужного документа], "any": [ключевые слова ответа]}`
+//! или `{"id", "kind", "q", "no_answer": true}` — ответа в текстах игры нет.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::index::{Hit, Index};
+use crate::qa::{NO_ANSWER_EN, NO_ANSWER_RU};
+use crate::{expand_query, Answerer, Result};
+
+pub struct Question {
+    pub id: String,
+    pub kind: String,
+    pub q: String,
+    pub docs: Vec<String>,
+    pub any: Vec<String>,
+    pub no_answer: bool,
+}
+
+pub fn load(path: &str) -> Result<Vec<Question>> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()
+    };
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("{path}:{}: {e}", i + 1))?;
+        let q = Question {
+            id: v["id"].as_str().unwrap_or("").to_string(),
+            kind: v["kind"].as_str().unwrap_or("other").to_string(),
+            q: v["q"].as_str().ok_or_else(|| format!("{path}:{}: no \"q\"", i + 1))?.to_string(),
+            docs: strings(&v["doc"]),
+            any: strings(&v["any"]),
+            no_answer: v["no_answer"].as_bool().unwrap_or(false),
+        };
+        if !q.no_answer && (q.docs.is_empty() || q.any.is_empty()) {
+            return Err(format!("{path}:{}: needs \"doc\" and \"any\", or \"no_answer\": true", i + 1).into());
+        }
+        out.push(q);
+    }
+    Ok(out)
+}
+
+/// Результат по одному вопросу.
+pub struct Outcome {
+    pub normalized: String,
+    /// Место нужного документа в выдаче поиска (с 1), если он там есть.
+    pub rank: Option<usize>,
+    /// Номер нужного источника в промпте (с 1), если он туда попал.
+    pub in_prompt: Option<usize>,
+    pub answer: String,
+    pub correct: bool,
+    /// Ссылка [n] в ответе указывает на нужный источник.
+    pub cited: bool,
+}
+
+fn is_no_answer(answer: &str) -> bool {
+    let a = answer.to_lowercase();
+    a.contains(&NO_ANSWER_EN.to_lowercase()) || a.contains(&NO_ANSWER_RU.to_lowercase())
+}
+
+/// `part` входит в название целым словом справа: «Operator file: W» не совпадает с «Operator file: Warfarin».
+fn title_has(title: &str, part: &str) -> bool {
+    title.match_indices(part).any(|(i, _)| !title[i + part.len()..].starts_with(|c: char| c.is_alphanumeric()))
+}
+
+fn position(hits: &[Hit], docs: &[String]) -> Option<usize> {
+    hits.iter().position(|h| docs.iter().any(|d| title_has(&h.title, d))).map(|i| i + 1)
+}
+
+/// Задаёт вопрос так же, как `tl-rag ask` со своей моделью, и проверяет ответ.
+pub fn run_one(
+    q: &Question,
+    index: &mut Index,
+    collection: &str,
+    names: &crate::names::Names,
+    answerer: &dyn Answerer,
+    k: i64,
+) -> Result<Outcome> {
+    let normalized = names.normalize(&q.q);
+    let query = expand_query(&normalized);
+    let hits = index.search(collection, &query, k)?;
+    let rank = position(&hits, &q.docs);
+    let (prompt, used) = answerer.prompt(&normalized, &query, &hits);
+    let in_prompt = position(&used, &q.docs);
+    let answer = if hits.is_empty() { String::new() } else { answerer.complete(&prompt)? };
+    let lower = answer.to_lowercase();
+    let correct = if q.no_answer {
+        is_no_answer(&answer)
+    } else {
+        !is_no_answer(&answer) && q.any.iter().any(|w| lower.contains(&w.to_lowercase()))
+    };
+    let cited = in_prompt.is_some_and(|n| tl_train::sft::citations(&answer).contains(&n));
+    Ok(Outcome { normalized, rank, in_prompt, answer, correct, cited })
+}
+
+/// Итоги по видам вопросов. Поиск, промпт и ссылки считаются только по вопросам,
+/// у которых есть нужный документ (`with_doc`); верность ответа — по всем.
+#[derive(Default, Clone, Copy)]
+pub struct Tally {
+    pub total: usize,
+    pub with_doc: usize,
+    pub found: usize,
+    pub in_prompt: usize,
+    pub correct: usize,
+    pub cited: usize,
+}
+
+pub fn tally(results: &[(&Question, Outcome)]) -> BTreeMap<String, Tally> {
+    let mut by_kind: BTreeMap<String, Tally> = BTreeMap::new();
+    for (q, o) in results {
+        for key in [q.kind.clone(), "ALL".to_string()] {
+            let t = by_kind.entry(key).or_default();
+            t.total += 1;
+            t.with_doc += !q.no_answer as usize;
+            t.found += o.rank.is_some() as usize;
+            t.in_prompt += o.in_prompt.is_some() as usize;
+            t.correct += o.correct as usize;
+            t.cited += o.cited as usize;
+        }
+    }
+    by_kind
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_no_answer_in_both_languages() {
+        assert!(is_no_answer(NO_ANSWER_RU));
+        assert!(is_no_answer(&format!("{NO_ANSWER_EN} [1]")));
+        assert!(!is_no_answer("The race of Amiya is Cautus [1]."));
+    }
+
+    #[test]
+    fn finds_the_expected_document() {
+        let hit = |t: &str| Hit { chunk_id: 0, title: t.into(), canon: true, text: String::new(), score: 1.0 };
+        let hits = [hit("Operator file: Texas"), hit("Operator file: Amiya")];
+        assert_eq!(position(&hits, &["Operator file: Amiya".into()]), Some(2));
+        assert_eq!(position(&hits, &["Skadi".into(), "Texas".into()]), Some(1));
+        assert_eq!(position(&hits, &["W".into()]), None);
+        assert_eq!(position(&[hit("Operator file: Warfarin")], &["Operator file: W".into()]), None);
+        assert_eq!(position(&[hit("Operator file: W")], &["Operator file: W".into()]), Some(1));
+        assert_eq!(position(&[hit("Evil Time Part 1 — 0-1 Collapse")], &["0-1 Collapse".into()]), Some(1));
+    }
+}

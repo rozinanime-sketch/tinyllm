@@ -65,7 +65,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 /// Слова вопроса, которые в источнике пишутся иначе: «How tall» ищет строку [Height].
-const EXPANSIONS: &[(&str, &[&str])] = &[
+pub const EXPANSIONS: &[(&str, &[&str])] = &[
     ("tall", &["height"]),
     ("born", &["birth"]),
     ("birthday", &["birth", "date"]),
@@ -124,6 +124,8 @@ pub struct Operator {
     pub fields: Vec<(String, String)>,
     /// Первый фрагмент досье (тот, что найдёт поиск по вопросу о базовой информации).
     pub chunk: String,
+    /// Выдуманный оператор (см. [`synthetic_operator`]).
+    pub synthetic: bool,
 }
 
 pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
@@ -164,7 +166,66 @@ pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
         i += 1;
     }
     let chunk = chunk_document(&doc.title, &doc.body, chunk_cfg).into_iter().next()?;
-    Some(Operator { name, class, fields, chunk })
+    Some(Operator { name, class, fields, chunk, synthetic: false })
+}
+
+const SYLLABLES: &[&str] = &[
+    "ka", "ra", "vel", "mi", "to", "sun", "dor", "ae", "li", "qu", "zen", "fa", "ro", "ith", "sha", "no", "bel", "ix",
+    "tar", "en", "gri", "mo", "lys", "ul", "che", "va", "orn", "pi", "das", "we",
+];
+
+/// Случайное имя вроде «Velkora» или кода «7K».
+fn fake_name(rng: &mut Rng) -> String {
+    if rng.next_f32() < 0.15 {
+        let letter = (b'A' + rng.gen_range(26) as u8) as char;
+        return format!("{}{}{letter}", 1 + rng.gen_range(9), rng.gen_range(10));
+    }
+    let n = 2 + rng.gen_range(2);
+    let mut name: String = (0..n).map(|_| SYLLABLES[rng.gen_range(SYLLABLES.len())]).collect();
+    name[..1].make_ascii_uppercase();
+    name
+}
+
+/// Выдуманный оператор: досье `base` с новым именем, а значения полей и класс взяты
+/// у случайных других операторов. Ответ на вопрос о нём нельзя вспомнить — только
+/// прочитать в источнике, поэтому такие примеры учат модель копировать, а не угадывать.
+pub fn synthetic_operator(base: &Operator, all: &[Operator], rng: &mut Rng) -> Operator {
+    let name = fake_name(rng);
+    let mut donor = |pick: &dyn Fn(&Operator) -> Option<String>| {
+        (0..20).find_map(|_| pick(&all[rng.gen_range(all.len())]))
+    };
+    let class = base.class.as_ref().and(donor(&|o| o.class.clone()));
+    let fields: Vec<(String, String)> = base
+        .fields
+        .iter()
+        .map(|(k, v)| {
+            let new = donor(&|o| o.fields.iter().find(|(k2, _)| k2 == k).map(|(_, v2)| v2.clone()));
+            (k.clone(), new.unwrap_or_else(|| v.clone()))
+        })
+        .collect();
+
+    let mut lines: Vec<String> = Vec::new();
+    for (i, line) in base.chunk.lines().enumerate() {
+        let mut line = line.replace(&base.name, &name);
+        if i < 2 {
+            if let (Some(old), Some(new)) = (&base.class, &class) {
+                line = line.replacen(&format!("({old}"), &format!("({new}"), 1);
+            }
+        }
+        if let Some((key, _)) = line.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            if let Some((_, v)) = fields.iter().find(|(k, _)| k == key) {
+                if key != "Code Name" && !line.trim_end().ends_with(']') {
+                    line = format!("[{key}] {v}");
+                }
+            }
+        }
+        lines.push(line);
+    }
+    let fields = fields
+        .into_iter()
+        .map(|(k, v)| if k == "Code Name" { (k, name.clone()) } else { (k, v) })
+        .collect();
+    Operator { name, class, fields, chunk: lines.join("\n"), synthetic: true }
 }
 
 /// Сцена: название без группы, краткое содержание и фрагменты.
@@ -206,47 +267,49 @@ fn is_dialogue(line: &str) -> bool {
 
 /// Вопросы и ответы для поля досье: (поле, вопросы EN, вопросы RU, ответ EN, ответ RU).
 /// В ответе `{n}` — имя, `{v}` — значение, `{i}` — номер источника.
+/// Имя в ответе стоит после пробела, как и в вопросе: в начале строки BPE разбил бы его
+/// на другие токены (`12F` -> "1"… вместо " 1"…), и его нельзя было бы просто скопировать.
 const FIELD_TEMPLATES: &[(&str, &[&str], &[&str], &str, &str)] = &[
     (
         "Race",
         &["What is {n}'s race?", "What race is {n}?", "Which race does {n} belong to?"],
         &["Какая раса у {n}?", "К какой расе относится {n}?", "{n} — какой расы?"],
-        "{n}'s race is {v} [{i}].",
+        "The race of {n} is {v} [{i}].",
         "Раса {n}: {v} [{i}].",
     ),
     (
         "Place of Birth",
         &["Where was {n} born?", "What is {n}'s place of birth?", "Where is {n} from?"],
         &["Где родина {n}?", "Какое место рождения у {n}?", "Откуда родом {n}?"],
-        "{n} was born in {v} [{i}].",
+        "The place of birth of {n} is {v} [{i}].",
         "Место рождения {n}: {v} [{i}].",
     ),
     (
         "Date of Birth",
         &["When is {n}'s birthday?", "What is {n}'s date of birth?", "When was {n} born?"],
         &["Когда день рождения у {n}?", "Какая дата рождения у {n}?"],
-        "{n}'s birthday is {v} [{i}].",
+        "The birthday of {n} is {v} [{i}].",
         "День рождения {n}: {v} [{i}].",
     ),
     (
         "Height",
         &["How tall is {n}?", "What is {n}'s height?"],
         &["Какой рост у {n}?", "Сколько ростом {n}?"],
-        "{n} is {v} tall [{i}].",
+        "The height of {n} is {v} [{i}].",
         "Рост {n}: {v} [{i}].",
     ),
     (
         "Combat Experience",
         &["How much combat experience does {n} have?", "How long has {n} been fighting?"],
         &["Какой боевой опыт у {n}?", "Сколько лет боевого опыта у {n}?"],
-        "{n} has {v} of combat experience [{i}].",
+        "The combat experience of {n} is {v} [{i}].",
         "Боевой опыт {n}: {v} [{i}].",
     ),
     (
         "Gender",
         &["What is {n}'s gender?", "Is {n} male or female?"],
         &["Какой пол у {n}?"],
-        "{n}'s gender is {v} [{i}].",
+        "The gender of {n} is {v} [{i}].",
         "Пол {n}: {v} [{i}].",
     ),
 ];
@@ -278,6 +341,8 @@ pub struct QaConfig {
     pub negative_rate: f32,
     /// Сколько вопросов «кто говорит» брать из одной сцены.
     pub quotes_per_scene: usize,
+    /// Сколько выдуманных операторов добавить (см. [`synthetic_operator`]).
+    pub synthetic: usize,
     pub langs: Vec<&'static str>,
     pub chunk: ChunkConfig,
 }
@@ -289,6 +354,7 @@ impl Default for QaConfig {
             source_words: 45,
             negative_rate: 0.15,
             quotes_per_scene: 2,
+            synthetic: 0,
             langs: vec!["en", "ru"],
             chunk: ChunkConfig::default(),
         }
@@ -319,12 +385,17 @@ enum Pool {
 }
 
 pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
-    let operators: Vec<Operator> =
+    let mut operators: Vec<Operator> =
         docs.iter().filter(|d| d.kind == "operator_file").filter_map(|d| parse_operator(d, &cfg.chunk)).collect();
+    let real = operators.len();
+    for _ in 0..if real > 1 { cfg.synthetic } else { 0 } {
+        let fake = synthetic_operator(&operators[rng.gen_range(real)], &operators[..real], rng);
+        operators.push(fake);
+    }
     let scenes: Vec<Scene> = docs.iter().filter(|d| d.kind == "story").map(|d| parse_scene(d, &cfg.chunk)).collect();
 
     // пулы отвлекающих источников: (сущность, фрагмент)
-    let op_pool: Vec<(&str, &str)> = operators.iter().map(|o| (o.name.as_str(), o.chunk.as_str())).collect();
+    let op_pool: Vec<(&str, &str)> = operators[..real].iter().map(|o| (o.name.as_str(), o.chunk.as_str())).collect();
     let sum_pool: Vec<(&str, &str)> = scenes
         .iter()
         .filter(|s| s.summary.is_some())
@@ -345,7 +416,7 @@ pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
             }
         }
         if let Some(c) = &op.class {
-            let (en, ru) = (format!("{n} is a {c} [{{i}}]."), format!("Класс {n}: {c} [{{i}}]."));
+            let (en, ru) = (format!("The class of {n} is {c} [{{i}}]."), format!("Класс {n}: {c} [{{i}}]."));
             facts.push(("Class", CLASS_EN, CLASS_RU, en, ru, format!("({c}")));
         }
         for (field, en_q, ru_q, en_a, ru_a, must) in facts {
@@ -355,8 +426,9 @@ pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
                     "ru" => (fill(pick(rng, ru_q), &[("{n}", n)]), ru_a.clone()),
                     _ => (fill(pick(rng, en_q), &[("{n}", n)]), en_a.clone()),
                 };
+                let prefix = if op.synthetic { "synth" } else { "field" };
                 drafts.push(Draft {
-                    kind: format!("field:{}", field.to_lowercase().replace(' ', "_")),
+                    kind: format!("{prefix}:{}", field.to_lowercase().replace(' ', "_")),
                     lang,
                     entity: op.name.clone(),
                     query_en: query_en.clone(),
@@ -595,5 +667,24 @@ mod tests {
         assert_eq!(is_eval("Amiya", 20), is_eval("Amiya", 20));
         let n = (0..1000).filter(|i| is_eval(&format!("entity {i}"), 20)).count();
         assert!((25..80).contains(&n), "{n} of 1000 in eval");
+    }
+
+    #[test]
+    fn synthetic_operator_gets_new_name_and_borrowed_values() {
+        let cfg = ChunkConfig::default();
+        let ops: Vec<Operator> = [("Amiya", "Cautus/Chimera"), ("Texas", "Lupo")]
+            .iter()
+            .map(|(n, r)| parse_operator(&op_doc(n, r), &cfg).unwrap())
+            .collect();
+        let mut rng = Rng::new(3);
+        for _ in 0..20 {
+            let f = synthetic_operator(&ops[0], &ops, &mut rng);
+            assert!(f.synthetic && f.name != "Amiya");
+            assert!(!f.chunk.contains("Amiya"), "{}", f.chunk);
+            assert!(f.chunk.contains(&format!("[Code Name] {}", f.name)));
+            let race = &f.fields.iter().find(|(k, _)| k == "Race").unwrap().1;
+            assert!(f.chunk.contains(&format!("[Race] {race}")));
+            assert!(race == "Cautus/Chimera" || race == "Lupo");
+        }
     }
 }

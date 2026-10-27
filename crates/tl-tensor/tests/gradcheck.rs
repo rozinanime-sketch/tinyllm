@@ -146,6 +146,49 @@ fn embedding_with_repeated_ids() {
 }
 
 #[test]
+fn scatter_cols_with_repeated_ids() {
+    // B=2, T=3, S=4, V=5; в первой строке токен 1 встречается дважды
+    check("scatter_cols", &[&[2, 3, 4]], false, |x| x[0].scatter_cols(&[1, 3, 1, 0, 4, 2, 2, 0], 5));
+}
+
+#[test]
+fn pointer_mix_gradients() {
+    // copy должен быть положительным (это вероятности), поэтому берём модуль
+    check("pointer_mix", &[&[2, 3, 5], &[2, 3, 1], &[2, 3, 5]], false, |x| {
+        x[0].pointer_mix(&x[1], &x[2].mul(&x[2]).add_scalar(0.1), 1e-6)
+    });
+}
+
+#[test]
+fn pointer_mix_equals_primitives() {
+    let mut rng = Rng::new(3);
+    let z = Tensor::randn(&[2, 3, 5], 1.0, &mut rng);
+    let s = Tensor::randn(&[2, 3, 1], 1.0, &mut rng);
+    let c = Tensor::randn(&[2, 3, 5], 1.0, &mut rng).mul_scalar(0.0).add_scalar(0.2);
+    let g = s.neg().exp().add_scalar(1.0).powf(-1.0);
+    let want = (&(&g * &z.softmax()) + &(&g.neg().add_scalar(1.0) * &c)).add_scalar(1e-6).log().to_vec();
+    let got = z.pointer_mix(&s, &c, 1e-6).to_vec();
+    for (w, g) in want.iter().zip(&got) {
+        assert!((w - g).abs() < 1e-5, "{w} vs {g}");
+    }
+}
+
+#[test]
+fn scatter_cols_equals_onehot_matmul() {
+    let a = Tensor::randn(&[2, 3, 4], 1.0, &mut Rng::new(1));
+    let ids = [1, 3, 1, 0, 4, 2, 2, 0];
+    let mut onehot = vec![0.0; 2 * 4 * 5];
+    for (p, &id) in ids.iter().enumerate() {
+        onehot[p * 5 + id] = 1.0;
+    }
+    let want = a.matmul(&Tensor::from_vec(onehot, &[2, 4, 5])).to_vec();
+    let got = a.scatter_cols(&ids, 5).to_vec();
+    for (w, g) in want.iter().zip(&got) {
+        assert!((w - g).abs() < 1e-6, "{w} vs {g}");
+    }
+}
+
+#[test]
 fn layer_norm_from_primitives() {
     // LayerNorm собирается из готовых операций: (x - mean) / sqrt(var + eps) * g + b
     check("layernorm", &[&[3, 6], &[6], &[6]], false, |x| {

@@ -7,16 +7,20 @@
 //!        x = x + Attention(RMSNorm(x))          causal, RoPE на q и k
 //!        x = x + SwiGLU(RMSNorm(x))
 //!   → RMSNorm → x · tok_embᵀ                    [B, T, V]  (веса эмбеддингов общие с выходом)
+//!   [→ копирующая голова, если copy_head]       log p [B, T, V]  (см. copy.rs)
 //! ```
 //!
 //! Смещений (bias) нет нигде, позиции кодируются только через RoPE.
 
 mod checkpoint;
+mod copy;
 
 use tl_nn::{Embedding, Linear, Module, RMSNorm, Rope, SwiGLU};
 use tl_tensor::{Rng, Tensor};
 
 pub use checkpoint::CheckpointError;
+pub use copy::CopyHead;
+use copy::CopyCache;
 
 const INIT_STD: f32 = 0.02;
 
@@ -33,6 +37,8 @@ pub struct Config {
     pub max_seq_len: usize,
     pub rope_base: f32,
     pub norm_eps: f32,
+    /// Копирующая голова поверх выхода (см. [`CopyHead`]).
+    pub copy_head: bool,
 }
 
 impl Config {
@@ -47,6 +53,7 @@ impl Config {
             max_seq_len: 64,
             rope_base: 10000.0,
             norm_eps: 1e-5,
+            copy_head: false,
         }
     }
 
@@ -62,6 +69,7 @@ impl Config {
             max_seq_len: 256,
             rope_base: 10000.0,
             norm_eps: 1e-5,
+            copy_head: false,
         }
     }
 
@@ -73,7 +81,8 @@ impl Config {
     pub fn num_params(&self) -> usize {
         let (v, d, f) = (self.vocab_size, self.d_model, self.d_ff);
         let per_block = 4 * d * d + 3 * d * f + 2 * d;
-        v * d + self.n_layers * per_block + d
+        let copy = if self.copy_head { CopyHead::num_params(self) } else { 0 };
+        v * d + self.n_layers * per_block + d + copy
     }
 
     pub fn validate(&self) {
@@ -189,6 +198,7 @@ impl LayerCache {
 /// KV-кэш всей модели: генерация нового токена не пересчитывает весь контекст.
 pub struct KvCache {
     layers: Vec<LayerCache>,
+    copy: CopyCache,
 }
 
 impl KvCache {
@@ -200,7 +210,7 @@ impl KvCache {
             v: vec![Vec::new(); cfg.n_heads],
             len: 0,
         };
-        KvCache { layers: (0..cfg.n_layers).map(|_| layer()).collect() }
+        KvCache { layers: (0..cfg.n_layers).map(|_| layer()).collect(), copy: CopyCache::default() }
     }
 
     /// Сколько токенов уже в кэше.
@@ -270,6 +280,7 @@ pub struct Model {
     pub tok_emb: Embedding,
     pub blocks: Vec<Block>,
     pub norm: RMSNorm,
+    pub copy: Option<CopyHead>,
     rope: Rope,
 }
 
@@ -287,13 +298,27 @@ impl Model {
                 ffn: SwiGLU::new(cfg.d_model, cfg.d_ff, out_std, rng),
             })
             .collect();
+        let tok_emb = Embedding::new(cfg.vocab_size, cfg.d_model, rng);
+        // голова создаётся последней: веса остальных частей при том же сиде не меняются
+        let copy = cfg.copy_head.then(|| CopyHead::new(&cfg, rng));
         Model {
-            tok_emb: Embedding::new(cfg.vocab_size, cfg.d_model, rng),
+            tok_emb,
             blocks,
             norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
+            copy,
             rope: Rope::new(cfg.head_dim(), cfg.rope_base),
             cfg,
         }
+    }
+
+    /// Добавляет копирующую голову к уже обученной модели (если её ещё нет).
+    /// Затвор сначала почти закрыт, так что поведение модели почти не меняется.
+    pub fn with_copy_head(mut self, rng: &mut Rng) -> Model {
+        if self.copy.is_none() {
+            self.cfg.copy_head = true;
+            self.copy = Some(CopyHead::new(&self.cfg, rng));
+        }
+        self
     }
 
     /// Логиты следующего токена для каждой позиции.
@@ -312,7 +337,12 @@ impl Model {
             x = block.forward(&x, &self.rope, &mask);
         }
         // выход использует ту же матрицу, что и вход: токен, похожий на вектор x, получает высокий логит
-        self.norm.forward(&x).matmul(&self.tok_emb.weight.transpose())
+        let h = self.norm.forward(&x);
+        let logits = h.matmul(&self.tok_emb.weight.transpose());
+        match &self.copy {
+            Some(copy) => copy.forward(&h, &logits, ids, &mask),
+            None => logits,
+        }
     }
 
     /// Средняя кросс-энтропия предсказания `targets` (обычно это `ids`, сдвинутые на один токен).
@@ -350,8 +380,17 @@ impl Model {
             }
             // логиты нужны только для последней позиции: [1, D] · Eᵀ, без транспонирования всей E
             let last = Tensor::from_vec(x.data()[(t - 1) * d..].to_vec(), &[1, d]);
-            let h = self.norm.forward(&last).to_vec();
-            self.tok_emb.weight.data().chunks(d).map(|row| row.iter().zip(&h).map(|(a, b)| a * b).sum()).collect()
+            let h_last = self.norm.forward(&last);
+            let hv = h_last.to_vec();
+            let logits: Vec<f32> =
+                self.tok_emb.weight.data().chunks(d).map(|row| row.iter().zip(&hv).map(|(a, b)| a * b).sum()).collect();
+            match &self.copy {
+                Some(copy) => {
+                    copy.append(&self.norm.forward(&x), ids, &mut cache.copy);
+                    copy.last(&h_last, &logits, &cache.copy)
+                }
+                None => logits,
+            }
         })
     }
 }
@@ -395,6 +434,7 @@ impl Model {
             ps.extend(b.named_parameters(&format!("blocks.{i}")));
         }
         ps.push(("norm.gamma".to_string(), self.norm.gamma.clone()));
+        ps.extend(self.copy.iter().flat_map(|c| c.named_parameters()));
         ps
     }
 }

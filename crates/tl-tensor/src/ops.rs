@@ -419,6 +419,53 @@ impl Tensor {
         drop(data);
         Tensor::from_op(out, vec![ids.len(), d], Op::Embedding(self.clone(), ids.to_vec()))
     }
+
+    /// Смесь «словарь + копирование» одной операцией: self — логиты словаря [.., V],
+    /// `gate` — [.., 1] до сигмоиды, `copy` — вероятности копирования [.., V].
+    /// Результат log(g · softmax(self) + (1 − g) · copy + eps), g = σ(gate).
+    /// По отдельным операциям это пять проходов по [.., V] вперёд и столько же назад.
+    pub fn pointer_mix(&self, gate: &Tensor, copy: &Tensor, eps: f32) -> Tensor {
+        let v = *self.shape().last().expect("pointer_mix needs logits");
+        assert_eq!(copy.shape(), self.shape(), "pointer_mix: copy must have the shape of logits");
+        assert_eq!(gate.numel() * v, self.numel(), "pointer_mix: gate must be [.., 1]");
+        let (z, gs, c) = (self.0.data.borrow(), gate.0.data.borrow(), copy.0.data.borrow());
+        let (z, gs, c): (&[f32], &[f32], &[f32]) = (&z, &gs, &c);
+        let mut out = vec![0.0f32; self.numel()];
+        par_rows(&mut out, v, v, |r, row| {
+            let (zr, cr) = (&z[r * v..(r + 1) * v], &c[r * v..(r + 1) * v]);
+            let g = sigmoid(gs[r]);
+            let max = zr.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = zr.iter().map(|&x| (x - max).exp()).sum();
+            for ((o, &x), &cp) in row.iter_mut().zip(zr).zip(cr) {
+                *o = (g * (x - max).exp() / sum + (1.0 - g) * cp + eps).ln();
+            }
+        });
+        Tensor::from_op(out, self.shape().to_vec(), Op::PointerMix(self.clone(), gate.clone(), copy.clone(), eps))
+    }
+
+    /// Раскладывает веса позиций по токенам: self [B, T, S], `ids` — B·S токенов,
+    /// результат [B, T, V], где out[b, t, ids[b, s]] += self[b, t, s].
+    /// То же, что `self · onehot(ids)`, но за B·T·S операций вместо B·T·S·V.
+    pub fn scatter_cols(&self, ids: &[usize], v: usize) -> Tensor {
+        assert_eq!(self.ndim(), 3, "scatter_cols needs [B, T, S]");
+        let (b, t, s) = (self.shape()[0], self.shape()[1], self.shape()[2]);
+        assert_eq!(ids.len(), b * s, "scatter_cols: {} ids for [{b}, {t}, {s}]", ids.len());
+        assert!(ids.iter().all(|&id| id < v), "scatter_cols: token id out of range for vocab {v}");
+        let data = self.0.data.borrow();
+        let mut out = vec![0.0f32; b * t * v];
+        for bi in 0..b {
+            let cols = &ids[bi * s..(bi + 1) * s];
+            for ti in 0..t {
+                let row = (bi * t + ti) * s;
+                let dst = &mut out[(bi * t + ti) * v..(bi * t + ti + 1) * v];
+                for (&id, &a) in cols.iter().zip(&data[row..row + s]) {
+                    dst[id] += a;
+                }
+            }
+        }
+        drop(data);
+        Tensor::from_op(out, vec![b, t, v], Op::ScatterCols(self.clone(), ids.to_vec()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -584,6 +631,68 @@ impl Tensor {
                         }
                         grow[targets[r]] -= scale;
                     });
+                    a.accum_grad(&ga);
+                }
+            }
+            Op::PointerMix(zt, st, ct, eps) => {
+                let v = *zt.shape().last().unwrap();
+                let rows = st.numel();
+                let (z, gs, c) = (zt.0.data.borrow(), st.0.data.borrow(), ct.0.data.borrow());
+                let (z, gs, c): (&[f32], &[f32], &[f32]) = (&z, &gs, &c);
+                // на строку: dz (V), dcopy (V), dgate (1) — один буфер, чтобы считать параллельно
+                let w = 2 * v + 1;
+                let mut buf = vec![0.0f32; rows * w];
+                par_rows(&mut buf, w, 4 * v, |r, out| {
+                    let (zr, cr, gr) = (&z[r * v..(r + 1) * v], &c[r * v..(r + 1) * v], &g[r * v..(r + 1) * v]);
+                    let gate = sigmoid(gs[r]);
+                    let max = zr.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let sum: f32 = zr.iter().map(|&x| (x - max).exp()).sum();
+                    let (dz, rest) = out.split_at_mut(v);
+                    let (dc, dg) = rest.split_at_mut(v);
+                    // u = dy / p; dP = g·u, dcopy = (1 − g)·u, dgate = g(1 − g)·Σ u·(P − copy)
+                    let (mut dot, mut dgate) = (0.0f32, 0.0f32);
+                    for k in 0..v {
+                        let p_voc = (zr[k] - max).exp() / sum;
+                        let u = gr[k] / (gate * p_voc + (1.0 - gate) * cr[k] + eps);
+                        dz[k] = p_voc; // пока храним P, ниже превратим в dz
+                        dc[k] = (1.0 - gate) * u;
+                        dot += gate * u * p_voc;
+                        dgate += u * (p_voc - cr[k]);
+                    }
+                    // softmax: dz = P ⊙ (dP − Σ dP⊙P)
+                    for k in 0..v {
+                        let u = gr[k] / (gate * dz[k] + (1.0 - gate) * cr[k] + eps);
+                        dz[k] *= gate * u - dot;
+                    }
+                    dg[0] = gate * (1.0 - gate) * dgate;
+                });
+                let pick = |from: usize, len: usize| -> Vec<f32> {
+                    buf.chunks(w).flat_map(|row| row[from..from + len].iter().copied()).collect()
+                };
+                if zt.requires_grad() {
+                    zt.accum_grad(&pick(0, v));
+                }
+                if ct.requires_grad() {
+                    ct.accum_grad(&pick(v, v));
+                }
+                if st.requires_grad() {
+                    st.accum_grad(&pick(2 * v, 1));
+                }
+            }
+            Op::ScatterCols(a, ids) => {
+                if a.requires_grad() {
+                    let (b, t, s) = (a.shape()[0], a.shape()[1], a.shape()[2]);
+                    let v = g.len() / (b * t);
+                    let mut ga = vec![0.0f32; a.numel()];
+                    for bi in 0..b {
+                        let cols = &ids[bi * s..(bi + 1) * s];
+                        for ti in 0..t {
+                            let (row, grow) = ((bi * t + ti) * s, &g[(bi * t + ti) * v..(bi * t + ti + 1) * v]);
+                            for (k, &id) in cols.iter().enumerate() {
+                                ga[row + k] = grow[id];
+                            }
+                        }
+                    }
                     a.accum_grad(&ga);
                 }
             }

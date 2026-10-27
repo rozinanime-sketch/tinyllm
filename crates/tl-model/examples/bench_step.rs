@@ -1,5 +1,5 @@
 //! Сколько времени занимает один шаг обучения (forward + backward + AdamW).
-//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small] [batch] [seq]
+//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small] [batch] [seq] [copy]
 
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ fn main() {
     };
     let batch: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
     let seq: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(cfg.max_seq_len);
+    let cfg = Config { max_seq_len: cfg.max_seq_len.max(seq), copy_head: args.get(3).is_some_and(|a| a == "copy"), ..cfg };
 
     let mut rng = Rng::new(0);
     let model = Model::new(cfg.clone(), &mut rng);

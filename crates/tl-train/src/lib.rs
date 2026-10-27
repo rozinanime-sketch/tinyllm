@@ -5,7 +5,7 @@ pub mod sample;
 pub mod sft;
 pub mod trainer;
 
-pub use data::{prepare, Batch, Batches, TokenData, Windows};
+pub use data::{prepare, Batch, Batches, CopyTask, Mix, TokenData, Windows};
 pub use sample::{generate, Sampler};
 pub use sft::{eval_qa, load_jsonl, QaMetrics, SftData, SftExample};
 pub use trainer::{train, TrainConfig};
