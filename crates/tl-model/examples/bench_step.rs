@@ -9,6 +9,10 @@ use tl_model::{Config, Model};
 use tl_nn::{AdamW, AdamWConfig, Module};
 use tl_tensor::Rng;
 
+fn on_gpu_early(args: &[String]) -> bool {
+    args.iter().any(|a| a == "gpu")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = match args.first().map(String::as_str) {
@@ -40,6 +44,13 @@ fn main() {
     let steps: usize = std::env::var("TL_BENCH_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
     // первый шаг — прогрев (видеокарта поднимает частоту, пул буферов заполняется)
     let loss = model.loss(&ids, &targets, batch);
+    if on_gpu_early(&args) && std::env::var("TL_GRAPH_MEMORY").is_ok() {
+        let all: u64 = tl_tensor::graph_memory(&loss).iter().map(|x| x.1).sum();
+        println!("graph before backward: {} MB", all >> 20);
+        for (op, bytes, n) in tl_tensor::graph_memory(&loss).into_iter().take(14) {
+            println!("  {op:<16} {:>6} MB {:>5.1}%  {n} tensors", bytes >> 20, 100.0 * bytes as f64 / all as f64);
+        }
+    }
     loss.backward();
     opt.step();
     opt.zero_grad();
@@ -82,6 +93,8 @@ fn main() {
     let (fwd, total) = (fwd / steps as f64, total / steps as f64);
     println!("forward {fwd:.2}s, full step {total:.2}s, {:.0} tokens/s", tokens as f64 / steps as f64 / total);
     if on_gpu {
+        let (all, pooled, peak) = tl_tensor::gpu::memory();
+        println!("GPU memory: {} MB allocated, {} MB of it idle in the pool, peak in use {} MB", all >> 20, pooled >> 20, peak >> 20);
         let st = tl_tensor::gpu::stats();
         let per = |x: f64| x / steps as f64;
         let wall = total;

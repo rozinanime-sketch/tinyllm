@@ -91,6 +91,14 @@ fn device_allocations() -> u64 {
     })
 }
 
+/// (выделено у драйвера, из них лежит в пуле без дела, пик занятого) байт видеопамяти.
+pub fn memory() -> (u64, u64, u64) {
+    DEVICE.with(|d| match d.borrow().as_ref() {
+        Some(Ok(dev)) => (dev.gpu.allocated_bytes(), dev.gpu.pooled_bytes(), dev.gpu.peak_bytes()),
+        _ => (0, 0, 0),
+    })
+}
+
 /// Счётчики с начала программы (или с [`reset_stats`]).
 pub fn stats() -> Stats {
     Stats { allocations: device_allocations() - ALLOC_BASE.with(|c| c.get()), ..STATS.with(|c| c.get()) }
@@ -159,7 +167,27 @@ fn record(f: impl FnOnce(&mut Batch<'static>)) {
 
 /// Буфер из `n` чисел. Не хватает видеопамяти — отправляем пакет (его команды держат
 /// буферы пула), отдаём простаивающий пул драйверу и пробуем ещё раз.
+/// Какую долю видеопамяти можно занять (с буферами пула). Ближе к краю драйвер NVIDIA
+/// не отказывает, а молча кладёт буферы в оперативную память: видеокарта загружена на 100%,
+/// а работа идёт в десятки раз медленнее (medium с батчем 8 стоял на одном шаге 10 минут).
+const VRAM_BUDGET: f64 = 0.85;
+
 pub(crate) fn alloc(n: usize) -> Rc<Buffer> {
+    let over = with(|dev| {
+        let budget = (dev.gpu.vram_bytes() as f64 * VRAM_BUDGET) as u64;
+        (dev.gpu.allocated_bytes() + 4 * n as u64 > budget).then_some(budget.saturating_sub(4 * n as u64))
+    });
+    if let Some(target) = over {
+        // свободные буферы пула отдаём драйверу; пакет сначала отправляем: его команды их держат
+        flush();
+        with(|dev| {
+            let before = dev.gpu.allocated_bytes();
+            dev.gpu.release_to(target);
+            if std::env::var("TL_GPU_DEBUG").is_ok_and(|v| v == "budget") {
+                eprintln!("gpu budget: {} -> {} MB (target {} MB, need {} MB)", before >> 20, dev.gpu.allocated_bytes() >> 20, target >> 20, (4 * n) >> 20);
+            }
+        });
+    }
     if let Ok(b) = with(|dev| dev.gpu.try_alloc(n)) {
         return Rc::new(b);
     }

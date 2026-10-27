@@ -24,6 +24,32 @@ thread_local! {
 /// Выполняет `f`, не строя граф вычислений: результаты операций не требуют градиента
 /// и не держат ссылок на входы. Для генерации и оценки — быстрее и экономнее по памяти.
 /// Идёт ли сейчас вычисление внутри [`no_grad`].
+/// Память графа вычислений под `root` на видеокарте по типам операций, породивших тензоры:
+/// (операция, байт, тензоров), больше — первыми. Буфер, общий у нескольких тензоров
+/// (reshape), считается один раз. Для поиска, что держит видеопамять до обратного прохода.
+pub fn graph_memory(root: &Tensor) -> Vec<(&'static str, u64, usize)> {
+    let mut seen_t = std::collections::HashSet::new();
+    let mut seen_b = std::collections::HashSet::new();
+    let mut by: std::collections::HashMap<&'static str, (u64, usize)> = std::collections::HashMap::new();
+    let mut stack = vec![root.clone()];
+    while let Some(t) = stack.pop() {
+        if !seen_t.insert(t.0.id) {
+            continue;
+        }
+        if let Some(b) = t.0.gpu.borrow().as_ref() {
+            if seen_b.insert(std::rc::Rc::as_ptr(b) as usize) {
+                let e = by.entry(t.0.op.name()).or_default();
+                e.0 += (b.len() * 4) as u64;
+                e.1 += 1;
+            }
+        }
+        stack.extend(t.0.op.parents().into_iter().cloned());
+    }
+    let mut v: Vec<_> = by.into_iter().map(|(k, (b, n))| (k, b, n)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
+}
+
 pub(crate) fn grad_disabled() -> bool {
     NO_GRAD.with(|c| c.get())
 }
@@ -462,7 +488,8 @@ impl Tensor {
             *self.0.grad.borrow_mut() = Some(vec![1.0]);
         }
         let profile = crate::profile::enabled();
-        for t in order.iter().rev() {
+        // узлы от корня к листьям: потребители тензора всегда раньше него самого
+        while let Some(t) = order.pop() {
             if profile {
                 let t0 = std::time::Instant::now();
                 t.backward_step();
@@ -470,10 +497,17 @@ impl Tensor {
             } else {
                 t.backward_step();
             }
-            // градиент промежуточного узла уже передан входам и больше не нужен:
-            // без этого градиенты всех активаций жили бы до конца шага (вдвое больше памяти)
             if !matches!(t.0.op, Op::Leaf) {
+                // градиент промежуточного узла уже передан входам и больше не нужен:
+                // без этого градиенты всех активаций жили бы до конца шага (вдвое больше памяти)
                 t.zero_grad();
+                // и его значения тоже: их читали только обратные шаги потребителей и его
+                // собственный, все уже сделаны. Иначе список узлов держал бы в видеопамяти
+                // все активации до конца прохода (у medium пик шага 3.5 ГБ). Корень (loss)
+                // оставляем: его читают после backward
+                if t.is_gpu() && t.0.id != self.0.id {
+                    *t.0.gpu.borrow_mut() = None;
+                }
             }
         }
     }

@@ -68,6 +68,12 @@ struct Ctx {
     busy: Cell<bool>,
     /// Сколько раз пул не нашёл буфер и память выделялась заново (vkAllocateMemory).
     allocations: Cell<u64>,
+    /// Байт видеопамяти, выделенных и ещё не отданных драйверу (промежуточные буферы
+    /// в памяти процессора не считаются).
+    allocated: Cell<u64>,
+    /// Байт в буферах, которые сейчас кому-то отданы (не в пуле), и наибольшее их число.
+    in_use: Cell<u64>,
+    peak_in_use: Cell<u64>,
     /// Делить ли длинное k в градиентах весов (split-K); `TL_SPLITK=0` — выключить, для сравнения.
     split_k: bool,
     /// Умножать в fp16, где это быстрее (см. [`Gpu::set_fp16`]).
@@ -89,15 +95,26 @@ struct Raw {
     buf: vk::Buffer,
     mem: vk::DeviceMemory,
     ptr: *mut c_void,
+    bytes: u64,
 }
 
 impl Ctx {
     /// Буфер из пула или новый.
     fn take(&self, bytes: u64, kind: Kind) -> Result<Raw, String> {
+        let raw = self.take_raw(bytes, kind)?;
+        self.in_use.set(self.in_use.get() + bytes);
+        self.peak_in_use.set(self.peak_in_use.get().max(self.in_use.get()));
+        Ok(raw)
+    }
+
+    fn take_raw(&self, bytes: u64, kind: Kind) -> Result<Raw, String> {
         if let Some(raw) = self.pool.borrow_mut().get_mut(&(bytes, kind)).and_then(Vec::pop) {
             return Ok(raw);
         }
         self.allocations.set(self.allocations.get() + 1);
+        if kind == Kind::Device {
+            self.allocated.set(self.allocated.get() + bytes);
+        }
         if std::env::var("TL_GPU_DEBUG").is_ok_and(|v| v == "alloc") {
             let what = match kind {
                 Kind::Device => "device",
@@ -119,14 +136,19 @@ impl Ctx {
         if kind != Kind::Device {
             ok(unsafe { vk::vkMapMemory(self.device, mem, 0, u64::MAX, 0, &mut ptr) }, "vkMapMemory");
         }
-        Ok(Raw { buf, mem, ptr })
+        Ok(Raw { buf, mem, ptr, bytes })
     }
 
     fn give(&self, bytes: u64, kind: Kind, raw: Raw) {
+        self.in_use.set(self.in_use.get().saturating_sub(bytes));
         self.pool.borrow_mut().entry((bytes, kind)).or_default().push(raw);
     }
 
     fn free(&self, raw: Raw) {
+        // у буферов видеопамяти нет отображённого указателя
+        if raw.ptr.is_null() {
+            self.allocated.set(self.allocated.get().saturating_sub(raw.bytes));
+        }
         unsafe {
             if !raw.ptr.is_null() {
                 vk::vkUnmapMemory(self.device, raw.mem);
@@ -293,7 +315,7 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        let raw = Raw { buf: self.buf, mem: self.mem, ptr: null_mut() };
+        let raw = Raw { buf: self.buf, mem: self.mem, ptr: null_mut(), bytes: Buffer::bytes(self.len) };
         self.ctx.give(Buffer::bytes(self.len), Kind::Device, raw);
     }
 }
@@ -678,6 +700,9 @@ impl Gpu {
                 timestamp_ns: p.limits.timestamp_period() as f64,
                 pool: RefCell::new(HashMap::new()),
                 allocations: Cell::new(0),
+                allocated: Cell::new(0),
+                in_use: Cell::new(0),
+                peak_in_use: Cell::new(0),
                 split_k: std::env::var("TL_SPLITK").map_or(true, |v| v != "0"),
                 fp16: Cell::new(false),
                 profile: (std::env::var("TL_GPU_PROFILE").is_ok_and(|v| v != "0") && queries.is_some())
@@ -761,6 +786,47 @@ impl Gpu {
         if let Some(p) = &self.ctx.profile {
             p.borrow_mut().clear();
         }
+    }
+
+    /// Размер видеопамяти (самая большая куча DEVICE_LOCAL), байт.
+    pub fn vram_bytes(&self) -> u64 {
+        let m = &self.ctx.mem;
+        (0..m.memoryHeapCount as usize).filter(|&i| m.memoryHeaps[i].flags & 1 != 0).map(|i| m.memoryHeaps[i].size).max().unwrap_or(0)
+    }
+
+    /// Освобождает простаивающие в пуле буферы, самые большие первыми, пока выделенного
+    /// у драйвера не станет не больше `target` байт. Не во время записи пакета: его команды
+    /// могут ссылаться на буферы, уже вернувшиеся в пул.
+    pub fn release_to(&self, target: u64) {
+        assert!(!self.ctx.busy.get(), "release_to() while a batch is being recorded");
+        let mut pool = self.ctx.pool.borrow_mut();
+        let mut keys: Vec<(u64, Kind)> = pool.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| *k).collect();
+        keys.sort_by_key(|k| std::cmp::Reverse(k.0));
+        for key in keys {
+            while self.ctx.allocated.get() > target {
+                let Some(raw) = pool.get_mut(&key).and_then(Vec::pop) else { break };
+                self.ctx.free(raw);
+            }
+        }
+    }
+
+    /// Сколько байт видеопамяти выделено у драйвера сейчас (живые буферы и лежащие в пуле).
+    pub fn allocated_bytes(&self) -> u64 {
+        self.ctx.allocated.get()
+    }
+
+    /// Наибольшее число байт, отданных буферам одновременно (с последнего [`Gpu::reset_peak`]).
+    pub fn peak_bytes(&self) -> u64 {
+        self.ctx.peak_in_use.get()
+    }
+
+    pub fn reset_peak(&self) {
+        self.ctx.peak_in_use.set(self.ctx.in_use.get());
+    }
+
+    /// Сколько байт лежит в пуле без дела.
+    pub fn pooled_bytes(&self) -> u64 {
+        self.ctx.pool.borrow().values().flatten().map(|r| r.bytes).sum()
     }
 
     /// Сколько раз память выделялась заново (пул не нашёл готового буфера).

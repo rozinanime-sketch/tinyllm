@@ -22,4 +22,4 @@ pub use gemm::{gemm, num_threads};
 pub use profile::profile_report;
 pub use rng::Rng;
 pub use shape::{broadcast_shape, numel};
-pub use tensor::{no_grad, Tensor};
+pub use tensor::{graph_memory, no_grad, Tensor};
