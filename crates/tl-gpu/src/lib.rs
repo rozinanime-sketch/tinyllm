@@ -740,7 +740,7 @@ impl Gpu {
         self.gemm_f16.is_some()
     }
 
-    /// Умножать матрицы в fp16, где это быстрее (k ≥ 256, размеры кратны 4). Числа в памяти
+    /// Умножать матрицы в fp16, где это быстрее (k ≥ 64, размеры кратны 4). Числа в памяти
     /// остаются fp32; маленькие (< 6e-5) теряют точность, поэтому при обучении градиенты
     /// нужно масштабировать (loss scaling). Возвращает, включено ли.
     pub fn set_fp16(&self, on: bool) -> bool {
@@ -1090,8 +1090,8 @@ impl Batch<'_> {
         assert!(a.len() >= batch * m * k && b.len() >= batch * k * n && c.len() >= batch * m * n, "gemm: buffers too small");
         let tile = match tile {
             Tile::Auto => match auto_tile(batch, m, k, n) {
-                // у короткого k (внимание, k = 64) fp16 не быстрее
-                Tile::T128V4 if self.gpu.ctx.fp16.get() && k >= 256 => Tile::T128H,
+                // совсем короткое k — fp32 (при k = 64 у внимания fp16 уже на 3% быстрее)
+                Tile::T128V4 if self.gpu.ctx.fp16.get() && k >= 64 => Tile::T128H,
                 t => t,
             },
             t => t,
