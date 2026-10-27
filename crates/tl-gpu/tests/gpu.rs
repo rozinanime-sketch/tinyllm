@@ -90,3 +90,25 @@ fn batched_gemm_and_chained_dispatches() {
     let doubled: Vec<f32> = want.iter().map(|x| 2.0 * x).collect();
     assert!(max_diff(&gc2.download(), &doubled) < 2e-4);
 }
+
+/// Градиент весов aᵀ·b с длинным k идёт через split-K: куски k считаются отдельно и складываются.
+#[test]
+fn split_k_weight_gradients_match_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let mut rng = Rng::new(11);
+    for &(m, k, n) in &[(256, 4096, 256), (256, 4096, 704), (512, 2048, 512), (100, 3000, 60)] {
+        for accumulate in [false, true] {
+            let a = random(k * m, &mut rng);
+            let b = random(k * n, &mut rng);
+            let c0 = random(m * n, &mut rng);
+            let mut want = if accumulate { c0.clone() } else { vec![0.0; m * n] };
+            tl_tensor::gemm(&a, true, &b, false, &mut want, m, k, n);
+            let (ga, gb, gc) = (gpu.upload(&a), gpu.upload(&b), gpu.upload(&c0));
+            let mut batch = gpu.batch();
+            batch.gemm(&ga, true, &gb, false, &gc, m, k, n, accumulate);
+            batch.submit();
+            let d = max_diff(&gc.download(), &want);
+            assert!(d < 1e-4 * (k as f32).sqrt(), "{m}×{k}×{n} acc={accumulate}: diff {d}");
+        }
+    }
+}

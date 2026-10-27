@@ -70,7 +70,7 @@ fn unary_ops_and_grads() {
 fn binary_ops_with_broadcasting() {
     let Some(gpu) = gpu() else { return };
     let mut rng = Rng::new(2);
-    let shapes: [(&[usize], &[usize]); 7] = [
+    let shapes: [(&[usize], &[usize]); 10] = [
         (&[2, 3, 4], &[2, 3, 4]),
         (&[2, 3, 4], &[4]),       // gamma
         (&[2, 3, 1], &[2, 3, 4]), // inv_rms
@@ -78,6 +78,10 @@ fn binary_ops_with_broadcasting() {
         (&[2, 2, 4, 4], &[4, 4]), // маска внимания
         (&[1], &[5]),
         (&[2, 1, 4], &[3, 1]),    // растянуты оба
+        // сумма по многим строкам — ядро binary_grad_red (больше 256 строк — несколько проходов группы)
+        (&[300, 8], &[8]),
+        (&[4, 70, 1], &[4, 70, 6]),
+        (&[3, 1, 5], &[3, 90, 5]),
     ];
     let ops: [BinaryCase; 4] =
         [(Binary::Add, |a, b| a + b), (Binary::Sub, |a, b| a - b), (Binary::Mul, |a, b| a * b), (Binary::Div, |a, b| a / b)];

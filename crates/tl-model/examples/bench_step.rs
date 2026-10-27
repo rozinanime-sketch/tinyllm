@@ -44,6 +44,10 @@ fn main() {
     let mut fwd = 0.0;
     let mut total = 0.0;
     let mut tokens = 0;
+    let on_gpu = args.iter().any(|a| a == "gpu");
+    if on_gpu {
+        tl_tensor::gpu::reset_stats();
+    }
     for _ in 0..steps {
         let t = if vary { seq - rng.gen_range(seq / 5 + 1) } else { seq };
         let (ids, targets) = (&ids[..batch * t], &targets[..batch * t]);
@@ -71,6 +75,34 @@ fn main() {
     }
     let (fwd, total) = (fwd / steps as f64, total / steps as f64);
     println!("forward {fwd:.2}s, full step {total:.2}s, {:.0} tokens/s", tokens as f64 / steps as f64 / total);
+    if on_gpu {
+        let st = tl_tensor::gpu::stats();
+        let per = |x: f64| x / steps as f64;
+        let wall = total;
+        println!(
+            "per step: GPU busy {:.0} ms ({:.0}% of the step), CPU waits {:.0} ms, CPU records/prepares {:.0} ms",
+            1e3 * per(st.gpu_secs),
+            100.0 * per(st.gpu_secs) / wall,
+            1e3 * per(st.wait_secs),
+            1e3 * (wall - per(st.wait_secs))
+        );
+        println!(
+            "per step: {:.1} submits, {:.0} kernel launches, {:.1} downloads, {:.1} new GPU allocations",
+            per(st.submits as f64),
+            per(st.dispatches as f64),
+            per(st.downloads as f64),
+            per(st.allocations as f64)
+        );
+    }
+    let kernels = tl_tensor::gpu::kernel_profile();
+    if !kernels.is_empty() {
+        let all: f64 = kernels.iter().map(|k| k.1).sum();
+        println!("GPU time by kernel (per step):");
+        for (name, secs, n) in kernels {
+            let ms = 1e3 * secs / steps as f64;
+            println!("  {name:<20} {ms:>7.1} ms {:>5.1}%  {:>5} launches", 100.0 * secs / all, n / steps as u64);
+        }
+    }
     if std::env::var("TL_PROFILE").is_ok() {
         print!("{}", tl_tensor::profile_report());
     }

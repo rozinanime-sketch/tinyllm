@@ -23,7 +23,7 @@ mod vk;
 pub use ops::{embedding_index, scatter_index, AdamW, Binary, ScatterIndex, Side, Unary, IGNORE};
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, CStr};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -31,6 +31,8 @@ use std::rc::Rc;
 const ENTRY: &CStr = c"main";
 /// Сколько запусков ядер помещается в один пакет (по набору дескрипторов на запуск).
 const MAX_DISPATCHES: u32 = 4096;
+/// Сколько рабочих групп умножения нужно, чтобы занять видеокарту (у GTX 1650 14 мультипроцессоров).
+const SPLIT_K_GROUPS: usize = 48;
 const MAX_BINDINGS: u32 = 8;
 
 fn check(r: vk::Result, what: &str) -> Result<(), String> {
@@ -64,6 +66,12 @@ struct Ctx {
     /// Записывается пакет. Буферы из пула в это время могут быть заняты его командами,
     /// поэтому отдельные копирования (`write`, `download`) запрещены до отправки.
     busy: Cell<bool>,
+    /// Сколько раз пул не нашёл буфер и память выделялась заново (vkAllocateMemory).
+    allocations: Cell<u64>,
+    /// Делить ли длинное k в градиентах весов (split-K); `TL_SPLITK=0` — выключить, для сравнения.
+    split_k: bool,
+    /// С `TL_GPU_PROFILE=1` — время видеокарты по ядрам: имя -> (секунды, запуски).
+    profile: Option<RefCell<BTreeMap<&'static str, (f64, u64)>>>,
 }
 
 /// Вид буфера в пуле.
@@ -87,6 +95,7 @@ impl Ctx {
         if let Some(raw) = self.pool.borrow_mut().get_mut(&(bytes, kind)).and_then(Vec::pop) {
             return Ok(raw);
         }
+        self.allocations.set(self.allocations.get() + 1);
         let transfer = vk::BUFFER_USAGE_TRANSFER_SRC_BIT | vk::BUFFER_USAGE_TRANSFER_DST_BIT;
         let host = vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let local = vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -318,10 +327,12 @@ pub struct Kernel {
     pipeline: vk::Pipeline,
     bindings: u32,
     push: u32,
+    /// Имя для профиля (`TL_GPU_PROFILE`).
+    name: &'static str,
 }
 
 impl Kernel {
-    fn new(ctx: &Rc<Ctx>, spirv: &[u8], bindings: u32, push: u32) -> Result<Kernel, String> {
+    fn new(ctx: &Rc<Ctx>, spirv: &[u8], bindings: u32, push: u32, name: &'static str) -> Result<Kernel, String> {
         assert!(spirv.len().is_multiple_of(4) && bindings <= MAX_BINDINGS);
         // SPIR-V — массив u32; include_bytes! не гарантирует выравнивание, поэтому копия
         let code: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
@@ -388,7 +399,7 @@ impl Kernel {
             };
             let mut pipeline = 0;
             check(vk::vkCreateComputePipelines(d, 0, 1, &info, null(), &mut pipeline), "vkCreateComputePipelines")?;
-            Ok(Kernel { ctx: ctx.clone(), module, set_layout, layout, pipeline, bindings, push })
+            Ok(Kernel { ctx: ctx.clone(), module, set_layout, layout, pipeline, bindings, push, name })
         }
     }
 }
@@ -415,7 +426,7 @@ macro_rules! kernels {
         impl Kernels {
             fn new(ctx: &Rc<Ctx>) -> Result<Kernels, String> {
                 Ok(Kernels {
-                    $($name: Kernel::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/", $file, ".spv")), $bindings, $push)?,)*
+                    $($name: Kernel::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/", $file, ".spv")), $bindings, $push, stringify!($name))?,)*
                 })
             }
         }
@@ -431,6 +442,8 @@ kernels! {
     unary_grad: "unary_grad", 4, 4;
     binary: "binary", 3, 14;
     binary_grad: "binary_grad", 4, 15;
+    binary_grad_red: "binary_grad_red", 4, 15;
+    sum_slices: "sum_slices", 2, 3;
     permute: "permute", 2, 10;
     expand_rows: "expand_rows", 2, 3;
     sum_rows: "sum_rows", 2, 4;
@@ -605,7 +618,8 @@ impl Gpu {
                     pNext: null(),
                     flags: 0,
                     queryType: vk::QUERY_TYPE_TIMESTAMP,
-                    queryCount: 2,
+                    // 0 и 1 — начало и конец пакета, дальше — конец каждого запуска (профиль)
+                    queryCount: 2 + MAX_DISPATCHES,
                     pipelineStatistics: 0,
                 };
                 let mut q = 0;
@@ -627,6 +641,10 @@ impl Gpu {
                 queries,
                 timestamp_ns: p.limits.timestamp_period() as f64,
                 pool: RefCell::new(HashMap::new()),
+                allocations: Cell::new(0),
+                split_k: std::env::var("TL_SPLITK").map_or(true, |v| v != "0"),
+                profile: (std::env::var("TL_GPU_PROFILE").is_ok_and(|v| v != "0") && queries.is_some())
+                    .then(|| RefCell::new(BTreeMap::new())),
                 busy: Cell::new(false),
             });
             let kernels = Kernels::new(&ctx)?;
@@ -671,7 +689,27 @@ impl Gpu {
 
     /// Ядро из своего SPIR-V: `bindings` буферов (binding 0…), `push` слов u32 параметров.
     pub fn kernel(&self, spirv: &[u8], bindings: u32, push: u32) -> Result<Kernel, String> {
-        Kernel::new(&self.ctx, spirv, bindings, push)
+        Kernel::new(&self.ctx, spirv, bindings, push, "custom")
+    }
+
+    /// Время видеокарты по ядрам с `TL_GPU_PROFILE=1`: (имя, секунды, запуски), дольше — первыми.
+    /// Без переменной — пусто.
+    pub fn kernel_profile(&self) -> Vec<(&'static str, f64, u64)> {
+        let Some(p) = &self.ctx.profile else { return Vec::new() };
+        let mut v: Vec<_> = p.borrow().iter().map(|(&k, &(s, n))| (k, s, n)).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v
+    }
+
+    pub fn reset_kernel_profile(&self) {
+        if let Some(p) = &self.ctx.profile {
+            p.borrow_mut().clear();
+        }
+    }
+
+    /// Сколько раз память выделялась заново (пул не нашёл готового буфера).
+    pub fn allocations(&self) -> u64 {
+        self.ctx.allocations.get()
     }
 
     /// Освобождает память буферов, лежащих в пуле без дела. Не во время записи пакета:
@@ -692,11 +730,11 @@ impl Gpu {
         ctx.begin(cb);
         if let Some(q) = ctx.queries {
             unsafe {
-                vk::vkCmdResetQueryPool(cb, q, 0, 2);
+                vk::vkCmdResetQueryPool(cb, q, 0, 2 + MAX_DISPATCHES);
                 vk::vkCmdWriteTimestamp(cb, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
             }
         }
-        Batch { gpu: self, dispatches: 0, commands: 0, staged: Vec::new() }
+        Batch { gpu: self, dispatches: 0, commands: 0, staged: Vec::new(), names: Vec::new(), temps: Vec::new() }
     }
 }
 
@@ -724,6 +762,10 @@ pub struct Batch<'a> {
     commands: u32,
     /// Промежуточные буферы загрузок: вернутся в пул после выполнения пакета.
     staged: Vec<(u64, Raw)>,
+    /// Ядра по порядку запуска (только при профилировании).
+    names: Vec<&'static str>,
+    /// Временные буферы самого пакета (частичные произведения split-K): живут до его конца.
+    temps: Vec<Buffer>,
 }
 
 impl Batch<'_> {
@@ -781,6 +823,11 @@ impl Batch<'_> {
                 vk::vkCmdPushConstants(cb, k.layout, vk::SHADER_STAGE_COMPUTE_BIT, 0, bytes, push.as_ptr() as *const c_void);
             }
             vk::vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
+            if let (Some(_), Some(q)) = (&ctx.profile, ctx.queries) {
+                // барьеры между запусками: метка после запуска — конец именно его работы
+                vk::vkCmdWriteTimestamp(cb, vk::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, 2 + self.dispatches);
+                self.names.push(k.name);
+            }
         }
         self.dispatches += 1;
     }
@@ -847,7 +894,32 @@ impl Batch<'_> {
         n: usize,
         accumulate: bool,
     ) {
+        if let Some(slices) = self.split_k(batch, m, k, n, a_trans, b_trans) {
+            // aᵀ·b, обе хранятся по k: куски по k лежат подряд — это пачка из `slices` умножений
+            // с k/slices, а их результаты складываются. Иначе у градиента весов [256 × 4096]·[4096 × 256]
+            // всего 4–16 рабочих групп на 14 мультипроцессоров
+            if let Ok(t) = self.gpu.try_alloc(slices * m * n) {
+                self.gemm_tiled(a, true, b, false, &t, slices, m, k / slices, n, false, Tile::Auto);
+                let push = [(m * n) as u32, slices as u32, accumulate as u32];
+                self.run(&self.gpu.kernels.sum_slices, &[&t, c], &push, ops::flat_groups(m * n));
+                self.temps.push(t);
+                return;
+            }
+        }
         self.gemm_tiled(a, a_trans, b, b_trans, c, batch, m, k, n, accumulate, Tile::Auto);
+    }
+
+    /// На сколько частей делить k, если умножению не хватает рабочих групп; `None` — не делить.
+    fn split_k(&self, batch: usize, m: usize, k: usize, n: usize, a_trans: bool, b_trans: bool) -> Option<usize> {
+        if !self.gpu.ctx.split_k || batch != 1 || !a_trans || b_trans || k < 1024 {
+            return None;
+        }
+        let tiles = m.div_ceil(128) * n.div_ceil(128);
+        if tiles >= SPLIT_K_GROUPS {
+            return None;
+        }
+        // частей — сколько нужно до SPLIT_K_GROUPS групп, но кусок k не короче 256
+        (2..=8).rev().find(|&s| k.is_multiple_of(s) && k / s >= 256 && tiles * s <= 2 * SPLIT_K_GROUPS).filter(|&s| s > 1)
     }
 
     /// То же с явным выбором варианта ядра (для замеров).
@@ -904,10 +976,33 @@ impl Batch<'_> {
                 "vkGetQueryPoolResults",
             );
             secs = ts[1].wrapping_sub(ts[0]) as f64 * ctx.timestamp_ns * 1e-9;
+            if let Some(profile) = &ctx.profile {
+                let n = self.names.len();
+                let mut ends = vec![0u64; n];
+                if n > 0 {
+                    ok(
+                        unsafe {
+                            vk::vkGetQueryPoolResults(ctx.device, q, 2, n as u32, 8 * n, ends.as_mut_ptr() as *mut c_void, 8, flags)
+                        },
+                        "vkGetQueryPoolResults",
+                    );
+                }
+                // запуск длится от конца предыдущего (или начала пакета) до своего конца;
+                // копирования между запусками достаются следующему ядру
+                let mut prev = ts[0];
+                let mut p = profile.borrow_mut();
+                for (name, &end) in self.names.iter().zip(&ends) {
+                    let e = p.entry(name).or_default();
+                    e.0 += end.wrapping_sub(prev) as f64 * ctx.timestamp_ns * 1e-9;
+                    e.1 += 1;
+                    prev = end;
+                }
+            }
         }
         for (bytes, raw) in self.staged.drain(..) {
             ctx.give(bytes, Kind::Upload, raw);
         }
+        self.temps.clear();
         secs
     }
 }

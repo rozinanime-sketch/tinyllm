@@ -97,7 +97,11 @@ fn bstrides(src: &[usize], out: &[usize]) -> [u32; 4] {
     st
 }
 
-fn flat_groups(n: usize) -> [u32; 3] {
+/// С какой длины суммы градиент растянутого входа считается группой на элемент
+/// (`binary_grad_red`), а не потоком на элемент (`binary_grad`).
+const REDUCE_ROWS_FROM: usize = 64;
+
+pub(crate) fn flat_groups(n: usize) -> [u32; 3] {
     [n.div_ceil(256).clamp(1, MAX_GROUPS) as u32, 1, 1]
 }
 
@@ -202,7 +206,13 @@ impl Batch<'_> {
         push.extend(pad4(sx));
         push.extend(bstrides(sy, &shape));
         push.extend([n as u32, code, acc as u32]);
-        self.run(&self.gpu.kernels.binary_grad, &[g, x, y, dx], &push, flat_groups(n));
+        // по скольким элементам результата суммируется каждый элемент x
+        let count = numel(&shape) / n.max(1);
+        if count >= REDUCE_ROWS_FROM {
+            self.run(&self.gpu.kernels.binary_grad_red, &[g, x, y, dx], &push, row_groups(n));
+        } else {
+            self.run(&self.gpu.kernels.binary_grad, &[g, x, y, dx], &push, flat_groups(n));
+        }
     }
 
     /// out (+)= src с переставленными осями: ось i результата — ось perm[i] источника.

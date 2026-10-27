@@ -55,6 +55,67 @@ pub fn available() -> Result<String, String> {
     })
 }
 
+/// Счётчики видеокарты для поиска простоев (см. [`stats`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Отправок пакетов: каждая — ожидание процессором конца работы видеокарты.
+    pub submits: u64,
+    /// Запусков ядер.
+    pub dispatches: u64,
+    /// Сколько видеокарта считала (по её часам), с.
+    pub gpu_secs: f64,
+    /// Сколько процессор ждал отправленные пакеты, с (≥ gpu_secs).
+    pub wait_secs: f64,
+    /// Скачиваний данных в память процессора.
+    pub downloads: u64,
+    /// Новых выделений видеопамяти.
+    pub allocations: u64,
+}
+
+thread_local! {
+    static STATS: std::cell::Cell<Stats> = const { std::cell::Cell::new(Stats { submits: 0, dispatches: 0, gpu_secs: 0.0, wait_secs: 0.0, downloads: 0, allocations: 0 }) };
+    /// Число выделений видеопамяти на момент [`reset_stats`].
+    static ALLOC_BASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn device_allocations() -> u64 {
+    DEVICE.with(|d| match d.borrow().as_ref() {
+        Some(Ok(dev)) => dev.gpu.allocations(),
+        _ => 0,
+    })
+}
+
+/// Счётчики с начала программы (или с [`reset_stats`]).
+pub fn stats() -> Stats {
+    Stats { allocations: device_allocations() - ALLOC_BASE.with(|c| c.get()), ..STATS.with(|c| c.get()) }
+}
+
+pub fn reset_stats() {
+    STATS.with(|c| c.set(Stats::default()));
+    ALLOC_BASE.with(|c| c.set(device_allocations()));
+    DEVICE.with(|d| {
+        if let Some(Ok(dev)) = d.borrow().as_ref() {
+            dev.gpu.reset_kernel_profile();
+        }
+    });
+}
+
+/// Время видеокарты по ядрам (нужна переменная `TL_GPU_PROFILE=1`): (имя, секунды, запуски).
+pub fn kernel_profile() -> Vec<(&'static str, f64, u64)> {
+    DEVICE.with(|d| match d.borrow().as_ref() {
+        Some(Ok(dev)) => dev.gpu.kernel_profile(),
+        _ => Vec::new(),
+    })
+}
+
+fn count(f: impl FnOnce(&mut Stats)) {
+    STATS.with(|c| {
+        let mut s = c.get();
+        f(&mut s);
+        c.set(s);
+    });
+}
+
 /// Отправляет записанные команды и ждёт их выполнения.
 pub fn flush() {
     let pending = DEVICE.with(|d| {
@@ -65,7 +126,16 @@ pub fn flush() {
         }
     });
     if let Some(batch) = pending {
-        batch.submit();
+        let dispatches = batch.len() as u64;
+        let t0 = std::time::Instant::now();
+        let gpu = batch.submit();
+        let wait = t0.elapsed().as_secs_f64();
+        count(|s| {
+            s.submits += 1;
+            s.dispatches += dispatches;
+            s.gpu_secs += gpu;
+            s.wait_secs += wait;
+        });
     }
 }
 
@@ -112,6 +182,7 @@ fn upload_ids(ids: &[usize]) -> Rc<Buffer> {
 
 pub(crate) fn download(buf: &Buffer) -> Vec<f32> {
     flush();
+    count(|s| s.downloads += 1);
     buf.download()
 }
 

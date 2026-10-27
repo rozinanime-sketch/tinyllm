@@ -1,0 +1,42 @@
+// То же, что binary_grad, для входа x, растянутого на много строк результата (вес RMSNorm [D]
+// на [B·T, D] и т. п.): одна группа на элемент x, 256 потоков делят сумму по строкам
+// и складывают её деревом. В binary_grad на элемент один поток: при D = 256 это одна
+// группа на всю видеокарту, и каждый поток по очереди складывает тысячи строк.
+#version 450
+#include "common.glsl"
+#include "coords.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) readonly buffer Y { float y[]; };
+layout(std430, binding = 3) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uvec4 shape; uvec4 xs; uvec4 sy; uint n; uint op; uint acc; };
+
+void main() {
+    uvec4 so = contiguous_strides(shape);
+    uvec4 red = uvec4(xs.x == 1u && shape.x > 1u, xs.y == 1u && shape.y > 1u,
+                      xs.z == 1u && shape.z > 1u, xs.w == 1u && shape.w > 1u);
+    uvec4 rs = uvec4(red.x != 0u ? shape.x : 1u, red.y != 0u ? shape.y : 1u,
+                     red.z != 0u ? shape.z : 1u, red.w != 0u ? shape.w : 1u);
+    uint count = rs.x * rs.y * rs.z * rs.w;
+    FOR_ROWS(n) {
+        uvec4 cx = coords(row, xs);
+        float xv = x[row], sum = 0.0;
+        for (uint r = gl_LocalInvocationID.x; r < count; r += WG) {
+            uvec4 cr = coords(r, rs);
+            uvec4 c = uvec4(red.x != 0u ? cr.x : cx.x, red.y != 0u ? cr.y : cx.y,
+                            red.z != 0u ? cr.z : cx.z, red.w != 0u ? cr.w : cx.w);
+            uint io = c.x * so.x + c.y * so.y + c.z * so.z + c.w * so.w;
+            uint iy = c.x * sy.x + c.y * sy.y + c.z * sy.z + c.w * sy.w;
+            float gv = g[io], yv = y[iy];
+            switch (op) {
+                case 0u: sum += gv; break;
+                case 1u: sum -= gv; break;
+                case 2u: sum += gv * yv; break;
+                case 3u: sum += gv / yv; break;
+                default: sum -= gv * yv / (xv * xv); break;
+            }
+        }
+        sum = group_sum(sum);
+        if (gl_LocalInvocationID.x == 0u) dx[row] = acc != 0u ? dx[row] + sum : sum;
+    }
+}
