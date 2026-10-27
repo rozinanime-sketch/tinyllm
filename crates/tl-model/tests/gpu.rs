@@ -1,0 +1,78 @@
+//! Модель на видеокарте считает то же, что на процессоре: потерю, градиенты всех
+//! параметров и шаги AdamW. Без видеокарты тесты пропускаются.
+
+use tl_model::{Config, Model};
+use tl_nn::{clip_grad_norm, AdamW, AdamWConfig, Module};
+use tl_tensor::Rng;
+
+fn cfg(copy_head: bool) -> Config {
+    Config {
+        vocab_size: 50,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        d_ff: 48,
+        max_seq_len: 24,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        copy_head,
+    }
+}
+
+#[track_caller]
+fn close(got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    let scale = want.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-3);
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!((g - w).abs() <= 2e-4 * scale + 1e-6, "{what}[{i}]: gpu {g}, cpu {w} (max |cpu| {scale})");
+    }
+}
+
+fn check(copy_head: bool) {
+    if let Err(e) = tl_tensor::gpu::available() {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let cpu = Model::new(cfg(copy_head), &mut Rng::new(3));
+    let gpu = Model::new(cfg(copy_head), &mut Rng::new(3));
+    gpu.to_gpu().unwrap();
+    let mut rng = Rng::new(4);
+    let (batch, t) = (3, 20);
+    let ids: Vec<usize> = (0..batch * t).map(|_| rng.gen_range(50)).collect();
+    // часть целей не учитывается, как при обучении на ответах
+    let targets: Vec<usize> =
+        (0..batch * t).map(|i| if i % 5 == 0 { tl_tensor::IGNORE } else { rng.gen_range(50) }).collect();
+
+    let opt_cfg = AdamWConfig { lr: 1e-2, ..AdamWConfig::default() };
+    let (mut opt_c, mut opt_g) = (AdamW::new(cpu.parameters(), opt_cfg.clone()), AdamW::new(gpu.parameters(), opt_cfg));
+    for step in 0..3 {
+        let (lc, lg) = (cpu.loss(&ids, &targets, batch), gpu.loss(&ids, &targets, batch));
+        assert!(lg.is_gpu(), "loss must be computed on the GPU");
+        close(&[lg.item()], &[lc.item()], &format!("loss, step {step}"));
+        opt_c.zero_grad();
+        opt_g.zero_grad();
+        lc.backward();
+        lg.backward();
+        for ((name, pc), (_, pg)) in cpu.named_parameters().iter().zip(gpu.named_parameters()) {
+            close(&pg.grad().unwrap(), &pc.grad().unwrap(), &format!("grad {name}, step {step}"));
+        }
+        let (nc, ng) = (clip_grad_norm(opt_c.params(), 0.5), clip_grad_norm(opt_g.params(), 0.5));
+        close(&[ng], &[nc], "grad norm");
+        opt_c.step();
+        opt_g.step();
+    }
+    for ((name, pc), (_, pg)) in cpu.named_parameters().iter().zip(gpu.named_parameters()) {
+        assert!(pg.is_gpu());
+        close(&pg.to_vec(), &pc.to_vec(), &format!("{name} after 3 AdamW steps"));
+    }
+}
+
+#[test]
+fn gpu_model_matches_cpu() {
+    check(false);
+}
+
+#[test]
+fn gpu_model_with_copy_head_matches_cpu() {
+    check(true);
+}

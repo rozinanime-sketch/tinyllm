@@ -9,6 +9,7 @@
 //! ```
 
 mod gemm;
+pub mod gpu;
 mod ops;
 pub use ops::IGNORE;
 mod par;

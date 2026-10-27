@@ -17,7 +17,8 @@ use tl_train::{
 const USAGE: &str = "usage:
   tl-train prepare <corpus.txt> <tokenizer.bpe> <data_dir>
   tl-train train --data <data_dir> --tokenizer <tok.bpe> [options]
-      --config debug|small (debug)  --ctx N (context of the config)  --init <model.tlm> continue from weights
+      --config debug|small|medium (debug)  --ctx N (context of the config)  --init <model.tlm> continue from weights
+      --gpu true  train on the GPU (Vulkan): parameters, forward, backward and AdamW live there
       --steps N (2000)  --batch N (16)  --seq N (context of the model)  --accum N (1)
       --lr F (1e-3)  --min-lr F (lr/10)  --warmup N (100)  --wd F (0.1)  --clip F (1.0)
       --log-every N (10)  --eval-every N (200)  --eval-batches N (20)
@@ -228,7 +229,8 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Модель из `--init` или новая по `--config` (debug | small), с `--ctx` вместо стандартного контекста.
+/// Модель из `--init` или новая по `--config` (debug | small | medium), с `--ctx` вместо стандартного
+/// контекста. С `--gpu true` параметры переносятся на видеокарту.
 fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
     let model = match a.opt("init") {
         Some(path) => {
@@ -240,7 +242,8 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
             let mut cfg = match a.get("config", "debug".to_string())?.as_str() {
                 "debug" => Config::debug(tok.vocab_size()),
                 "small" => Config::small(tok.vocab_size()),
-                other => return Err(format!("unknown --config '{other}' (debug or small)").into()),
+                "medium" => Config::medium(tok.vocab_size()),
+                other => return Err(format!("unknown --config '{other}' (debug, small or medium)").into()),
             };
             cfg.max_seq_len = a.get("ctx", cfg.max_seq_len)?;
             let seed = a.get("seed", 1u64)?;
@@ -262,6 +265,9 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
     };
     if model.cfg.vocab_size != tok.vocab_size() {
         return Err("model and tokenizer vocab sizes differ".into());
+    }
+    if a.get("gpu", false)? {
+        println!("training on GPU: {}", model.to_gpu()?);
     }
     Ok(model)
 }

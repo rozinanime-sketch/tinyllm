@@ -183,26 +183,53 @@ fn permute_data(src: &[f32], shape: &[usize], perm: &[usize]) -> (Vec<f32>, Vec<
 
 impl Tensor {
     fn unary(&self, f: impl Fn(f32) -> f32, op: Op) -> Tensor {
+        if self.is_gpu() {
+            let kind = match &op {
+                Op::Neg(_) => tl_gpu::Unary::Neg,
+                Op::MulScalar(_, s) => tl_gpu::Unary::MulScalar(*s),
+                Op::Pow(_, p) => tl_gpu::Unary::Pow(*p),
+                Op::Exp(_) => tl_gpu::Unary::Exp,
+                Op::Log(_) => tl_gpu::Unary::Log,
+                Op::Tanh(_) => tl_gpu::Unary::Tanh,
+                Op::Relu(_) => tl_gpu::Unary::Relu,
+                Op::Gelu(_) => tl_gpu::Unary::Gelu,
+                Op::Silu(_) => tl_gpu::Unary::Silu,
+                _ => unreachable!("add_scalar goes through add_scalar()"),
+            };
+            return crate::gpu::unary(self, kind, op);
+        }
         let out: Vec<f32> = self.0.data.borrow().iter().map(|&x| f(x)).collect();
         Tensor::from_op(out, self.shape().to_vec(), op)
     }
 
     pub fn add(&self, other: &Tensor) -> Tensor {
+        if crate::gpu::any(&[self, other]) {
+            return crate::gpu::binary(self, other, tl_gpu::Binary::Add, Op::Add(self.clone(), other.clone()));
+        }
         let (d, s) = binary_forward(self, other, |x, y| x + y);
         Tensor::from_op(d, s, Op::Add(self.clone(), other.clone()))
     }
 
     pub fn sub(&self, other: &Tensor) -> Tensor {
+        if crate::gpu::any(&[self, other]) {
+            return crate::gpu::binary(self, other, tl_gpu::Binary::Sub, Op::Sub(self.clone(), other.clone()));
+        }
         let (d, s) = binary_forward(self, other, |x, y| x - y);
         Tensor::from_op(d, s, Op::Sub(self.clone(), other.clone()))
     }
 
     pub fn mul(&self, other: &Tensor) -> Tensor {
+        if crate::gpu::any(&[self, other]) {
+            return crate::gpu::binary(self, other, tl_gpu::Binary::Mul, Op::Mul(self.clone(), other.clone()));
+        }
         let (d, s) = binary_forward(self, other, |x, y| x * y);
         Tensor::from_op(d, s, Op::Mul(self.clone(), other.clone()))
     }
 
     pub fn div(&self, other: &Tensor) -> Tensor {
+        if crate::gpu::any(&[self, other]) {
+            return crate::gpu::binary(self, other, tl_gpu::Binary::Div, Op::Div(self.clone(), other.clone()));
+        }
         let (d, s) = binary_forward(self, other, |x, y| x / y);
         Tensor::from_op(d, s, Op::Div(self.clone(), other.clone()))
     }
@@ -216,6 +243,9 @@ impl Tensor {
     }
 
     pub fn add_scalar(&self, s: f32) -> Tensor {
+        if self.is_gpu() {
+            return crate::gpu::unary(self, tl_gpu::Unary::AddScalar(s), Op::AddScalar(self.clone()));
+        }
         self.unary(move |x| x + s, Op::AddScalar(self.clone()))
     }
 
@@ -270,6 +300,11 @@ impl Tensor {
             sb
         );
 
+        let mut shape = sa[..na - 2].to_vec();
+        shape.extend([m, n]);
+        if crate::gpu::any(&[self, other]) {
+            return crate::gpu::matmul(self, other, shape);
+        }
         let mut out = vec![0.0f32; batch * m * n];
         {
             let ad = self.0.data.borrow();
@@ -281,18 +316,19 @@ impl Tensor {
                 gemm_batched(&ad, false, &bd, false, &mut out, batch, m, k, n);
             }
         }
-        let mut shape = sa[..na - 2].to_vec();
-        shape.extend([m, n]);
         Tensor::from_op(out, shape, Op::MatMul(self.clone(), other.clone()))
     }
 
     /// Транспонирование двух последних измерений.
     pub fn transpose(&self) -> Tensor {
         assert!(self.ndim() >= 2, "transpose needs at least 2D");
-        let data = transpose_last2(&self.0.data.borrow(), self.shape());
         let mut shape = self.shape().to_vec();
         let nd = shape.len();
         shape.swap(nd - 2, nd - 1);
+        if self.is_gpu() {
+            return crate::gpu::transpose(self, shape);
+        }
+        let data = transpose_last2(&self.0.data.borrow(), self.shape());
         Tensor::from_op(data, shape, Op::Transpose(self.clone()))
     }
 
@@ -304,6 +340,9 @@ impl Tensor {
             self.shape(),
             shape
         );
+        if self.is_gpu() {
+            return crate::gpu::reshape(self, shape.to_vec());
+        }
         Tensor::from_op(self.to_vec(), shape.to_vec(), Op::Reshape(self.clone()))
     }
 
@@ -318,12 +357,19 @@ impl Tensor {
             perm,
             nd
         );
+        if self.is_gpu() {
+            let shape = perm.iter().map(|&p| self.shape()[p]).collect();
+            return crate::gpu::permute(self, perm, shape, Op::Permute(self.clone(), perm.to_vec()));
+        }
         let (data, shape) = permute_data(&self.0.data.borrow(), self.shape(), perm);
         Tensor::from_op(data, shape, Op::Permute(self.clone(), perm.to_vec()))
     }
 
     /// Сумма всех элементов (результат формы [1]).
     pub fn sum(&self) -> Tensor {
+        if self.is_gpu() {
+            return crate::gpu::sum_rows(self, self.numel(), vec![1], Op::Sum(self.clone()));
+        }
         let s: f32 = self.0.data.borrow().iter().sum();
         Tensor::from_op(vec![s], vec![1], Op::Sum(self.clone()))
     }
@@ -335,6 +381,11 @@ impl Tensor {
     /// Сумма по последнему измерению, ось сохраняется: [.., d] -> [.., 1].
     pub fn sum_last(&self) -> Tensor {
         let d = *self.shape().last().expect("sum_last on a 0-dim tensor");
+        if self.is_gpu() {
+            let mut shape = self.shape().to_vec();
+            *shape.last_mut().unwrap() = 1;
+            return crate::gpu::sum_rows(self, d, shape, Op::SumLast(self.clone()));
+        }
         let rows = self.numel() / d;
         let data = self.0.data.borrow();
         let out: Vec<f32> = (0..rows).map(|r| data[r * d..(r + 1) * d].iter().sum()).collect();
@@ -351,6 +402,9 @@ impl Tensor {
     /// Softmax по последнему измерению (численно устойчивый).
     pub fn softmax(&self) -> Tensor {
         let d = *self.shape().last().expect("softmax on a 0-dim tensor");
+        if self.is_gpu() {
+            return crate::gpu::softmax(self);
+        }
         let data = self.0.data.borrow();
         let mut out = vec![0.0f32; data.len()];
         let src: &[f32] = &data; // в потоки передаём срез, а не стража RefCell
@@ -379,6 +433,9 @@ impl Tensor {
         if let Some(&t) = targets.iter().find(|&&t| t >= v && t != IGNORE) {
             panic!("target {t} out of range for {v} classes");
         }
+        if self.is_gpu() {
+            return crate::gpu::cross_entropy(self, targets);
+        }
         let counted = targets.iter().filter(|&&t| t != IGNORE).count();
         let data = self.0.data.borrow();
         // log-sum-exp каждой строки (по одному числу на строку, поэтому row = 1)
@@ -402,7 +459,7 @@ impl Tensor {
         Tensor::from_op(
             vec![total / counted.max(1) as f32],
             vec![1],
-            Op::CrossEntropy(self.clone(), targets.to_vec(), lse),
+            Op::CrossEntropy(self.clone(), targets.to_vec(), Tensor::from_vec(lse, &[n])),
         )
     }
 
@@ -410,6 +467,12 @@ impl Tensor {
     pub fn embedding(&self, ids: &[usize]) -> Tensor {
         assert_eq!(self.ndim(), 2, "embedding weight must be [V, D]");
         let (v, d) = (self.shape()[0], self.shape()[1]);
+        if let Some(&id) = ids.iter().find(|&&id| id >= v) {
+            panic!("token id {id} out of range for vocab {v}");
+        }
+        if self.is_gpu() {
+            return crate::gpu::embedding(self, ids);
+        }
         let data = self.0.data.borrow();
         let mut out = Vec::with_capacity(ids.len() * d);
         for &id in ids {
@@ -428,6 +491,9 @@ impl Tensor {
         let v = *self.shape().last().expect("pointer_mix needs logits");
         assert_eq!(copy.shape(), self.shape(), "pointer_mix: copy must have the shape of logits");
         assert_eq!(gate.numel() * v, self.numel(), "pointer_mix: gate must be [.., 1]");
+        if crate::gpu::any(&[self, gate, copy]) {
+            return crate::gpu::pointer_mix(self, gate, copy, eps);
+        }
         let (z, gs, c) = (self.0.data.borrow(), gate.0.data.borrow(), copy.0.data.borrow());
         let (z, gs, c): (&[f32], &[f32], &[f32]) = (&z, &gs, &c);
         let mut out = vec![0.0f32; self.numel()];
@@ -451,6 +517,9 @@ impl Tensor {
         let (b, t, s) = (self.shape()[0], self.shape()[1], self.shape()[2]);
         assert_eq!(ids.len(), b * s, "scatter_cols: {} ids for [{b}, {t}, {s}]", ids.len());
         assert!(ids.iter().all(|&id| id < v), "scatter_cols: token id out of range for vocab {v}");
+        if self.is_gpu() {
+            return crate::gpu::scatter_cols(self, ids, v);
+        }
         let data = self.0.data.borrow();
         let mut out = vec![0.0f32; b * t * v];
         for bi in 0..b {
@@ -495,6 +564,9 @@ fn gelu_grad(x: f32) -> f32 {
 
 impl Tensor {
     pub(crate) fn backward_step(&self) {
+        if self.is_gpu() {
+            return crate::gpu::backward_step(self);
+        }
         let gb = self.0.grad.borrow();
         let g: &[f32] = match gb.as_ref() {
             Some(g) => g,
@@ -619,6 +691,8 @@ impl Tensor {
                     let x = a.0.data.borrow();
                     let mut ga = vec![0.0f32; a.numel()];
                     let scale = g[0] / counted.max(1) as f32;
+                    let lse_ref = lse.data();
+                    let lse: &[f32] = &lse_ref;
                     // d/dx = (softmax(x) - one_hot(t)) / N, softmax через сохранённый log-sum-exp
                     let xs: &[f32] = &x;
                     par_rows(&mut ga, v, v, |r, grow| {

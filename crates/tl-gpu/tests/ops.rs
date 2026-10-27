@@ -233,7 +233,7 @@ fn adamw_matches_tl_nn_over_several_steps() {
         opt.step();
         let mut b = gpu.batch();
         for (((w, gb, m, v), g), shape) in bufs.iter().zip(&grads).zip(shapes) {
-            gb.write(g);
+            b.upload(g, gb);
             let step = AdamW { lr: cfg.lr, beta1: cfg.beta1, beta2: cfg.beta2, eps: cfg.eps, weight_decay: cfg.weight_decay, t };
             b.adamw(step, shape.len() >= 2, w, gb, m, v, 1.0);
         }

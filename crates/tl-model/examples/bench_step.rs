@@ -1,5 +1,5 @@
 //! Сколько времени занимает один шаг обучения (forward + backward + AdamW).
-//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small] [batch] [seq] [copy]
+//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small|medium] [batch] [seq] [copy] [gpu]
 
 use std::time::Instant;
 
@@ -11,6 +11,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = match args.first().map(String::as_str) {
         Some("debug") => Config::debug(4096),
+        Some("medium") => Config::medium(4096),
         _ => Config::small(4096),
     };
     let batch: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
@@ -19,22 +20,33 @@ fn main() {
 
     let mut rng = Rng::new(0);
     let model = Model::new(cfg.clone(), &mut rng);
+    if args.iter().any(|a| a == "gpu") {
+        println!("GPU: {}", model.to_gpu().expect("no GPU"));
+    }
     let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
     let n = batch * seq;
     let ids: Vec<usize> = (0..n).map(|_| rng.gen_range(cfg.vocab_size)).collect();
     let targets: Vec<usize> = (0..n).map(|_| rng.gen_range(cfg.vocab_size)).collect();
 
     println!("{} params, batch {batch} × seq {seq} = {n} tokens/step", model.num_params());
-    let steps = 3;
+    let steps = 5;
+    // первый шаг — прогрев (видеокарта поднимает частоту, пул буферов заполняется)
+    let loss = model.loss(&ids, &targets, batch);
+    loss.backward();
+    opt.step();
+    opt.zero_grad();
+    loss.item();
     let mut fwd = 0.0;
     let mut total = 0.0;
     for _ in 0..steps {
         let t0 = Instant::now();
         let loss = model.loss(&ids, &targets, batch);
+        loss.item(); // на видеокарте операции ленивые: ждём, чтобы честно замерить прямой проход
         let t1 = Instant::now();
         opt.zero_grad();
         loss.backward();
         opt.step();
+        tl_tensor::gpu::flush();
         fwd += (t1 - t0).as_secs_f64();
         total += t0.elapsed().as_secs_f64();
     }

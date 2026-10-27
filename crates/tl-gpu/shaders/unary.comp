@@ -1,8 +1,9 @@
 // y = f(x) поэлементно. Коды операций — как enum Unary в src/ops.rs.
 #version 450
 #include "elementwise.glsl"
-layout(std430, binding = 0) readonly buffer X { float x[]; };
-layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+// без readonly/writeonly: x и y могут быть одним буфером (умножение градиента на месте)
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) buffer Y { float y[]; };
 layout(push_constant) uniform P { uint n; uint op; float s; };
 
 void main() {

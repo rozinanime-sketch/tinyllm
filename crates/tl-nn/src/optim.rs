@@ -31,15 +31,16 @@ impl Default for AdamWConfig {
 pub struct AdamW {
     pub cfg: AdamWConfig,
     params: Vec<Tensor>,
-    m: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    /// Моменты — тоже тензоры: у параметра на видеокарте они живут там же.
+    m: Vec<Tensor>,
+    v: Vec<Tensor>,
     t: i32,
 }
 
 impl AdamW {
     pub fn new(params: Vec<Tensor>, cfg: AdamWConfig) -> AdamW {
-        let m = params.iter().map(|p| vec![0.0; p.numel()]).collect();
-        let v = params.iter().map(|p| vec![0.0; p.numel()]).collect();
+        let m = params.iter().map(|p| Tensor::zeros(p.shape())).collect();
+        let v = params.iter().map(|p| Tensor::zeros(p.shape())).collect();
         AdamW { cfg, params, m, v, t: 0 }
     }
 
@@ -66,19 +67,9 @@ impl AdamW {
     pub fn step(&mut self) {
         self.t += 1;
         let c = &self.cfg;
-        let bc1 = 1.0 - c.beta1.powi(self.t);
-        let bc2 = 1.0 - c.beta2.powi(self.t);
-        for ((p, m), v) in self.params.iter().zip(&mut self.m).zip(&mut self.v) {
+        for ((p, m), v) in self.params.iter().zip(&self.m).zip(&self.v) {
             let decay = if p.ndim() >= 2 { c.weight_decay } else { 0.0 };
-            p.update(|w, g| {
-                for i in 0..w.len() {
-                    m[i] = c.beta1 * m[i] + (1.0 - c.beta1) * g[i];
-                    v[i] = c.beta2 * v[i] + (1.0 - c.beta2) * g[i] * g[i];
-                    let m_hat = m[i] / bc1;
-                    let v_hat = v[i] / bc2;
-                    w[i] -= c.lr * (m_hat / (v_hat.sqrt() + c.eps) + decay * w[i]);
-                }
-            });
+            p.adamw_step(m, v, c.lr, c.beta1, c.beta2, c.eps, decay, self.t);
         }
     }
 }
@@ -86,12 +77,7 @@ impl AdamW {
 /// Если общая L2-норма градиентов больше `max_norm`, уменьшает их до `max_norm`.
 /// Возвращает норму до отсечения: её полезно печатать в логах обучения.
 pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
-    let mut sq = 0.0f64;
-    for p in params {
-        if let Some(g) = p.grad() {
-            sq += g.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
-        }
-    }
+    let sq: f64 = params.iter().map(Tensor::grad_sq_sum).sum();
     let norm = sq.sqrt() as f32;
     if norm > max_norm {
         let s = max_norm / (norm + 1e-6);

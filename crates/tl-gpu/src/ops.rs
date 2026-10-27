@@ -130,7 +130,13 @@ pub fn embedding_index(ids: &[usize], vocab: usize) -> (Vec<u32>, Vec<u32>) {
 }
 
 impl Batch<'_> {
-    /// y = op(x), n = x.len().
+    /// Все элементы буфера = value.
+    pub fn fill(&mut self, x: &Buffer, value: f32) {
+        let n = x.len();
+        self.run(&self.gpu.kernels.fill, &[x], &[n as u32, value.to_bits()], flat_groups(n));
+    }
+
+    /// y = op(x), n = x.len(). `y` может быть тем же буфером, что `x`.
     pub fn unary(&mut self, op: Unary, x: &Buffer, y: &Buffer) {
         let n = x.len();
         check(y, n, "unary");

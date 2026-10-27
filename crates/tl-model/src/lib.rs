@@ -73,6 +73,21 @@ impl Config {
         }
     }
 
+    /// ~27M параметров при словаре 4096: для обучения на видеокарте (`--gpu true`).
+    pub fn medium(vocab_size: usize) -> Config {
+        Config {
+            vocab_size,
+            d_model: 512,
+            n_layers: 8,
+            n_heads: 8,
+            d_ff: 1376, // ≈ 8/3 · D, кратно 32
+            max_seq_len: 512,
+            rope_base: 10000.0,
+            norm_eps: 1e-5,
+            copy_head: false,
+        }
+    }
+
     pub fn head_dim(&self) -> usize {
         self.d_model / self.n_heads
     }
@@ -309,6 +324,16 @@ impl Model {
             rope: Rope::new(cfg.head_dim(), cfg.rope_base),
             cfg,
         }
+    }
+
+    /// Переносит параметры на видеокарту: дальше прямой и обратный проходы и шаг
+    /// оптимизатора считаются там. Ошибка — если видеокарты нет.
+    pub fn to_gpu(&self) -> Result<String, String> {
+        let name = tl_tensor::gpu::available()?;
+        for p in self.parameters() {
+            p.to_gpu();
+        }
+        Ok(name)
     }
 
     /// Добавляет копирующую голову к уже обученной модели (если её ещё нет).

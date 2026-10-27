@@ -1,0 +1,476 @@
+//! Операции над тензорами на видеокарте (через tl-gpu).
+//!
+//! Операции не выполняются сразу, а дописываются в общий пакет команд. Пакет уходит на
+//! видеокарту, только когда процессору нужны данные (`data()`, `item()`, `grad()`) или когда
+//! в нём набралось много запусков. Так шаг обучения целиком считается видеокартой без
+//! лишних ожиданий. Загрузки данных — тоже команды пакета, все команды идут строго по
+//! порядку, поэтому память тензора, который больше не нужен, сразу достаётся следующему.
+//!
+//! Если хотя бы один вход операции живёт на видеокарте, она выполняется там; входы из памяти
+//! процессора (маска, таблицы RoPE) загружаются, и копия запоминается в самом тензоре.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use tl_gpu::{Batch, Binary, Buffer, Gpu, Side, Unary};
+
+use crate::shape::{broadcast_shape, numel};
+use crate::tensor::{Op, Tensor};
+use crate::IGNORE;
+
+/// После стольких запусков пакет отправляется сам (больше 4096 в пакет не помещается).
+const FLUSH_AT: usize = 4000;
+
+struct Device {
+    gpu: &'static Gpu,
+    batch: Option<Batch<'static>>,
+}
+
+thread_local! {
+    static DEVICE: RefCell<Option<Result<Device, String>>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Device) -> R) -> R {
+    DEVICE.with(|d| {
+        let mut d = d.borrow_mut();
+        let dev = d.get_or_insert_with(|| {
+            // видеокарта нужна до конца программы: проще отдать её навсегда, чем следить за порядком
+            Gpu::new().map(|g| Device { gpu: Box::leak(Box::new(g)), batch: None })
+        });
+        match dev {
+            Ok(dev) => f(dev),
+            Err(e) => panic!("GPU is not available: {e}"),
+        }
+    })
+}
+
+/// Есть ли видеокарта; `Ok` — её название.
+pub fn available() -> Result<String, String> {
+    DEVICE.with(|d| {
+        let mut d = d.borrow_mut();
+        let dev = d.get_or_insert_with(|| {
+            Gpu::new().map(|g| Device { gpu: Box::leak(Box::new(g)), batch: None })
+        });
+        dev.as_ref().map(|dev| dev.gpu.name().to_string()).map_err(Clone::clone)
+    })
+}
+
+/// Отправляет записанные команды и ждёт их выполнения.
+pub fn flush() {
+    let pending = DEVICE.with(|d| {
+        let mut d = d.borrow_mut();
+        match d.as_mut() {
+            Some(Ok(dev)) => dev.batch.take(),
+            _ => None,
+        }
+    });
+    if let Some(batch) = pending {
+        batch.submit();
+    }
+}
+
+/// Записывает команды `f` в текущий пакет.
+fn record(f: impl FnOnce(&mut Batch<'static>)) {
+    let full = with(|dev| dev.batch.as_ref().is_some_and(|b| b.len() >= FLUSH_AT));
+    if full {
+        flush();
+    }
+    with(|dev| {
+        let gpu = dev.gpu;
+        f(dev.batch.get_or_insert_with(|| gpu.batch()));
+    });
+}
+
+/// Буфер из `n` чисел. Не хватает видеопамяти — отправляем пакет (его команды держат
+/// буферы пула), отдаём простаивающий пул драйверу и пробуем ещё раз.
+pub(crate) fn alloc(n: usize) -> Rc<Buffer> {
+    if let Ok(b) = with(|dev| dev.gpu.try_alloc(n)) {
+        return Rc::new(b);
+    }
+    flush();
+    with(|dev| {
+        dev.gpu.trim();
+        Rc::new(dev.gpu.try_alloc(n).unwrap_or_else(|e| panic!("{e}: the model or batch is too big for this GPU")))
+    })
+}
+
+pub(crate) fn upload(data: &[f32]) -> Rc<Buffer> {
+    let b = alloc(data.len());
+    record(|r| r.upload(data, &b));
+    b
+}
+
+fn upload_u32(data: &[u32]) -> Rc<Buffer> {
+    let bits: Vec<f32> = data.iter().map(|&u| f32::from_bits(u)).collect();
+    upload(&bits)
+}
+
+fn upload_ids(ids: &[usize]) -> Rc<Buffer> {
+    let ids: Vec<u32> = ids.iter().map(|&i| if i == IGNORE { tl_gpu::IGNORE } else { i as u32 }).collect();
+    upload_u32(&ids)
+}
+
+pub(crate) fn download(buf: &Buffer) -> Vec<f32> {
+    flush();
+    buf.download()
+}
+
+pub(crate) fn any(ts: &[&Tensor]) -> bool {
+    ts.iter().any(|t| t.is_gpu())
+}
+
+/// Буфер с данными тензора. Тензор процессора загружается, копия запоминается.
+fn buf(t: &Tensor) -> Rc<Buffer> {
+    if let Some(b) = t.0.gpu.borrow().as_ref() {
+        return b.clone();
+    }
+    let b = upload(&t.0.data.borrow());
+    *t.0.gpu.borrow_mut() = Some(b.clone());
+    b
+}
+
+pub(crate) fn scale_in_place(g: &Rc<Buffer>, s: f32) {
+    record(|r| r.unary(Unary::MulScalar(s), g, g));
+}
+
+pub(crate) fn sum_squares(g: &Rc<Buffer>) -> f32 {
+    let out = alloc(1);
+    record(|r| r.sum_squares(g, 1, g.len(), &out));
+    download(&out)[0]
+}
+
+pub(crate) fn adamw(w: &Tensor, m: &Tensor, v: &Tensor, cfg: tl_gpu::AdamW) {
+    let Some(g) = w.0.grad_gpu.borrow().clone() else { return };
+    let (bw, bm, bv) = (buf(w), buf(m), buf(v));
+    record(|r| r.adamw(cfg, w.ndim() >= 2, &bw, &g, &bm, &bv, 1.0));
+    for t in [w, m, v] {
+        t.0.host_ok.set(false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// прямой проход
+// ---------------------------------------------------------------------------
+
+pub(crate) fn binary(a: &Tensor, b: &Tensor, kind: Binary, op: Op) -> Tensor {
+    let shape = broadcast_shape(a.shape(), b.shape());
+    let (ba, bb, out) = (buf(a), buf(b), alloc(numel(&shape)));
+    record(|r| {
+        r.binary(kind, &ba, a.shape(), &bb, b.shape(), &out);
+    });
+    Tensor::from_gpu_op(out, shape, op)
+}
+
+pub(crate) fn unary(x: &Tensor, kind: Unary, op: Op) -> Tensor {
+    let (bx, out) = (buf(x), alloc(x.numel()));
+    record(|r| r.unary(kind, &bx, &out));
+    Tensor::from_gpu_op(out, x.shape().to_vec(), op)
+}
+
+/// Размеры умножения [.., m, k] × [.., k, n]: (batch, b_batch, m, k, n) — как в ops.rs.
+fn matmul_dims(sa: &[usize], sb: &[usize]) -> (usize, usize, usize, usize, usize) {
+    let (na, nb) = (sa.len(), sb.len());
+    (numel(&sa[..na - 2]), numel(&sb[..nb - 2]), sa[na - 2], sa[na - 1], sb[nb - 1])
+}
+
+pub(crate) fn matmul(a: &Tensor, b: &Tensor, shape: Vec<usize>) -> Tensor {
+    let (batch, b_batch, m, k, n) = matmul_dims(a.shape(), b.shape());
+    let (ba, bb, out) = (buf(a), buf(b), alloc(batch * m * n));
+    record(|r| {
+        if b_batch == 1 {
+            // B общая (веса слоя): весь батч — одна матрица [batch·m, k]
+            r.gemm(&ba, false, &bb, false, &out, batch * m, k, n, false);
+        } else {
+            r.gemm_batched(&ba, false, &bb, false, &out, batch, m, k, n, false);
+        }
+    });
+    Tensor::from_gpu_op(out, shape, Op::MatMul(a.clone(), b.clone()))
+}
+
+fn swap_last2(nd: usize) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..nd).collect();
+    perm.swap(nd - 2, nd - 1);
+    perm
+}
+
+pub(crate) fn permute(x: &Tensor, perm: &[usize], shape: Vec<usize>, op: Op) -> Tensor {
+    let (bx, out) = (buf(x), alloc(x.numel()));
+    record(|r| r.permute(&bx, x.shape(), perm, &out, false));
+    Tensor::from_gpu_op(out, shape, op)
+}
+
+pub(crate) fn transpose(x: &Tensor, shape: Vec<usize>) -> Tensor {
+    permute(x, &swap_last2(x.ndim()), shape, Op::Transpose(x.clone()))
+}
+
+/// Тот же буфер, другая форма: данные тензора не меняются, копировать нечего.
+pub(crate) fn reshape(x: &Tensor, shape: Vec<usize>) -> Tensor {
+    Tensor::from_gpu_op(buf(x), shape, Op::Reshape(x.clone()))
+}
+
+pub(crate) fn sum_rows(x: &Tensor, d: usize, shape: Vec<usize>, op: Op) -> Tensor {
+    let rows = x.numel() / d;
+    let (bx, out) = (buf(x), alloc(rows));
+    record(|r| r.sum_rows(&bx, rows, d, &out));
+    Tensor::from_gpu_op(out, shape, op)
+}
+
+pub(crate) fn softmax(x: &Tensor) -> Tensor {
+    let d = *x.shape().last().unwrap();
+    let (bx, out) = (buf(x), alloc(x.numel()));
+    record(|r| r.softmax(&bx, x.numel() / d, d, &out));
+    Tensor::from_gpu_op(out, x.shape().to_vec(), Op::Softmax(x.clone()))
+}
+
+pub(crate) fn cross_entropy(x: &Tensor, targets: &[usize]) -> Tensor {
+    let (n, v) = (x.shape()[0], x.shape()[1]);
+    let counted = targets.iter().filter(|&&t| t != IGNORE).count();
+    let (bx, bt) = (buf(x), upload_ids(targets));
+    let (lse, rows, total, out) = (alloc(n), alloc(n), alloc(1), alloc(1));
+    record(|r| {
+        r.cross_entropy(&bx, &bt, n, v, &lse, &rows);
+        r.sum_rows(&rows, 1, n, &total);
+        r.unary(Unary::MulScalar(1.0 / counted.max(1) as f32), &total, &out);
+    });
+    let lse = Tensor::from_gpu_op(lse, vec![n], Op::Leaf);
+    Tensor::from_gpu_op(out, vec![1], Op::CrossEntropy(x.clone(), targets.to_vec(), lse))
+}
+
+pub(crate) fn embedding(w: &Tensor, ids: &[usize]) -> Tensor {
+    let d = w.shape()[1];
+    let (bw, bi, out) = (buf(w), upload_ids(ids), alloc(ids.len() * d));
+    record(|r| r.embedding(&bw, &bi, d, &out));
+    Tensor::from_gpu_op(out, vec![ids.len(), d], Op::Embedding(w.clone(), ids.to_vec()))
+}
+
+pub(crate) fn scatter_cols(a: &Tensor, ids: &[usize], v: usize) -> Tensor {
+    let (b, t, s) = (a.shape()[0], a.shape()[1], a.shape()[2]);
+    let idx = tl_gpu::scatter_index(ids, b, s);
+    let (ba, pos, starts, uid, out) =
+        (buf(a), upload_u32(&idx.pos), upload_u32(&idx.starts), upload_u32(&idx.uid), alloc(b * t * v));
+    record(|r| {
+        r.scatter_cols(&ba, (&pos, &starts, &uid, idx.rows_at), b, t, s, v, &out);
+    });
+    Tensor::from_gpu_op(out, vec![b, t, v], Op::ScatterCols(a.clone(), ids.to_vec()))
+}
+
+pub(crate) fn pointer_mix(z: &Tensor, gate: &Tensor, copy: &Tensor, eps: f32) -> Tensor {
+    let v = *z.shape().last().unwrap();
+    let rows = z.numel() / v;
+    let (bz, bg, bc, out) = (buf(z), buf(gate), buf(copy), alloc(z.numel()));
+    record(|r| r.pointer_mix(&bz, &bg, &bc, rows, v, eps, &out));
+    Tensor::from_gpu_op(out, z.shape().to_vec(), Op::PointerMix(z.clone(), gate.clone(), copy.clone(), eps))
+}
+
+// ---------------------------------------------------------------------------
+// обратный проход
+// ---------------------------------------------------------------------------
+
+/// Куда писать градиент входа: в его буфер (`acc` — прибавлять к уже накопленному)
+/// или, если вход живёт в памяти процессора, во временный буфер с копированием потом.
+struct Slot {
+    buf: Rc<Buffer>,
+    acc: bool,
+    cpu: Option<Tensor>,
+}
+
+fn slot(p: &Tensor) -> Option<Slot> {
+    if !p.requires_grad() {
+        return None;
+    }
+    if !p.is_gpu() {
+        return Some(Slot { buf: alloc(p.numel()), acc: false, cpu: Some(p.clone()) });
+    }
+    let mut gg = p.0.grad_gpu.borrow_mut();
+    Some(match gg.as_ref() {
+        Some(b) => Slot { buf: b.clone(), acc: true, cpu: None },
+        None => {
+            let b = alloc(p.numel());
+            *gg = Some(b.clone());
+            Slot { buf: b, acc: false, cpu: None }
+        }
+    })
+}
+
+impl Slot {
+    fn done(self) {
+        if let Some(p) = self.cpu {
+            p.accum_grad(&download(&self.buf));
+        }
+    }
+}
+
+/// Прибавляет буфер к градиенту тензора на видеокарте.
+pub(crate) fn accum_grad(t: &Tensor, add: &Rc<Buffer>) {
+    if let Some(s) = slot(t) {
+        record(|r| r.permute(add, &[add.len()], &[0], &s.buf, s.acc));
+        s.done();
+    }
+}
+
+fn unary_kind(op: &Op) -> Option<(Unary, &Tensor)> {
+    Some(match op {
+        Op::Neg(a) => (Unary::Neg, a),
+        Op::MulScalar(a, s) => (Unary::MulScalar(*s), a),
+        Op::AddScalar(a) => (Unary::AddScalar(0.0), a),
+        Op::Pow(a, p) => (Unary::Pow(*p), a),
+        Op::Exp(a) => (Unary::Exp, a),
+        Op::Log(a) => (Unary::Log, a),
+        Op::Tanh(a) => (Unary::Tanh, a),
+        Op::Relu(a) => (Unary::Relu, a),
+        Op::Gelu(a) => (Unary::Gelu, a),
+        Op::Silu(a) => (Unary::Silu, a),
+        _ => return None,
+    })
+}
+
+pub(crate) fn backward_step(t: &Tensor) {
+    let Some(g) = t.0.grad_gpu.borrow().clone() else { return };
+    let y = buf(t);
+    let op = &t.0.op;
+    if let Some((kind, a)) = unary_kind(op) {
+        if let Some(s) = slot(a) {
+            let x = buf(a);
+            record(|r| r.unary_grad(kind, &g, &x, &y, &s.buf, s.acc));
+            s.done();
+        }
+        return;
+    }
+    match op {
+        Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) => {
+            let kind = match op {
+                Op::Add(..) => Binary::Add,
+                Op::Sub(..) => Binary::Sub,
+                Op::Mul(..) => Binary::Mul,
+                _ => Binary::Div,
+            };
+            let (ba, bb) = (buf(a), buf(b));
+            for (side, p) in [(Side::A, a), (Side::B, b)] {
+                if let Some(s) = slot(p) {
+                    record(|r| {
+                        r.binary_grad(kind, side, &g, &ba, a.shape(), &bb, b.shape(), &s.buf, s.acc)
+                    });
+                    s.done();
+                }
+            }
+        }
+        Op::MatMul(a, b) => {
+            let (batch, b_batch, m, k, n) = matmul_dims(a.shape(), b.shape());
+            let (ba, bb) = (buf(a), buf(b));
+            if let Some(s) = slot(a) {
+                // dA = dC · Bᵀ
+                record(|r| {
+                    if b_batch == 1 {
+                        r.gemm(&g, false, &bb, true, &s.buf, batch * m, n, k, s.acc);
+                    } else {
+                        r.gemm_batched(&g, false, &bb, true, &s.buf, batch, m, n, k, s.acc);
+                    }
+                });
+                s.done();
+            }
+            if let Some(s) = slot(b) {
+                // dB = Aᵀ · dC; общая для батча B получает сумму по батчу — одно умножение
+                record(|r| {
+                    if b_batch == 1 {
+                        r.gemm(&ba, true, &g, false, &s.buf, k, batch * m, n, s.acc);
+                    } else {
+                        r.gemm_batched(&ba, true, &g, false, &s.buf, batch, k, m, n, s.acc);
+                    }
+                });
+                s.done();
+            }
+        }
+        Op::Transpose(a) => {
+            if let Some(s) = slot(a) {
+                record(|r| r.permute(&g, t.shape(), &swap_last2(t.ndim()), &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::Reshape(a) => {
+            if a.requires_grad() && a.is_gpu() && a.0.grad_gpu.borrow().is_none() {
+                // градиент тот же, только другой формы: отдаём буфер без копирования
+                *a.0.grad_gpu.borrow_mut() = Some(g);
+            } else if let Some(s) = slot(a) {
+                record(|r| r.permute(&g, &[g.len()], &[0], &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::Permute(a, perm) => {
+            if let Some(s) = slot(a) {
+                let mut inv = vec![0usize; perm.len()];
+                for (i, &p) in perm.iter().enumerate() {
+                    inv[p] = i;
+                }
+                record(|r| r.permute(&g, t.shape(), &inv, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::Sum(a) | Op::SumLast(a) => {
+            if let Some(s) = slot(a) {
+                let d = if matches!(op, Op::Sum(_)) { a.numel() } else { *a.shape().last().unwrap() };
+                record(|r| r.expand_rows(&g, a.numel(), d, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::Softmax(a) => {
+            if let Some(s) = slot(a) {
+                let d = *a.shape().last().unwrap();
+                record(|r| r.softmax_grad(&g, &y, a.numel() / d, d, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::CrossEntropy(a, targets, lse) => {
+            if let Some(s) = slot(a) {
+                let (n, v) = (a.shape()[0], a.shape()[1]);
+                let counted = targets.iter().filter(|&&t| t != IGNORE).count();
+                let (bx, bt, bl) = (buf(a), upload_ids(targets), buf(lse));
+                record(|r| {
+                    r.cross_entropy_grad(&bx, &bt, &bl, &g, n, v, counted, &s.buf, s.acc)
+                });
+                s.done();
+            }
+        }
+        Op::Embedding(w, ids) => {
+            if let Some(s) = slot(w) {
+                let (vocab, d) = (w.shape()[0], w.shape()[1]);
+                let (starts, rows) = tl_gpu::embedding_index(ids, vocab);
+                let (bs, br) = (upload_u32(&starts), upload_u32(&rows));
+                record(|r| r.embedding_grad(&g, &bs, &br, d, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::ScatterCols(a, ids) => {
+            if let Some(s) = slot(a) {
+                let (b, tt, ss) = (a.shape()[0], a.shape()[1], a.shape()[2]);
+                let v = t.shape()[2];
+                let bi = upload_ids(ids);
+                record(|r| r.scatter_cols_grad(&g, &bi, b, tt, ss, v, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::PointerMix(z, gate, c, eps) => {
+            let v = *z.shape().last().unwrap();
+            let rows = z.numel() / v;
+            // ядро пишет все три градиента с одним `acc`: недостающие — во временные буферы,
+            // свежие при acc = true сначала обнуляются
+            let slots: Vec<Slot> = [(z, v), (gate, 1), (c, v)]
+                .into_iter()
+                .map(|(p, w)| slot(p).unwrap_or_else(|| Slot { buf: alloc(rows * w), acc: false, cpu: None }))
+                .collect();
+            let acc = slots.iter().any(|s| s.acc);
+            let (bz, bg, bc) = (buf(z), buf(gate), buf(c));
+            record(|r| {
+                if acc {
+                    for s in slots.iter().filter(|s| !s.acc) {
+                        r.fill(&s.buf, 0.0);
+                    }
+                }
+                let d = (&*slots[0].buf, &*slots[2].buf, &*slots[1].buf);
+                r.pointer_mix_grad(&g, &bz, &bg, &bc, rows, v, *eps, d, acc);
+            });
+            slots.into_iter().for_each(Slot::done);
+        }
+        Op::Leaf => {}
+        _ => unreachable!("unary ops are handled above"),
+    }
+}

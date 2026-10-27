@@ -22,7 +22,8 @@ mod vk;
 
 pub use ops::{embedding_index, scatter_index, AdamW, Binary, ScatterIndex, Side, Unary, IGNORE};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -57,9 +58,65 @@ struct Ctx {
     desc_pool: vk::DescriptorPool,
     queries: Option<vk::QueryPool>,
     timestamp_ns: f64,
+    /// Освобождённые буферы по (размеру в байтах, виду): выделение памяти в Vulkan дорогое,
+    /// а формы тензоров на каждом шаге обучения одни и те же — буферы переиспользуются.
+    pool: RefCell<HashMap<(u64, Kind), Vec<Raw>>>,
+    /// Записывается пакет. Буферы из пула в это время могут быть заняты его командами,
+    /// поэтому отдельные копирования (`write`, `download`) запрещены до отправки.
+    busy: Cell<bool>,
+}
+
+/// Вид буфера в пуле.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Device,
+    Upload,
+    Readback,
+}
+
+/// Буфер Vulkan с памятью; для промежуточных (staging) — ещё и отображённый указатель.
+struct Raw {
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    ptr: *mut c_void,
 }
 
 impl Ctx {
+    /// Буфер из пула или новый.
+    fn take(&self, bytes: u64, kind: Kind) -> Result<Raw, String> {
+        if let Some(raw) = self.pool.borrow_mut().get_mut(&(bytes, kind)).and_then(Vec::pop) {
+            return Ok(raw);
+        }
+        let transfer = vk::BUFFER_USAGE_TRANSFER_SRC_BIT | vk::BUFFER_USAGE_TRANSFER_DST_BIT;
+        let host = vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let local = vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        let (buf, mem) = match kind {
+            Kind::Device => self.buffer(bytes, vk::BUFFER_USAGE_STORAGE_BUFFER_BIT | transfer, local, local)?,
+            Kind::Upload => self.buffer(bytes, transfer, host, host)?,
+            // процессор будет читать: нужна кэшируемая память, чтение некэшируемой в разы медленнее
+            Kind::Readback => self.buffer(bytes, transfer, host | vk::MEMORY_PROPERTY_HOST_CACHED_BIT, host)?,
+        };
+        let mut ptr = null_mut();
+        if kind != Kind::Device {
+            ok(unsafe { vk::vkMapMemory(self.device, mem, 0, u64::MAX, 0, &mut ptr) }, "vkMapMemory");
+        }
+        Ok(Raw { buf, mem, ptr })
+    }
+
+    fn give(&self, bytes: u64, kind: Kind, raw: Raw) {
+        self.pool.borrow_mut().entry((bytes, kind)).or_default().push(raw);
+    }
+
+    fn free(&self, raw: Raw) {
+        unsafe {
+            if !raw.ptr.is_null() {
+                vk::vkUnmapMemory(self.device, raw.mem);
+            }
+            vk::vkDestroyBuffer(self.device, raw.buf, null());
+            vk::vkFreeMemory(self.device, raw.mem, null());
+        }
+    }
+
     /// Первый подходящий тип памяти с флагами `want`, а если такого нет — с `fallback`.
     fn memory_type(&self, bits: u32, want: u32, fallback: u32) -> u32 {
         let find = |flags: u32| {
@@ -69,7 +126,7 @@ impl Ctx {
         find(want).or_else(|| find(fallback)).unwrap_or_else(|| panic!("no Vulkan memory type with flags {fallback:#x}"))
     }
 
-    fn buffer(&self, bytes: u64, usage: u32, props: u32, fallback: u32) -> (vk::Buffer, vk::DeviceMemory) {
+    fn buffer(&self, bytes: u64, usage: u32, props: u32, fallback: u32) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         let info = vk::BufferCreateInfo {
             sType: vk::STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             pNext: null(),
@@ -92,9 +149,13 @@ impl Ctx {
                 memoryTypeIndex: self.memory_type(req.memoryTypeBits, props, fallback),
             };
             let mut mem = 0;
-            ok(vk::vkAllocateMemory(self.device, &alloc, null(), &mut mem), "vkAllocateMemory");
+            let r = vk::vkAllocateMemory(self.device, &alloc, null(), &mut mem);
+            if r != vk::SUCCESS {
+                vk::vkDestroyBuffer(self.device, buf, null());
+                return Err(format!("out of GPU memory allocating {bytes} bytes (VkResult {r})"));
+            }
             ok(vk::vkBindBufferMemory(self.device, buf, mem, 0), "vkBindBufferMemory");
-            (buf, mem)
+            Ok((buf, mem))
         }
     }
 
@@ -146,6 +207,9 @@ impl Drop for Ctx {
     fn drop(&mut self) {
         unsafe {
             vk::vkDeviceWaitIdle(self.device);
+            for (_, raws) in self.pool.take() {
+                raws.into_iter().for_each(|r| self.free(r));
+            }
             if let Some(q) = self.queries {
                 vk::vkDestroyQueryPool(self.device, q, null());
             }
@@ -167,6 +231,12 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    fn bytes(len: usize) -> u64 {
+        (len.max(1) * 4) as u64
+    }
+}
+
+impl Buffer {
     pub fn len(&self) -> usize {
         self.len
     }
@@ -178,60 +248,64 @@ impl Buffer {
     /// Записывает `data` в начало буфера.
     pub fn write(&self, data: &[f32]) {
         assert!(data.len() <= self.len, "writing {} floats into a buffer of {}", data.len(), self.len);
+        assert!(!self.ctx.busy.get(), "Buffer::write while a batch is recorded: use Batch::upload");
         let bytes = (data.len() * 4) as u64;
+        if bytes == 0 {
+            return;
+        }
         let staging = Staging::new(&self.ctx, bytes, false);
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), staging.ptr as *mut f32, data.len()) };
-        self.ctx.copy(staging.buf, self.buf, bytes);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), staging.ptr() as *mut f32, data.len()) };
+        self.ctx.copy(staging.buf(), self.buf, bytes);
     }
 
     pub fn download(&self) -> Vec<f32> {
+        assert!(!self.ctx.busy.get(), "Buffer::download while a batch is recorded: submit it first");
         let bytes = (self.len * 4) as u64;
+        if bytes == 0 {
+            return Vec::new();
+        }
         let staging = Staging::new(&self.ctx, bytes, true);
-        self.ctx.copy(self.buf, staging.buf, bytes);
+        self.ctx.copy(self.buf, staging.buf(), bytes);
         let mut out = vec![0.0; self.len];
-        unsafe { std::ptr::copy_nonoverlapping(staging.ptr as *const f32, out.as_mut_ptr(), self.len) };
+        unsafe { std::ptr::copy_nonoverlapping(staging.ptr() as *const f32, out.as_mut_ptr(), self.len) };
         out
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe {
-            vk::vkDestroyBuffer(self.ctx.device, self.buf, null());
-            vk::vkFreeMemory(self.ctx.device, self.mem, null());
-        }
+        let raw = Raw { buf: self.buf, mem: self.mem, ptr: null_mut() };
+        self.ctx.give(Buffer::bytes(self.len), Kind::Device, raw);
     }
 }
 
 /// Временный буфер в памяти, видимой процессору: через него данные идут в видеопамять и обратно.
 struct Staging<'a> {
     ctx: &'a Ctx,
-    buf: vk::Buffer,
-    mem: vk::DeviceMemory,
-    ptr: *mut c_void,
+    bytes: u64,
+    kind: Kind,
+    raw: Option<Raw>,
 }
 
 impl<'a> Staging<'a> {
-    /// `readback`: процессор будет читать из буфера. Тогда нужна кэшируемая память:
-    /// чтение некэшируемой идёт в разы медленнее, а для записи она как раз лучше.
     fn new(ctx: &'a Ctx, bytes: u64, readback: bool) -> Staging<'a> {
-        let usage = vk::BUFFER_USAGE_TRANSFER_SRC_BIT | vk::BUFFER_USAGE_TRANSFER_DST_BIT;
-        let props = vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let want = if readback { props | vk::MEMORY_PROPERTY_HOST_CACHED_BIT } else { props };
-        let (buf, mem) = ctx.buffer(bytes, usage, want, props);
-        let mut ptr = null_mut();
-        ok(unsafe { vk::vkMapMemory(ctx.device, mem, 0, u64::MAX, 0, &mut ptr) }, "vkMapMemory");
-        Staging { ctx, buf, mem, ptr }
+        let kind = if readback { Kind::Readback } else { Kind::Upload };
+        let bytes = bytes.max(4);
+        Staging { ctx, bytes, kind, raw: Some(ctx.take(bytes, kind).unwrap_or_else(|e| panic!("{e}"))) }
+    }
+
+    fn buf(&self) -> vk::Buffer {
+        self.raw.as_ref().unwrap().buf
+    }
+
+    fn ptr(&self) -> *mut c_void {
+        self.raw.as_ref().unwrap().ptr
     }
 }
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        unsafe {
-            vk::vkUnmapMemory(self.ctx.device, self.mem);
-            vk::vkDestroyBuffer(self.ctx.device, self.buf, null());
-            vk::vkFreeMemory(self.ctx.device, self.mem, null());
-        }
+        self.ctx.give(self.bytes, self.kind, self.raw.take().unwrap());
     }
 }
 
@@ -371,6 +445,7 @@ kernels! {
     scatter_cols_grad: "scatter_cols_grad", 3, 5;
     pointer_mix: "pointer_mix", 4, 3;
     pointer_mix_grad: "pointer_mix_grad", 7, 4;
+    fill: "fill", 1, 2;
 }
 
 /// Вариант ядра умножения матриц: размер плитки результата на рабочую группу.
@@ -392,7 +467,6 @@ pub struct Gpu {
     kernels: Kernels,
     ctx: Rc<Ctx>,
     name: String,
-    busy: Cell<bool>,
 }
 
 impl Gpu {
@@ -548,9 +622,11 @@ impl Gpu {
                 desc_pool,
                 queries,
                 timestamp_ns: p.limits.timestamp_period() as f64,
+                pool: RefCell::new(HashMap::new()),
+                busy: Cell::new(false),
             });
             let kernels = Kernels::new(&ctx)?;
-            Ok(Gpu { kernels, ctx, name, busy: Cell::new(false) })
+            Ok(Gpu { kernels, ctx, name })
         }
     }
 
@@ -561,11 +637,14 @@ impl Gpu {
 
     /// Буфер из `len` чисел в видеопамяти, содержимое не определено.
     pub fn alloc(&self, len: usize) -> Buffer {
-        let usage =
-            vk::BUFFER_USAGE_STORAGE_BUFFER_BIT | vk::BUFFER_USAGE_TRANSFER_SRC_BIT | vk::BUFFER_USAGE_TRANSFER_DST_BIT;
-        let local = vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        let (buf, mem) = self.ctx.buffer((len * 4) as u64, usage, local, local);
-        Buffer { ctx: self.ctx.clone(), buf, mem, len }
+        self.try_alloc(len).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Как `alloc`, но нехватка видеопамяти — ошибка, а не паника: вызывающий может
+    /// освободить пул ([`Gpu::trim`]) и попробовать снова.
+    pub fn try_alloc(&self, len: usize) -> Result<Buffer, String> {
+        let raw = self.ctx.take(Buffer::bytes(len), Kind::Device)?;
+        Ok(Buffer { ctx: self.ctx.clone(), buf: raw.buf, mem: raw.mem, len })
     }
 
     pub fn zeros(&self, len: usize) -> Buffer {
@@ -591,9 +670,18 @@ impl Gpu {
         Kernel::new(&self.ctx, spirv, bindings, push)
     }
 
+    /// Освобождает память буферов, лежащих в пуле без дела. Не во время записи пакета:
+    /// его команды могут ссылаться на буферы, уже вернувшиеся в пул.
+    pub fn trim(&self) {
+        assert!(!self.ctx.busy.get(), "trim() while a batch is being recorded");
+        for (_, raws) in self.ctx.pool.take() {
+            raws.into_iter().for_each(|r| self.ctx.free(r));
+        }
+    }
+
     /// Начинает пакет запусков. Пакет за раз может быть только один.
     pub fn batch(&self) -> Batch<'_> {
-        assert!(!self.busy.replace(true), "another batch is being recorded");
+        assert!(!self.ctx.busy.replace(true), "another batch is being recorded");
         let ctx = &self.ctx;
         ok(unsafe { vk::vkResetDescriptorPool(ctx.device, ctx.desc_pool, 0) }, "vkResetDescriptorPool");
         let cb = ctx.cmd[0];
@@ -604,7 +692,7 @@ impl Gpu {
                 vk::vkCmdWriteTimestamp(cb, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
             }
         }
-        Batch { gpu: self, dispatches: 0 }
+        Batch { gpu: self, dispatches: 0, commands: 0, staged: Vec::new() }
     }
 }
 
@@ -622,12 +710,28 @@ fn auto_tile(batch: usize, m: usize, k: usize, n: usize) -> Tile {
 }
 
 /// Записываемый пакет запусков ядер. Ничего не выполняется до [`Batch::submit`].
+///
+/// Команды выполняются строго по порядку (между ними барьеры), поэтому буфер, вернувшийся
+/// в пул после своей последней команды, можно сразу отдать следующей: она начнётся позже.
 pub struct Batch<'a> {
     gpu: &'a Gpu,
     dispatches: u32,
+    /// Записанных команд всего (запуски и копирования).
+    commands: u32,
+    /// Промежуточные буферы загрузок: вернутся в пул после выполнения пакета.
+    staged: Vec<(u64, Raw)>,
 }
 
 impl Batch<'_> {
+    /// Сколько запусков ядер уже записано (в пакет помещается не больше 4096).
+    pub fn len(&self) -> usize {
+        self.dispatches as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dispatches == 0
+    }
+
     /// Запуск ядра на `groups` рабочих групп.
     pub fn run(&mut self, k: &Kernel, bufs: &[&Buffer], push: &[u32], groups: [u32; 3]) {
         assert_eq!(bufs.len() as u32, k.bindings, "kernel takes {} buffers", k.bindings);
@@ -665,17 +769,7 @@ impl Batch<'_> {
                 .collect();
             vk::vkUpdateDescriptorSets(ctx.device, writes.len() as u32, writes.as_ptr(), 0, null());
 
-            if self.dispatches > 0 {
-                // следующее ядро читает то, что записали предыдущие
-                let barrier = vk::MemoryBarrier {
-                    sType: vk::STRUCTURE_TYPE_MEMORY_BARRIER,
-                    pNext: null(),
-                    srcAccessMask: vk::ACCESS_SHADER_WRITE_BIT,
-                    dstAccessMask: vk::ACCESS_SHADER_READ_BIT | vk::ACCESS_SHADER_WRITE_BIT,
-                };
-                let stage = vk::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-                vk::vkCmdPipelineBarrier(cb, stage, stage, 0, 1, &barrier, 0, null(), 0, null());
-            }
+            self.barrier();
             vk::vkCmdBindPipeline(cb, vk::PIPELINE_BIND_POINT_COMPUTE, k.pipeline);
             vk::vkCmdBindDescriptorSets(cb, vk::PIPELINE_BIND_POINT_COMPUTE, k.layout, 0, 1, &set, 0, null());
             if !push.is_empty() {
@@ -685,6 +779,40 @@ impl Batch<'_> {
             vk::vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
         }
         self.dispatches += 1;
+    }
+
+    /// Следующая команда видит результат предыдущих и начинается после их окончания.
+    fn barrier(&mut self) {
+        if self.commands > 0 {
+            let barrier = vk::MemoryBarrier {
+                sType: vk::STRUCTURE_TYPE_MEMORY_BARRIER,
+                pNext: null(),
+                srcAccessMask: vk::ACCESS_SHADER_WRITE_BIT | vk::ACCESS_TRANSFER_WRITE_BIT,
+                dstAccessMask: vk::ACCESS_SHADER_READ_BIT
+                    | vk::ACCESS_SHADER_WRITE_BIT
+                    | vk::ACCESS_TRANSFER_READ_BIT
+                    | vk::ACCESS_TRANSFER_WRITE_BIT,
+            };
+            let stages = vk::PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk::PIPELINE_STAGE_TRANSFER_BIT;
+            let cb = self.gpu.ctx.cmd[0];
+            unsafe { vk::vkCmdPipelineBarrier(cb, stages, stages, 0, 1, &barrier, 0, null(), 0, null()) };
+        }
+        self.commands += 1;
+    }
+
+    /// Загрузка `data` в начало `dst` — командой пакета, по порядку с остальными.
+    pub fn upload(&mut self, data: &[f32], dst: &Buffer) {
+        assert!(data.len() <= dst.len, "uploading {} floats into a buffer of {}", data.len(), dst.len);
+        if data.is_empty() {
+            return;
+        }
+        let bytes = (data.len() * 4) as u64;
+        let raw = self.gpu.ctx.take(bytes, Kind::Upload).unwrap_or_else(|e| panic!("{e}"));
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), raw.ptr as *mut f32, data.len()) };
+        self.barrier();
+        let region = vk::BufferCopy { srcOffset: 0, dstOffset: 0, size: bytes };
+        unsafe { vk::vkCmdCopyBuffer(self.gpu.ctx.cmd[0], raw.buf, dst.buf, 1, &region) };
+        self.staged.push((bytes, raw));
     }
 
     /// c = a + b.
@@ -756,7 +884,7 @@ impl Batch<'_> {
 
     /// Отправляет пакет и ждёт. Возвращает время работы видеокарты в секундах
     /// (по её собственным часам, без учёта записи пакета процессором).
-    pub fn submit(self) -> f64 {
+    pub fn submit(mut self) -> f64 {
         let ctx = &self.gpu.ctx;
         let cb = ctx.cmd[0];
         if let Some(q) = ctx.queries {
@@ -773,6 +901,9 @@ impl Batch<'_> {
             );
             secs = ts[1].wrapping_sub(ts[0]) as f64 * ctx.timestamp_ns * 1e-9;
         }
+        for (bytes, raw) in self.staged.drain(..) {
+            ctx.give(bytes, Kind::Upload, raw);
+        }
         secs
     }
 }
@@ -780,6 +911,9 @@ impl Batch<'_> {
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
         // пакет, брошенный без submit, просто не выполнится: буфер команд перезапишется при следующем
-        self.gpu.busy.set(false);
+        for (bytes, raw) in self.staged.drain(..) {
+            self.gpu.ctx.give(bytes, Kind::Upload, raw);
+        }
+        self.gpu.ctx.busy.set(false);
     }
 }
