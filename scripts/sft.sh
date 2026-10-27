@@ -2,8 +2,8 @@
 # Очередь SFT для набора версии V: пары из поиска (если data/sft-V ещё нет), SFT small и medium
 # на видеокарте в fp16 и проверка на 180 вопросах.
 #   scripts/sft.sh V [PID...]   — PID, которых надо дождаться (например, идущее обучение)
-# small — батч 8 × 1 (на 15% быстрее 4 × 2 при том же эффективном батче), medium — 4 × 2
-# (8 не влезает в 4 ГБ).
+# Обе модели — батч 8 × 1: при том же эффективном батче быстрее, чем 4 × 2 (small на 15%,
+# medium — 2:37 против 3:03 на 200 шагах).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 V=${1:?usage: scripts/sft.sh VERSION [PID...]}
@@ -29,7 +29,7 @@ $E eval data/eval/lore-v2.jsonl --rerank $RR --gpu true --model "data/models/sft
     > "data/models/eval180-sft-small-$V.txt" 2>&1
 
 $T sft --init data/models/medium-copy/best.tlm --tokenizer $TOK --data "$DATA" \
-    --steps 2000 --batch 4 --accum 2 --lr 1.5e-4 --eval-qa 100 \
+    --steps 2000 --batch 8 --accum 1 --lr 1.5e-4 --eval-qa 100 \
     --gpu true --fp16 true --out "data/models/sft-medium-$V" > "data/models/sft-medium-$V-train.log" 2>&1
 $E eval data/eval/lore-v2.jsonl --rerank $RR --gpu true --model "data/models/sft-medium-$V/best.tlm" \
     > "data/models/eval180-sft-medium-$V.txt" 2>&1
