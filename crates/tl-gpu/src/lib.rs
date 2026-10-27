@@ -247,7 +247,7 @@ impl Kernel {
     fn new(ctx: &Rc<Ctx>, spirv: &[u8], bindings: u32, push: u32) -> Result<Kernel, String> {
         assert!(spirv.len().is_multiple_of(4) && bindings <= MAX_BINDINGS);
         // SPIR-V — массив u32; include_bytes! не гарантирует выравнивание, поэтому копия
-        let code: Vec<u32> = spirv.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let code: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         let d = ctx.device;
         unsafe {
             let info = vk::ShaderModuleCreateInfo {
@@ -330,7 +330,19 @@ impl Drop for Kernel {
 
 struct Kernels {
     add: Kernel,
-    gemm: Kernel,
+    gemm64: Kernel,
+    gemm128: Kernel,
+}
+
+/// Вариант ядра умножения матриц: размер плитки результата на рабочую группу.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tile {
+    /// Выбрать по размерам.
+    Auto,
+    /// 64×64, поток считает 4×4.
+    T64,
+    /// 128×128, поток считает 8×8: быстрее, если плиток хватает на всю видеокарту.
+    T128,
 }
 
 /// Видеокарта.
@@ -498,7 +510,8 @@ impl Gpu {
             });
             let kernels = Kernels {
                 add: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/add.spv")), 3, 1)?,
-                gemm: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")), 3, 7)?,
+                gemm64: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")), 3, 7)?,
+                gemm128: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/gemm128.spv")), 3, 7)?,
             };
             Ok(Gpu { kernels, ctx, name, busy: Cell::new(false) })
         }
@@ -544,6 +557,16 @@ impl Gpu {
             }
         }
         Batch { gpu: self, dispatches: 0 }
+    }
+}
+
+/// Крупная плитка выгоднее, пока рабочих групп хватает, чтобы занять всю видеокарту
+/// (на GTX 1650 — 14 мультипроцессоров; даже 32 плитки 128×128 обгоняют 128 плиток 64×64).
+fn auto_tile(batch: usize, m: usize, n: usize) -> Tile {
+    if batch * m.div_ceil(128) * n.div_ceil(128) >= 16 {
+        Tile::T128
+    } else {
+        Tile::T64
     }
 }
 
@@ -640,11 +663,39 @@ impl Batch<'_> {
         n: usize,
         accumulate: bool,
     ) {
+        self.gemm_tiled(a, a_trans, b, b_trans, c, batch, m, k, n, accumulate, Tile::Auto);
+    }
+
+    /// То же с явным выбором варианта ядра (для замеров).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_tiled(
+        &mut self,
+        a: &Buffer,
+        a_trans: bool,
+        b: &Buffer,
+        b_trans: bool,
+        c: &Buffer,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+        accumulate: bool,
+        tile: Tile,
+    ) {
         assert!(a.len() >= batch * m * k && b.len() >= batch * k * n && c.len() >= batch * m * n, "gemm: buffers too small");
+        let tile = match tile {
+            Tile::Auto => auto_tile(batch, m, n),
+            t => t,
+        };
+        let ks = &self.gpu.kernels;
+        let (kernel, size) = match tile {
+            Tile::T64 | Tile::Auto => (&ks.gemm64, 64),
+            Tile::T128 => (&ks.gemm128, 128),
+        };
         let flags = a_trans as u32 | (b_trans as u32) << 1 | (accumulate as u32) << 2;
         let push = [m, k, n, flags as usize, m * k, k * n, m * n].map(|x| x as u32);
-        let groups = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, batch as u32];
-        self.dispatch(&self.gpu.kernels.gemm, &[a, b, c], &push, groups);
+        let groups = [n.div_ceil(size) as u32, m.div_ceil(size) as u32, batch as u32];
+        self.dispatch(kernel, &[a, b, c], &push, groups);
     }
 
     /// Отправляет пакет и ждёт. Возвращает время работы видеокарты в секундах

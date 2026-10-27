@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use tl_gpu::Gpu;
+use tl_gpu::{Gpu, Tile};
 use tl_tensor::Rng;
 
 fn main() {
@@ -21,7 +21,8 @@ fn main() {
         ("град. весов логитов", 1, 4096, t, 256, true, false),
         ("внимание Q·Kᵀ", 16, 512, 64, 512, false, true),
     ];
-    println!("{:<22} {:>9} {:>9} {:>9} {:>9} {:>7}", "", "CPU мс", "GPU мс", "CPU GF/s", "GPU GF/s", "×");
+    const TILES: [Tile; 3] = [Tile::T64, Tile::T128, Tile::Auto];
+    println!("{:<22} {:>8} {:>8} {:>8} {:>8} {:>9} {:>6}", "мс", "CPU", "64", "128", "авто", "GPU GF/s", "×");
     for (name, batch, m, k, n, at, bt) in shapes {
         let a: Vec<f32> = (0..batch * m * k).map(|_| rng.next_f32()).collect();
         let b: Vec<f32> = (0..batch * k * n).map(|_| rng.next_f32()).collect();
@@ -40,21 +41,26 @@ fn main() {
 
         let (ga, gb, gc) = (gpu.upload(&a), gpu.upload(&b), gpu.alloc(batch * m * n));
         let reps = 20;
-        let mut gpu_t = f64::MAX;
-        for _ in 0..3 {
-            let mut rec = gpu.batch();
-            for _ in 0..reps {
-                rec.gemm_batched(&ga, at, &gb, bt, &gc, batch, m, k, n, false);
+        let times = TILES.map(|tile| {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let mut rec = gpu.batch();
+                for _ in 0..reps {
+                    rec.gemm_tiled(&ga, at, &gb, bt, &gc, batch, m, k, n, false, tile);
+                }
+                best = best.min(rec.submit() / reps as f64);
             }
-            gpu_t = gpu_t.min(rec.submit() / reps as f64);
-        }
+            best
+        });
+        let fastest = times[2];
         println!(
-            "{name:<22} {:>9.2} {:>9.2} {:>9.0} {:>9.0} {:>7.1}",
+            "{name:<22} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>9.0} {:>6.1}",
             cpu * 1e3,
-            gpu_t * 1e3,
-            flops / cpu * 1e-9,
-            flops / gpu_t * 1e-9,
-            cpu / gpu_t
+            times[0] * 1e3,
+            times[1] * 1e3,
+            times[2] * 1e3,
+            flops / fastest * 1e-9,
+            cpu / fastest
         );
     }
 

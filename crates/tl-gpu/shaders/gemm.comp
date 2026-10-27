@@ -1,10 +1,23 @@
 // C (+)= op(A) · op(B) — то же, что CPU-шный tl_tensor::gemm, плюс пакет независимых умножений.
 // op(A): m×k (при A_TRANS хранится как k×m), op(B): k×n (при B_TRANS хранится как n×k).
 //
-// Рабочая группа считает плитку 64×64 результата: 256 потоков, каждый — 4×4 числа.
-// По k идём шагами по 16: плитки A и B сначала копируются в общую память группы,
-// потом каждое число из неё используется 64 раза вместо одного чтения из видеопамяти.
+// Рабочая группа — 16×16 потоков, каждый считает TM×TN чисел результата,
+// вся группа — плитку BM×BN = (16·TM)×(16·TN). По k идём шагами по BK:
+// плитки A и B сначала копируются в общую память группы, и каждое число оттуда
+// используется TN (или TM) раз из регистров вместо чтения из видеопамяти.
+// Пока считается плитка, следующая уже грузится в регистры: ожидание видеопамяти
+// прячется за вычислениями (на GTX 1650 это дало +40%).
+// Сборки: gemm.spv — плитка 64×64 (4×4 на поток), gemm128.spv — 128×128 (8×8 на поток).
 #version 450
+#ifndef TM
+#define TM 4
+#endif
+#ifndef TN
+#define TN 4
+#endif
+#ifndef BK
+#define BK 16
+#endif
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, binding = 0) readonly buffer BufA { float a[]; };
@@ -16,10 +29,60 @@ layout(push_constant) uniform P {
     uint sa, sb, sc;     // шаг между умножениями пакета (в числах)
 };
 
-const uint BM = 64, BN = 64, BK = 16;
+const uint BM = 16 * TM, BN = 16 * TN;
+const uint LOADS_A = BK * BM / 256, LOADS_B = BK * BN / 256;
 // +1: соседние потоки пишут в разные банки общей памяти
 shared float As[BK][BM + 1];
 shared float Bs[BK][BN + 1];
+
+// Порядок загрузки выбран так, чтобы соседние потоки читали соседние адреса
+// (видеопамять отдаёт их одним запросом).
+void tile_pos_a(uint idx, bool at, out uint i, out uint kk) {
+    if (at) { kk = idx / BM; i = idx % BM; } else { i = idx / BK; kk = idx % BK; }
+}
+void tile_pos_b(uint idx, bool bt, out uint j, out uint kk) {
+    if (bt) { j = idx / BK; kk = idx % BK; } else { kk = idx / BN; j = idx % BN; }
+}
+
+void load_tiles(uint k0, out float ra[LOADS_A], out float rb[LOADS_B], uint row0, uint col0, uint oa, uint ob,
+                bool at, bool bt, uint tid) {
+    for (uint r = 0; r < LOADS_A; r++) {
+        uint i, kk;
+        tile_pos_a(tid + 256u * r, at, i, kk);
+        uint gi = row0 + i, gk = k0 + kk;
+        ra[r] = 0.0;
+        if (gi < m && gk < k) ra[r] = at ? a[oa + gk * m + gi] : a[oa + gi * k + gk];
+    }
+    for (uint r = 0; r < LOADS_B; r++) {
+        uint j, kk;
+        tile_pos_b(tid + 256u * r, bt, j, kk);
+        uint gj = col0 + j, gk = k0 + kk;
+        rb[r] = 0.0;
+        if (gj < n && gk < k) rb[r] = bt ? b[ob + gj * k + gk] : b[ob + gk * n + gj];
+    }
+}
+
+void store_tiles(float ra[LOADS_A], float rb[LOADS_B], bool at, bool bt, uint tid) {
+    for (uint r = 0; r < LOADS_A; r++) {
+        uint i, kk;
+        tile_pos_a(tid + 256u * r, at, i, kk);
+        As[kk][i] = ra[r];
+    }
+    for (uint r = 0; r < LOADS_B; r++) {
+        uint j, kk;
+        tile_pos_b(tid + 256u * r, bt, j, kk);
+        Bs[kk][j] = rb[r];
+    }
+}
+
+void multiply(inout float acc[TM][TN], uint tx, uint ty) {
+    for (uint kk = 0; kk < BK; kk++) {
+        float av[TM], bv[TN];
+        for (uint r = 0; r < TM; r++) av[r] = As[kk][ty + 16u * r];
+        for (uint q = 0; q < TN; q++) bv[q] = Bs[kk][tx + 16u * q];
+        for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) acc[r][q] += av[r] * bv[q];
+    }
+}
 
 void main() {
     uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
@@ -28,44 +91,24 @@ void main() {
     uint oa = gl_WorkGroupID.z * sa, ob = gl_WorkGroupID.z * sb, oc = gl_WorkGroupID.z * sc;
     bool at = (flags & 1u) != 0u, bt = (flags & 2u) != 0u;
 
-    float acc[4][4];
-    for (uint r = 0; r < 4; r++) for (uint q = 0; q < 4; q++) acc[r][q] = 0.0;
+    float acc[TM][TN];
+    for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) acc[r][q] = 0.0;
 
+    float ra[LOADS_A], rb[LOADS_B];
+    load_tiles(0u, ra, rb, row0, col0, oa, ob, at, bt, tid);
     for (uint k0 = 0; k0 < k; k0 += BK) {
-        // 1024 числа каждой плитки на 256 потоков; порядок выбран так, чтобы соседние
-        // потоки читали соседние адреса (так видеопамять отдаёт данные одним запросом)
-        for (uint r = 0; r < 4; r++) {
-            uint idx = tid + 256u * r;
-            uint i, kk;
-            if (at) { kk = idx / BM; i = idx % BM; } else { i = idx / BK; kk = idx % BK; }
-            uint gi = row0 + i, gk = k0 + kk;
-            float v = 0.0;
-            if (gi < m && gk < k) v = at ? a[oa + gk * m + gi] : a[oa + gi * k + gk];
-            As[kk][i] = v;
-
-            uint j;
-            if (bt) { j = idx / BK; kk = idx % BK; } else { kk = idx / BN; j = idx % BN; }
-            uint gj = col0 + j;
-            gk = k0 + kk;
-            v = 0.0;
-            if (gj < n && gk < k) v = bt ? b[ob + gj * k + gk] : b[ob + gk * n + gj];
-            Bs[kk][j] = v;
-        }
+        store_tiles(ra, rb, at, bt, tid);
         barrier();
-        for (uint kk = 0; kk < BK; kk++) {
-            float av[4], bv[4];
-            for (uint r = 0; r < 4; r++) av[r] = As[kk][ty + 16u * r];
-            for (uint q = 0; q < 4; q++) bv[q] = Bs[kk][tx + 16u * q];
-            for (uint r = 0; r < 4; r++) for (uint q = 0; q < 4; q++) acc[r][q] += av[r] * bv[q];
-        }
+        if (k0 + BK < k) load_tiles(k0 + BK, ra, rb, row0, col0, oa, ob, at, bt, tid);
+        multiply(acc, tx, ty);
         barrier();
     }
 
     bool add = (flags & 4u) != 0u;
-    for (uint r = 0; r < 4; r++) {
+    for (uint r = 0; r < TM; r++) {
         uint gi = row0 + ty + 16u * r;
         if (gi >= m) continue;
-        for (uint q = 0; q < 4; q++) {
+        for (uint q = 0; q < TN; q++) {
             uint gj = col0 + tx + 16u * q;
             if (gj >= n) continue;
             uint o = oc + gi * n + gj;
