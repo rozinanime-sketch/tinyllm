@@ -7,7 +7,9 @@
 // используется TN (или TM) раз из регистров вместо чтения из видеопамяти.
 // Пока считается плитка, следующая уже грузится в регистры: ожидание видеопамяти
 // прячется за вычислениями (на GTX 1650 это дало +40%).
-// Сборки: gemm.spv — плитка 64×64 (4×4 на поток), gemm128.spv — 128×128 (8×8 на поток).
+// Параметры подобраны перебором (examples/sweep_gemm.rs): ~1,9 TFLOPS при потолке карты ~2,8.
+// Сборки: gemm.spv — плитка 64×64 (4×4 на поток), gemm128.spv — 128×128 (8×8 на поток),
+// gemm128v4.spv — то же с чтением по 4 числа (VEC4; размеры кратны 4).
 #version 450
 #ifndef TM
 #define TM 4
@@ -20,8 +22,14 @@
 #endif
 layout(local_size_x = 16, local_size_y = 16) in;
 
+#ifdef VEC4
+// Все размеры кратны 4: читаем из видеопамяти по 4 числа за запрос.
+layout(std430, binding = 0) readonly buffer BufA { vec4 a[]; };
+layout(std430, binding = 1) readonly buffer BufB { vec4 b[]; };
+#else
 layout(std430, binding = 0) readonly buffer BufA { float a[]; };
 layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+#endif
 layout(std430, binding = 2) buffer BufC { float c[]; };
 layout(push_constant) uniform P {
     uint m, k, n;
@@ -35,6 +43,64 @@ const uint LOADS_A = BK * BM / 256, LOADS_B = BK * BN / 256;
 shared float As[BK][BM + 1];
 shared float Bs[BK][BN + 1];
 
+#ifdef VEC4
+const uint LA = LOADS_A / 4, LB = LOADS_B / 4;
+#define REG_A vec4 ra[LA]
+#define REG_B vec4 rb[LB]
+
+// Поток грузит LA четвёрок A и LB четвёрок B. Четвёрка идёт вдоль того измерения,
+// что лежит в памяти подряд: вдоль k без транспонирования, вдоль строк/столбцов — с ним.
+void load_tiles(uint k0, out vec4 ra[LA], out vec4 rb[LB], uint row0, uint col0, uint oa, uint ob,
+                bool at, bool bt, uint tid) {
+    for (uint r = 0; r < LA; r++) {
+        uint idx = tid + 256u * r;
+        ra[r] = vec4(0.0);
+        if (at) {
+            uint kk = idx / (BM / 4), i = (idx % (BM / 4)) * 4;
+            if (row0 + i < m && k0 + kk < k) ra[r] = a[(oa + (k0 + kk) * m + row0 + i) / 4];
+        } else {
+            uint i = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
+            if (row0 + i < m && k0 + kk < k) ra[r] = a[(oa + (row0 + i) * k + k0 + kk) / 4];
+        }
+    }
+    for (uint r = 0; r < LB; r++) {
+        uint idx = tid + 256u * r;
+        rb[r] = vec4(0.0);
+        if (bt) {
+            uint j = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
+            if (col0 + j < n && k0 + kk < k) rb[r] = b[(ob + (col0 + j) * k + k0 + kk) / 4];
+        } else {
+            uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
+            if (col0 + j < n && k0 + kk < k) rb[r] = b[(ob + (k0 + kk) * n + col0 + j) / 4];
+        }
+    }
+}
+
+void store_tiles(vec4 ra[LA], vec4 rb[LB], bool at, bool bt, uint tid) {
+    for (uint r = 0; r < LA; r++) {
+        uint idx = tid + 256u * r;
+        if (at) {
+            uint kk = idx / (BM / 4), i = (idx % (BM / 4)) * 4;
+            for (uint c = 0; c < 4; c++) As[kk][i + c] = ra[r][c];
+        } else {
+            uint i = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
+            for (uint c = 0; c < 4; c++) As[kk + c][i] = ra[r][c];
+        }
+    }
+    for (uint r = 0; r < LB; r++) {
+        uint idx = tid + 256u * r;
+        if (bt) {
+            uint j = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
+            for (uint c = 0; c < 4; c++) Bs[kk + c][j] = rb[r][c];
+        } else {
+            uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
+            for (uint c = 0; c < 4; c++) Bs[kk][j + c] = rb[r][c];
+        }
+    }
+}
+#else
+#define REG_A float ra[LOADS_A]
+#define REG_B float rb[LOADS_B]
 // Порядок загрузки выбран так, чтобы соседние потоки читали соседние адреса
 // (видеопамять отдаёт их одним запросом).
 void tile_pos_a(uint idx, bool at, out uint i, out uint kk) {
@@ -75,6 +141,8 @@ void store_tiles(float ra[LOADS_A], float rb[LOADS_B], bool at, bool bt, uint ti
     }
 }
 
+#endif
+
 void multiply(inout float acc[TM][TN], uint tx, uint ty) {
     for (uint kk = 0; kk < BK; kk++) {
         float av[TM], bv[TN];
@@ -94,7 +162,8 @@ void main() {
     float acc[TM][TN];
     for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) acc[r][q] = 0.0;
 
-    float ra[LOADS_A], rb[LOADS_B];
+    REG_A;
+    REG_B;
     load_tiles(0u, ra, rb, row0, col0, oa, ob, at, bt, tid);
     for (uint k0 = 0; k0 < k; k0 += BK) {
         store_tiles(ra, rb, at, bt, tid);

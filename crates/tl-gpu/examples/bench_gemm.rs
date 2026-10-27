@@ -21,6 +21,18 @@ fn main() {
         ("град. весов логитов", 1, 4096, t, 256, true, false),
         ("внимание Q·Kᵀ", 16, 512, 64, 512, false, true),
     ];
+    // прогрев: видеокарта поднимает частоту не сразу (с 300 до ~1600 МГц)
+    let w = gpu.alloc(t * 4096);
+    let t0 = Instant::now();
+    while t0.elapsed().as_secs_f64() < 1.0 {
+        let mut rec = gpu.batch();
+        for _ in 0..10 {
+            rec.gemm(&w, false, &w, true, &w, 512, 256, 512, false);
+        }
+        rec.submit();
+    }
+    drop(w);
+
     const TILES: [Tile; 3] = [Tile::T64, Tile::T128, Tile::Auto];
     println!("{:<22} {:>8} {:>8} {:>8} {:>8} {:>9} {:>6}", "мс", "CPU", "64", "128", "авто", "GPU GF/s", "×");
     for (name, batch, m, k, n, at, bt) in shapes {

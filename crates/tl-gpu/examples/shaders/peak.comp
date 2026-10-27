@@ -1,0 +1,16 @@
+// Потолок видеокарты: только умножения-сложения в регистрах, без памяти.
+// Каждый поток делает 8 независимых цепочек по ITERS шагов: 2·8·ITERS операций.
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Out { float o[]; };
+layout(push_constant) uniform P { uint iters; };
+
+void main() {
+    float x[8];
+    for (uint i = 0; i < 8; i++) x[i] = float(gl_GlobalInvocationID.x + i) * 1e-7;
+    for (uint t = 0; t < iters; t++)
+        for (uint i = 0; i < 8; i++) x[i] = fma(x[i], 0.9999, 1e-7);
+    float s = 0.0;
+    for (uint i = 0; i < 8; i++) s += x[i];
+    o[gl_GlobalInvocationID.x] = s;
+}

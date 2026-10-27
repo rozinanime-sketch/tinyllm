@@ -42,7 +42,7 @@ fn gemm_matches_cpu_in_all_layouts() {
     let Some(gpu) = gpu() else { return };
     let mut rng = Rng::new(7);
     // размеры не кратны плитке 64×64×16 — проверяем края
-    for &(m, k, n) in &[(1, 1, 1), (5, 3, 7), (64, 16, 64), (70, 33, 100), (130, 257, 65), (200, 40, 300)] {
+    for &(m, k, n) in &[(1, 1, 1), (5, 3, 7), (64, 16, 64), (70, 33, 100), (130, 257, 65), (200, 40, 300), (132, 36, 260), (4, 4, 4)] {
         for a_trans in [false, true] {
             for b_trans in [false, true] {
                 for accumulate in [false, true] {
@@ -52,7 +52,9 @@ fn gemm_matches_cpu_in_all_layouts() {
                     let mut want = if accumulate { c0.clone() } else { vec![0.0; m * n] };
                     tl_tensor::gemm(&a, a_trans, &b, b_trans, &mut want, m, k, n);
 
-                    for tile in [Tile::T64, Tile::T128] {
+                    let v4 = m.is_multiple_of(4) && k.is_multiple_of(4) && n.is_multiple_of(4);
+                    let tiles: &[Tile] = if v4 { &[Tile::T64, Tile::T128, Tile::T128V4] } else { &[Tile::T64, Tile::T128] };
+                    for &tile in tiles {
                         let (ga, gb, gc) = (gpu.upload(&a), gpu.upload(&b), gpu.upload(&c0));
                         let mut batch = gpu.batch();
                         batch.gemm_tiled(&ga, a_trans, &gb, b_trans, &gc, 1, m, k, n, accumulate, tile);

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Дополнительные сборки одного шейдера с другими параметрами: (имя .spv, исходник, -D…).
-const VARIANTS: &[(&str, &str, &[&str])] = &[("gemm128", "gemm.comp", &["-DTM=8", "-DTN=8"])];
+const VARIANTS: &[(&str, &str, &[&str])] = &[
+    ("gemm128", "gemm.comp", &["-DTM=8", "-DTN=8"]),
+    ("gemm128v4", "gemm.comp", &["-DTM=8", "-DTN=8", "-DVEC4"]),
+];
 
 fn compile(src: &Path, spv: &Path, defines: &[&str]) {
     let status = Command::new("glslc")
