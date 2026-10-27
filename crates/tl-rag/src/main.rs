@@ -39,7 +39,9 @@ const USAGE: &str = "usage:
   tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)
       --retrieved F (0)  share of pairs whose sources come from the real search, as when answering
                          (needs --tokenizer and --ctx N (512) of the model: sources are cut to fit it;
-                         --threads N (10) parallel searches)";
+                         --threads N (10) parallel searches)
+      --negatives F (0.1)  share of them where the chunks with the answer are removed from the search
+                         results: the right answer is «no answer», with plausible sources";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -90,6 +92,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut verbose = false;
     let mut collection = "arknights".to_string();
     let mut retrieved = 0.0f32;
+    let mut negatives = 0.1f32;
     let mut ctx = 512usize;
     let mut threads = 10usize;
     let mut rerank_path: Option<String> = None;
@@ -111,6 +114,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--verbose" => verbose = value("--verbose")?.parse().map_err(|_| "bad --verbose (true or false)")?,
             "--sources" => qa_cfg.n_sources = value("--sources")?.parse().ok().filter(|&n| n >= 1).ok_or("bad --sources")?,
             "--collection" => collection = value("--collection")?,
+            "--negatives" => negatives = value("--negatives")?.parse().ok().filter(|f| (0.0..=1.0).contains(f)).ok_or("bad --negatives (0..1)")?,
             "--retrieved" => retrieved = value("--retrieved")?.parse().ok().filter(|f| (0.0..=1.0).contains(f)).ok_or("bad --retrieved (0..1)")?,
             "--ctx" => ctx = value("--ctx")?.parse().map_err(|_| "bad --ctx")?,
             "--rerank" => rerank_path = Some(value("--rerank")?),
@@ -461,7 +465,18 @@ fn run(args: Vec<String>) -> Result<()> {
                 qa::generate_mixed(&docs, &qa_cfg, &mut rng, &mut |d, _| {
                     let (normalized, query, mut own) = plan(d)?;
                     let hits = found.get(&query).filter(|h| !h.is_empty());
+                    // отказ: из выдачи убираются куски с ответом, источники — из остальных
+                    // (правдоподобные, но без ответа). Один бросок на черновик — всегда, чтобы
+                    // остальные решения не зависели от --negatives
+                    let refuse = own.next_f32() < negatives;
                     Some(hits.map(|hits| {
+                        let kept: Vec<tl_rag::Hit>;
+                        let hits: &[tl_rag::Hit] = if refuse {
+                            kept = hits.iter().filter(|h| !h.text.contains(&d.must_contain)).cloned().collect();
+                            &kept
+                        } else {
+                            hits
+                        };
                         let (sources, _) =
                             select_sources(&tok, ctx, qa_cfg.n_sources, qa_cfg.source_words, &normalized, &query, hits);
                         let shuffle = own.next_f32() < 0.5;
