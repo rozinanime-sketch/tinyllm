@@ -1,0 +1,19 @@
+// Softmax по строкам длины d (численно устойчивый: вычитаем максимум строки).
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint d; };
+
+void main() {
+    FOR_ROWS(rows) {
+        uint o = row * d;
+        float m = -1.0 / 0.0;
+        FOR_COLS(d) m = max(m, x[o + j]);
+        m = group_max(m);
+        float s = 0.0;
+        FOR_COLS(d) s += exp(x[o + j] - m);
+        s = group_sum(s);
+        FOR_COLS(d) y[o + j] = exp(x[o + j] - m) / s;
+    }
+}

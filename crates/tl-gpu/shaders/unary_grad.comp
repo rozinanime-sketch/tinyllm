@@ -1,0 +1,27 @@
+// dx (+)= f(g, x, y) — обратный проход унарных операций; y — выход прямого прохода.
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) readonly buffer Y { float y[]; };
+layout(std430, binding = 3) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uint n; uint op; float s; uint acc; };
+
+void main() {
+    FOR_EACH(n) {
+        float gv = g[i], v = x[i], r;
+        switch (op) {
+            case 0u: r = -gv; break;
+            case 1u: r = gv * s; break;
+            case 2u: r = gv; break;
+            case 3u: r = gv * s * pow_rs(v, s - 1.0); break;
+            case 4u: r = gv * y[i]; break;
+            case 5u: r = gv / v; break;
+            case 6u: r = gv * (1.0 - y[i] * y[i]); break;
+            case 7u: r = v > 0.0 ? gv : 0.0; break;
+            case 8u: r = gv * gelu_grad(v); break;
+            default: { float sg = sigm(v); r = gv * sg * (1.0 + v * (1.0 - sg)); } // 9: silu
+        }
+        dx[i] = acc != 0u ? dx[i] + r : r;
+    }
+}

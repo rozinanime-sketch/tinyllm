@@ -1,0 +1,15 @@
+// Перестановка осей: out[i] = src[Σ c_k · st_k], c — координаты i в форме результата,
+// st — шаги источника, переставленные в порядок осей результата.
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer S { float src[]; };
+layout(std430, binding = 1) buffer O { float o[]; };
+layout(push_constant) uniform P { uvec4 shape; uvec4 st; uint n; uint acc; };
+
+void main() {
+    FOR_EACH(n) {
+        uvec4 c = coords(i, shape);
+        float v = src[c.x * st.x + c.y * st.y + c.z * st.z + c.w * st.w];
+        o[i] = acc != 0u ? o[i] + v : v;
+    }
+}

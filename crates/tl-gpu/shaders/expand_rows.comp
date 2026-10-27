@@ -1,0 +1,13 @@
+// dx[i] (+)= g[i / d] — обратный проход sum_last и sum (d = n).
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uint n; uint d; uint acc; };
+
+void main() {
+    FOR_EACH(n) {
+        float v = g[i / d];
+        dx[i] = acc != 0u ? dx[i] + v : v;
+    }
+}

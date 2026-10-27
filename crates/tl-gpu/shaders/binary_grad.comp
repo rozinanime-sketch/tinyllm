@@ -1,0 +1,43 @@
+// Градиент одного входа x бинарной операции с broadcasting (y — другой вход):
+// dx[jx] (+)= Σ f(g[i], x[jx], y[jy]) по всем элементам результата i, куда попадает jx.
+// Каждый поток собирает сумму для своего jx сам — без атомарных операций, результат
+// не зависит от порядка (как на CPU).
+//   shape — форма результата, xs — форма x (обе в 4 измерениях), sy — шаги y по осям результата.
+// Коды f: 0 — g, 1 — −g, 2 — g·y, 3 — g/y, 4 — −g·y/x² (делимое по делителю).
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) readonly buffer Y { float y[]; };
+layout(std430, binding = 3) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uvec4 shape; uvec4 xs; uvec4 sy; uint n; uint op; uint acc; };
+
+void main() {
+    uvec4 so = contiguous_strides(shape);
+    // оси, по которым x растянут, — по ним суммируем
+    uvec4 red = uvec4(xs.x == 1u && shape.x > 1u, xs.y == 1u && shape.y > 1u,
+                      xs.z == 1u && shape.z > 1u, xs.w == 1u && shape.w > 1u);
+    uvec4 rs = uvec4(red.x != 0u ? shape.x : 1u, red.y != 0u ? shape.y : 1u,
+                     red.z != 0u ? shape.z : 1u, red.w != 0u ? shape.w : 1u);
+    uint count = rs.x * rs.y * rs.z * rs.w;
+    FOR_EACH(n) {
+        uvec4 cx = coords(i, xs);
+        float xv = x[i], sum = 0.0;
+        for (uint r = 0; r < count; r++) {
+            uvec4 cr = coords(r, rs);
+            uvec4 c = uvec4(red.x != 0u ? cr.x : cx.x, red.y != 0u ? cr.y : cx.y,
+                            red.z != 0u ? cr.z : cx.z, red.w != 0u ? cr.w : cx.w);
+            uint io = c.x * so.x + c.y * so.y + c.z * so.z + c.w * so.w;
+            uint iy = c.x * sy.x + c.y * sy.y + c.z * sy.z + c.w * sy.w;
+            float gv = g[io], yv = y[iy];
+            switch (op) {
+                case 0u: sum += gv; break;
+                case 1u: sum -= gv; break;
+                case 2u: sum += gv * yv; break;
+                case 3u: sum += gv / yv; break;
+                default: sum -= gv * yv / (xv * xv); break;
+            }
+        }
+        dx[i] = acc != 0u ? dx[i] + sum : sum;
+    }
+}

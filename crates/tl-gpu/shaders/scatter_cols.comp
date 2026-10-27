@@ -1,0 +1,30 @@
+// out[b, t, ids[b, s]] = Σ a[b, t, s] по всем s с этим токеном; остальные столбцы — 0.
+// Позиции заранее сгруппированы по токену (scatter_index): для строки b уникальные токены —
+// uid[bstart[b] .. bstart[b + 1]], позиции k-го — pos[ustart[k] .. ustart[k + 1]].
+// Одна группа на строку (b, t): сначала обнуляем строку, потом каждый поток пишет свои токены.
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer Pos { uint pos[]; };
+layout(std430, binding = 2) readonly buffer US { uint ustart[]; };
+layout(std430, binding = 3) readonly buffer UI { uint uid[]; };
+layout(std430, binding = 4) buffer O { float o[]; };
+layout(push_constant) uniform P { uint b; uint t; uint s; uint v; uint bstart_off; };
+// bstart лежит в том же буфере, что ustart, начиная с bstart_off
+
+void main() {
+    FOR_ROWS(b * t) {
+        uint bi = row / t;
+        FOR_COLS(v) o[row * v + j] = 0.0;
+        memoryBarrierBuffer();
+        barrier();
+        uint k0 = ustart[bstart_off + bi], k1 = ustart[bstart_off + bi + 1u];
+        for (uint k = k0 + gl_LocalInvocationID.x; k < k1; k += WG) {
+            float sum = 0.0;
+            for (uint p = ustart[k]; p < ustart[k + 1u]; p++) sum += a[row * s + pos[p]];
+            o[row * v + uid[k]] = sum;
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

@@ -17,7 +17,10 @@
 //! - [`Batch`] — пакет запусков ядер: записывается целиком, отправляется одним разом
 //!   и ждётся. Между запусками ставится барьер: следующее ядро видит результат предыдущего.
 
+mod ops;
 mod vk;
+
+pub use ops::{embedding_index, scatter_index, AdamW, Binary, ScatterIndex, Side, Unary, IGNORE};
 
 use std::cell::Cell;
 use std::ffi::{c_void, CStr};
@@ -27,7 +30,7 @@ use std::rc::Rc;
 const ENTRY: &CStr = c"main";
 /// Сколько запусков ядер помещается в один пакет (по набору дескрипторов на запуск).
 const MAX_DISPATCHES: u32 = 4096;
-const MAX_BINDINGS: u32 = 4;
+const MAX_BINDINGS: u32 = 8;
 
 fn check(r: vk::Result, what: &str) -> Result<(), String> {
     if r == vk::SUCCESS {
@@ -328,11 +331,46 @@ impl Drop for Kernel {
     }
 }
 
-struct Kernels {
-    add: Kernel,
-    gemm64: Kernel,
-    gemm128: Kernel,
-    gemm128v4: Kernel,
+/// Готовые ядра: имя поля — имя шейдера в shaders/ (или варианта из build.rs).
+macro_rules! kernels {
+    ($($name:ident: $file:literal, $bindings:expr, $push:expr;)*) => {
+        struct Kernels {
+            $($name: Kernel,)*
+        }
+
+        impl Kernels {
+            fn new(ctx: &Rc<Ctx>) -> Result<Kernels, String> {
+                Ok(Kernels {
+                    $($name: Kernel::new(ctx, include_bytes!(concat!(env!("OUT_DIR"), "/", $file, ".spv")), $bindings, $push)?,)*
+                })
+            }
+        }
+    };
+}
+
+kernels! {
+    add: "add", 3, 1;
+    gemm64: "gemm", 3, 7;
+    gemm128: "gemm128", 3, 7;
+    gemm128v4: "gemm128v4", 3, 7;
+    unary: "unary", 2, 3;
+    unary_grad: "unary_grad", 4, 4;
+    binary: "binary", 3, 14;
+    binary_grad: "binary_grad", 4, 15;
+    permute: "permute", 2, 10;
+    expand_rows: "expand_rows", 2, 3;
+    sum_rows: "sum_rows", 2, 3;
+    softmax: "softmax", 2, 2;
+    softmax_grad: "softmax_grad", 3, 3;
+    cross_entropy: "cross_entropy", 4, 2;
+    cross_entropy_grad: "cross_entropy_grad", 5, 4;
+    embedding: "embedding", 3, 2;
+    embedding_grad: "embedding_grad", 4, 3;
+    adamw: "adamw", 4, 9;
+    scatter_cols: "scatter_cols", 5, 5;
+    scatter_cols_grad: "scatter_cols_grad", 3, 5;
+    pointer_mix: "pointer_mix", 4, 3;
+    pointer_mix_grad: "pointer_mix_grad", 7, 4;
 }
 
 /// Вариант ядра умножения матриц: размер плитки результата на рабочую группу.
@@ -511,12 +549,7 @@ impl Gpu {
                 queries,
                 timestamp_ns: p.limits.timestamp_period() as f64,
             });
-            let kernels = Kernels {
-                add: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/add.spv")), 3, 1)?,
-                gemm64: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")), 3, 7)?,
-                gemm128: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/gemm128.spv")), 3, 7)?,
-                gemm128v4: Kernel::new(&ctx, include_bytes!(concat!(env!("OUT_DIR"), "/gemm128v4.spv")), 3, 7)?,
-            };
+            let kernels = Kernels::new(&ctx)?;
             Ok(Gpu { kernels, ctx, name, busy: Cell::new(false) })
         }
     }
@@ -545,6 +578,12 @@ impl Gpu {
         let b = self.alloc(data.len());
         b.write(data);
         b
+    }
+
+    /// Целые числа (индексы токенов, цели): в буфере лежат их биты, шейдер читает их как uint.
+    pub fn upload_u32(&self, data: &[u32]) -> Buffer {
+        let bits: Vec<f32> = data.iter().map(|&u| f32::from_bits(u)).collect();
+        self.upload(&bits)
     }
 
     /// Ядро из своего SPIR-V: `bindings` буферов (binding 0…), `push` слов u32 параметров.

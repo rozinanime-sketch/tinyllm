@@ -1,0 +1,19 @@
+// dx (+)= (softmax(x) − onehot(t)) · gl / counted, softmax через сохранённый lse.
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer T { uint t[]; };
+layout(std430, binding = 2) readonly buffer L { float lse[]; };
+layout(std430, binding = 3) readonly buffer GL { float gloss[]; };  // градиент по средней потере, 1 число
+layout(std430, binding = 4) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uint n; uint v; float inv_counted; uint acc; };
+
+void main() {
+    float scale = gloss[0] * inv_counted;
+    FOR_EACH(n) {
+        uint row = i / v, col = i % v, tg = t[row];
+        float r = 0.0;
+        if (tg != 0xFFFFFFFFu) r = (exp(x[i] - lse[row]) - (col == tg ? 1.0 : 0.0)) * scale;
+        dx[i] = acc != 0u ? dx[i] + r : r;
+    }
+}

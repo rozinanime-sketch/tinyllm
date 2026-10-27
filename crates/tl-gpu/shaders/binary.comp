@@ -1,0 +1,24 @@
+// out = a ∘ b с broadcasting. Формы приведены к 4 измерениям; sa, sb — шаги входов
+// по осям результата (0 там, где вход растянут).
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uvec4 shape; uvec4 sa; uvec4 sb; uint n; uint op; };
+
+void main() {
+    FOR_EACH(n) {
+        uvec4 c = coords(i, shape);
+        uint ia = c.x * sa.x + c.y * sa.y + c.z * sa.z + c.w * sa.w;
+        uint ib = c.x * sb.x + c.y * sb.y + c.z * sb.z + c.w * sb.w;
+        float u = a[ia], v = b[ib], r;
+        switch (op) {
+            case 0u: r = u + v; break;
+            case 1u: r = u - v; break;
+            case 2u: r = u * v; break;
+            default: r = u / v; break;
+        }
+        o[i] = r;
+    }
+}

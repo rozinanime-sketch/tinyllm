@@ -1,0 +1,25 @@
+// y = f(x) поэлементно. Коды операций — как enum Unary в src/ops.rs.
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; uint op; float s; };
+
+void main() {
+    FOR_EACH(n) {
+        float v = x[i], r;
+        switch (op) {
+            case 0u: r = -v; break;
+            case 1u: r = v * s; break;
+            case 2u: r = v + s; break;
+            case 3u: r = pow_rs(v, s); break;
+            case 4u: r = exp(v); break;
+            case 5u: r = log(v); break;
+            case 6u: r = tanh_safe(v); break;
+            case 7u: r = max(v, 0.0); break;
+            case 8u: r = gelu(v); break;
+            default: r = v * sigm(v); break; // 9: silu
+        }
+        y[i] = r;
+    }
+}

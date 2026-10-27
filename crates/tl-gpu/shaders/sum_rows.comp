@@ -1,0 +1,19 @@
+// out[r] = Σ_j x[r, j] (или Σ x² при sq = 1 — для нормы градиента):
+// sum_last при rows строк, сумма всего тензора при rows = 1.
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint rows; uint d; uint sq; };
+
+void main() {
+    FOR_ROWS(rows) {
+        float s = 0.0;
+        FOR_COLS(d) {
+            float v = x[row * d + j];
+            s += sq != 0u ? v * v : v;
+        }
+        s = group_sum(s);
+        if (gl_LocalInvocationID.x == 0u) o[row] = s;
+    }
+}

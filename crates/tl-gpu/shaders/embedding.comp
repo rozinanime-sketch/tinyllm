@@ -1,0 +1,11 @@
+// out[r, j] = w[ids[r], j].
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer W { float w[]; };
+layout(std430, binding = 1) readonly buffer I { uint ids[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint d; };
+
+void main() {
+    FOR_EACH(n) o[i] = w[ids[i / d] * d + i % d];
+}

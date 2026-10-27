@@ -1,0 +1,31 @@
+// Кросс-энтропия по строкам: lse[r] = log Σ exp(x[r]), loss[r] = lse[r] − x[r, t[r]].
+// Строки с целью IGNORE (0xFFFFFFFF) дают 0. Среднее считает вызывающий код.
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer T { uint t[]; };
+layout(std430, binding = 2) writeonly buffer L { float lse[]; };
+layout(std430, binding = 3) writeonly buffer R { float loss[]; };
+layout(push_constant) uniform P { uint rows; uint v; };
+
+void main() {
+    FOR_ROWS(rows) {
+        uint tg = t[row];
+        if (tg == 0xFFFFFFFFu) {
+            if (gl_LocalInvocationID.x == 0u) { lse[row] = 0.0; loss[row] = 0.0; }
+            continue;
+        }
+        uint o = row * v;
+        float m = -1.0 / 0.0;
+        for (uint j = gl_LocalInvocationID.x; j < v; j += WG) m = max(m, x[o + j]);
+        m = group_max(m);
+        float s = 0.0;
+        for (uint j = gl_LocalInvocationID.x; j < v; j += WG) s += exp(x[o + j] - m);
+        s = group_sum(s);
+        if (gl_LocalInvocationID.x == 0u) {
+            float l = m + log(s);
+            lse[row] = l;
+            loss[row] = l - x[o + tg];
+        }
+    }
+}

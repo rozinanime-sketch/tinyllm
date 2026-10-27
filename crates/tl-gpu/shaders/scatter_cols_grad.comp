@@ -1,0 +1,15 @@
+// da[b, t, s] (+)= g[b, t, ids[b, s]].
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer I { uint ids[]; };
+layout(std430, binding = 2) buffer DA { float da[]; };
+layout(push_constant) uniform P { uint n; uint t; uint s; uint v; uint acc; };
+
+void main() {
+    FOR_EACH(n) {
+        uint row = i / s, si = i % s, bi = row / t;
+        float r = g[row * v + ids[bi * s + si]];
+        da[i] = acc != 0u ? da[i] + r : r;
+    }
+}

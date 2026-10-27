@@ -1,0 +1,18 @@
+// dw[v, j] (+)= Σ g[r, j] по строкам r, где ids[r] = v. Строки каждого токена заранее
+// собраны процессором: rows[starts[v] .. starts[v + 1]] (как CSR). Без атомарных операций.
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer S { uint starts[]; };
+layout(std430, binding = 2) readonly buffer R { uint rows[]; };
+layout(std430, binding = 3) buffer DW { float dw[]; };
+layout(push_constant) uniform P { uint n; uint d; uint acc; };
+
+void main() {
+    FOR_EACH(n) {
+        uint tok = i / d, j = i % d;
+        float s = 0.0;
+        for (uint k = starts[tok]; k < starts[tok + 1u]; k++) s += g[rows[k] * d + j];
+        dw[i] = acc != 0u ? dw[i] + s : s;
+    }
+}

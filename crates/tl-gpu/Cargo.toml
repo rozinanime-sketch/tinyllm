@@ -10,3 +10,4 @@ build = "build.rs"
 
 [dev-dependencies]
 tl-tensor = { path = "../tl-tensor" }
+tl-nn = { path = "../tl-nn" }

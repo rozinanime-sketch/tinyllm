@@ -1,0 +1,22 @@
+// y = log(σ(gate) · softmax(z) + (1 − σ(gate)) · c + eps) по строкам (копирующая голова).
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer Z { float z[]; };
+layout(std430, binding = 1) readonly buffer S { float gate[]; };
+layout(std430, binding = 2) readonly buffer C { float c[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint v; float eps; };
+
+void main() {
+    FOR_ROWS(rows) {
+        uint o = row * v;
+        float g = 1.0 / (1.0 + exp(-gate[row]));
+        float m = -1.0 / 0.0;
+        FOR_COLS(v) m = max(m, z[o + j]);
+        m = group_max(m);
+        float s = 0.0;
+        FOR_COLS(v) s += exp(z[o + j] - m);
+        s = group_sum(s);
+        FOR_COLS(v) y[o + j] = log(g * exp(z[o + j] - m) / s + (1.0 - g) * c[o + j] + eps);
+    }
+}
