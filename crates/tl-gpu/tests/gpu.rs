@@ -112,3 +112,34 @@ fn split_k_weight_gradients_match_cpu() {
         }
     }
 }
+
+/// Умножение с арифметикой fp16: та же раскладка, ошибка — как у fp16 (~1e-3 от размера чисел).
+#[test]
+fn fp16_gemm_matches_cpu_within_half_precision() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.has_fp16() {
+        eprintln!("skipping: no fp16 arithmetic");
+        return;
+    }
+    let mut rng = Rng::new(13);
+    for &(m, k, n) in &[(256, 512, 256), (132, 36, 260), (4, 4, 4), (300, 1024, 128)] {
+        for a_trans in [false, true] {
+            for b_trans in [false, true] {
+                for accumulate in [false, true] {
+                    let a = random(m * k, &mut rng);
+                    let b = random(k * n, &mut rng);
+                    let c0 = random(m * n, &mut rng);
+                    let mut want = if accumulate { c0.clone() } else { vec![0.0; m * n] };
+                    tl_tensor::gemm(&a, a_trans, &b, b_trans, &mut want, m, k, n);
+                    let (ga, gb, gc) = (gpu.upload(&a), gpu.upload(&b), gpu.upload(&c0));
+                    let mut batch = gpu.batch();
+                    batch.gemm_tiled(&ga, a_trans, &gb, b_trans, &gc, 1, m, k, n, accumulate, Tile::T128H);
+                    batch.submit();
+                    let d = max_diff(&gc.download(), &want);
+                    let size = want.iter().fold(0.0f32, |s, x| s.max(x.abs()));
+                    assert!(d < 4e-3 * size.max(1.0), "{m}×{k}×{n} at={a_trans} bt={b_trans} acc={accumulate}: diff {d} of {size}");
+                }
+            }
+        }
+    }
+}

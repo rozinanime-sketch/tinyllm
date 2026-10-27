@@ -24,6 +24,9 @@ fn main() {
     let model = Model::new(cfg.clone(), &mut rng);
     if args.iter().any(|a| a == "gpu") {
         println!("GPU: {}", model.to_gpu().expect("no GPU"));
+        if args.iter().any(|a| a == "fp16") {
+            println!("fp16 matmul: {}", tl_tensor::gpu::set_fp16(true));
+        }
     }
     let mut opt = AdamW::new(model.parameters(), AdamWConfig::default());
     let n = batch * seq;

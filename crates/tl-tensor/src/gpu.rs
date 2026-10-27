@@ -44,6 +44,12 @@ fn with<R>(f: impl FnOnce(&mut Device) -> R) -> R {
     })
 }
 
+/// Умножение матриц в fp16, где оно быстрее (см. `tl_gpu::Gpu::set_fp16`). Возвращает,
+/// включено ли (без арифметики fp16 на видеокарте — нет).
+pub fn set_fp16(on: bool) -> bool {
+    with(|dev| dev.gpu.set_fp16(on))
+}
+
 /// Есть ли видеокарта; `Ok` — её название.
 pub fn available() -> Result<String, String> {
     DEVICE.with(|d| {

@@ -34,6 +34,8 @@ pub struct TrainConfig {
     pub sample_tokens: usize,
     pub out_dir: PathBuf,
     pub seed: u64,
+    /// Умножение матриц в fp16 на видеокарте (с масштабированием loss, см. [`LossScale`]).
+    pub fp16: bool,
 }
 
 impl Default for TrainConfig {
@@ -54,7 +56,50 @@ impl Default for TrainConfig {
             sample_tokens: 60,
             out_dir: PathBuf::from("data/models/run"),
             seed: 1,
+            fp16: false,
         }
+    }
+}
+
+/// Масштаб loss при обучении в fp16 (dynamic loss scaling, Micikevicius и др., 2017).
+/// Градиенты меньше ~6e-5 в fp16 теряют точность, а меньше ~6e-8 обнуляются, поэтому
+/// обратный проход идёт по loss · scale, а перед шагом оптимизатора градиенты делятся на scale.
+/// Если где-то вышла бесконечность — шаг пропускается и масштаб уменьшается вдвое;
+/// после `GROW_EVERY` удачных шагов подряд — снова растёт.
+pub struct LossScale {
+    pub scale: f32,
+    good: usize,
+    pub skipped: usize,
+}
+
+impl LossScale {
+    const START: f32 = 1024.0;
+    const MAX: f32 = 65536.0;
+    const GROW_EVERY: usize = 500;
+
+    pub fn new() -> LossScale {
+        LossScale { scale: Self::START, good: 0, skipped: 0 }
+    }
+
+    /// Итог шага по сумме квадратов градиентов (уже без масштаба): `true` — шаг делать.
+    pub fn update(&mut self, grad_sq: f64) -> bool {
+        if !grad_sq.is_finite() {
+            self.scale = (self.scale / 2.0).max(1.0);
+            self.good = 0;
+            self.skipped += 1;
+            return false;
+        }
+        self.good += 1;
+        if self.good.is_multiple_of(Self::GROW_EVERY) {
+            self.scale = (self.scale * 2.0).min(Self::MAX);
+        }
+        true
+    }
+}
+
+impl Default for LossScale {
+    fn default() -> Self {
+        LossScale::new()
     }
 }
 
@@ -99,6 +144,11 @@ pub fn train(
         cfg.steps
     );
 
+    // fp16 — только если видеокарта его умеет; без него масштаб 1 и шаги не пропускаются
+    let mut scaler = (cfg.fp16 && tl_tensor::gpu::set_fp16(true)).then(LossScale::new);
+    if cfg.fp16 {
+        println!("fp16 matmul: {}", if scaler.is_some() { "on, loss scaling from 1024" } else { "not supported by this GPU" });
+    }
     let started = Instant::now();
     let mut window_start = Instant::now();
     let mut window_loss = 0.0f32;
@@ -113,15 +163,34 @@ pub fn train(
 
         // градиенты нескольких батчей складываются сами: accum_grad их суммирует
         let mut step_loss = 0.0;
+        let scale = scaler.as_ref().map_or(1.0, |s| s.scale);
         for _ in 0..cfg.accum {
             let b = train_data.sample(cfg.batch, &mut rng);
             window_tokens += b.ids.len();
-            let loss = model.loss(&b.ids, &b.targets, b.batch).mul_scalar(1.0 / cfg.accum as f32);
+            let loss = model.loss(&b.ids, &b.targets, b.batch).mul_scalar(scale / cfg.accum as f32);
             loss.backward();
-            step_loss += loss.item();
+            step_loss += loss.item() / scale;
         }
-        let grad_norm = if cfg.clip > 0.0 { clip_grad_norm(opt.params(), cfg.clip) } else { 0.0 };
-        opt.step();
+        // переполнение в fp16 — шаг оптимизатора пропускается, градиенты обнулятся в начале следующего
+        let finite = match scaler.as_mut() {
+            Some(s) => {
+                for p in opt.params() {
+                    p.scale_grad(1.0 / scale);
+                }
+                s.update(tl_tensor::Tensor::grad_sq_sum_all(opt.params()))
+            }
+            None => true,
+        };
+        let grad_norm = if !finite {
+            f32::NAN
+        } else if cfg.clip > 0.0 {
+            clip_grad_norm(opt.params(), cfg.clip)
+        } else {
+            0.0
+        };
+        if finite {
+            opt.step();
+        }
 
         window_loss += step_loss;
         window_steps += 1;
@@ -133,8 +202,9 @@ pub fn train(
             let tps = window_tokens as f32 / secs;
             let avg = window_loss / window_steps as f32;
             let eta = started.elapsed().as_secs_f32() / done as f32 * (cfg.steps - done) as f32;
+            let fp16 = scaler.as_ref().map_or(String::new(), |s| format!(" | scale {} skipped {}", s.scale, s.skipped));
             println!(
-                "step {done:>6}/{} | loss {avg:.4} | lr {lr:.2e} | grad {grad_norm:.2} | {tps:.0} tok/s | ETA {}",
+                "step {done:>6}/{} | loss {avg:.4} | lr {lr:.2e} | grad {grad_norm:.2} | {tps:.0} tok/s | ETA {}{fp16}",
                 cfg.steps,
                 fmt_duration(eta)
             );

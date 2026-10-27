@@ -70,6 +70,8 @@ struct Ctx {
     allocations: Cell<u64>,
     /// Делить ли длинное k в градиентах весов (split-K); `TL_SPLITK=0` — выключить, для сравнения.
     split_k: bool,
+    /// Умножать в fp16, где это быстрее (см. [`Gpu::set_fp16`]).
+    fp16: Cell<bool>,
     /// С `TL_GPU_PROFILE=1` — время видеокарты по ядрам: имя -> (секунды, запуски).
     profile: Option<RefCell<BTreeMap<&'static str, (f64, u64)>>>,
 }
@@ -476,12 +478,16 @@ pub enum Tile {
     T128,
     /// 128×128 с чтением по 4 числа; только если m, k, n кратны 4.
     T128V4,
+    /// Как T128V4, но арифметика fp16 (см. [`Gpu::has_fp16`]); память по-прежнему fp32.
+    T128H,
 }
 
 /// Видеокарта.
 pub struct Gpu {
     // ядра объявлены раньше ctx, чтобы уничтожаться раньше устройства
     kernels: Kernels,
+    /// Умножение с арифметикой fp16 (если видеокарта умеет), см. `gemm.comp` с HALF.
+    gemm_f16: Option<Kernel>,
     ctx: Rc<Ctx>,
     name: String,
 }
@@ -556,16 +562,38 @@ impl Gpu {
                 queueCount: 1,
                 pQueuePriorities: &priority,
             };
+            // арифметика fp16 в шейдерах (VK_KHR_shader_float16_int8): у Turing — вдвое быстрее fp32
+            // на парах чисел. Нет её — ядра fp16 просто не создаются
+            let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features {
+                sType: vk::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+                pNext: null_mut(),
+                shaderFloat16: 0,
+                shaderInt8: 0,
+            };
+            let mut features = vk::PhysicalDeviceFeatures2 {
+                sType: vk::STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                pNext: &mut f16 as *mut _ as *mut c_void,
+                features: [0; 55],
+            };
+            vk::vkGetPhysicalDeviceFeatures2(pd, &mut features);
+            let fp16 = f16.shaderFloat16 != 0 && std::env::var("TL_FP16").map_or(true, |v| v != "0");
+            let enable = vk::PhysicalDeviceShaderFloat16Int8Features {
+                sType: vk::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+                pNext: null_mut(),
+                shaderFloat16: 1,
+                shaderInt8: 0,
+            };
+            let ext = [c"VK_KHR_shader_float16_int8".as_ptr()];
             let dinfo = vk::DeviceCreateInfo {
                 sType: vk::STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                pNext: null(),
+                pNext: if fp16 { &enable as *const _ as *const c_void } else { null() },
                 flags: 0,
                 queueCreateInfoCount: 1,
                 pQueueCreateInfos: &qinfo,
                 enabledLayerCount: 0,
                 ppEnabledLayerNames: null(),
-                enabledExtensionCount: 0,
-                ppEnabledExtensionNames: null(),
+                enabledExtensionCount: fp16 as u32,
+                ppEnabledExtensionNames: ext.as_ptr(),
                 pEnabledFeatures: null(),
             };
             let mut device = null_mut();
@@ -643,13 +671,33 @@ impl Gpu {
                 pool: RefCell::new(HashMap::new()),
                 allocations: Cell::new(0),
                 split_k: std::env::var("TL_SPLITK").map_or(true, |v| v != "0"),
+                fp16: Cell::new(false),
                 profile: (std::env::var("TL_GPU_PROFILE").is_ok_and(|v| v != "0") && queries.is_some())
                     .then(|| RefCell::new(BTreeMap::new())),
                 busy: Cell::new(false),
             });
             let kernels = Kernels::new(&ctx)?;
-            Ok(Gpu { kernels, ctx, name })
+            let gemm_f16 = if fp16 {
+                let spv = include_bytes!(concat!(env!("OUT_DIR"), "/gemm128h.spv"));
+                Some(Kernel::new(&ctx, spv, 3, 7, "gemm128h")?)
+            } else {
+                None
+            };
+            Ok(Gpu { kernels, gemm_f16, ctx, name })
         }
+    }
+
+    /// Есть ли арифметика fp16 (ядро [`Tile::T128H`]).
+    pub fn has_fp16(&self) -> bool {
+        self.gemm_f16.is_some()
+    }
+
+    /// Умножать матрицы в fp16, где это быстрее (k ≥ 256, размеры кратны 4). Числа в памяти
+    /// остаются fp32; маленькие (< 6e-5) теряют точность, поэтому при обучении градиенты
+    /// нужно масштабировать (loss scaling). Возвращает, включено ли.
+    pub fn set_fp16(&self, on: bool) -> bool {
+        self.ctx.fp16.set(on && self.has_fp16());
+        self.ctx.fp16.get()
     }
 
     /// Название устройства, например «NVIDIA GeForce GTX 1650».
@@ -940,7 +988,11 @@ impl Batch<'_> {
     ) {
         assert!(a.len() >= batch * m * k && b.len() >= batch * k * n && c.len() >= batch * m * n, "gemm: buffers too small");
         let tile = match tile {
-            Tile::Auto => auto_tile(batch, m, k, n),
+            Tile::Auto => match auto_tile(batch, m, k, n) {
+                // у короткого k (внимание, k = 64) fp16 не быстрее
+                Tile::T128V4 if self.gpu.ctx.fp16.get() && k >= 256 => Tile::T128H,
+                t => t,
+            },
             t => t,
         };
         let ks = &self.gpu.kernels;
@@ -950,6 +1002,10 @@ impl Batch<'_> {
             Tile::T128V4 => {
                 assert!(m.is_multiple_of(4) && k.is_multiple_of(4) && n.is_multiple_of(4), "T128V4 needs m, k, n divisible by 4");
                 (&ks.gemm128v4, 128)
+            }
+            Tile::T128H => {
+                assert!(m.is_multiple_of(4) && k.is_multiple_of(4) && n.is_multiple_of(4), "T128H needs m, k, n divisible by 4");
+                (self.gpu.gemm_f16.as_ref().expect("this GPU has no fp16 arithmetic"), 128)
             }
         };
         let flags = a_trans as u32 | (b_trans as u32) << 1 | (accumulate as u32) << 2;

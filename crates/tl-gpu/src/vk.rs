@@ -55,6 +55,8 @@ pub const STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+pub const STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
+pub const STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000;
 
 pub const PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 pub const PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
@@ -208,6 +210,24 @@ pub struct DeviceCreateInfo {
     pub enabledExtensionCount: u32,
     pub ppEnabledExtensionNames: *const *const c_char,
     pub pEnabledFeatures: *const c_void,
+}
+
+/// VkPhysicalDeviceFeatures2: базовые возможности (55 флагов VkBool32) нам не нужны,
+/// важна цепочка pNext с расширенными.
+#[repr(C)]
+pub struct PhysicalDeviceFeatures2 {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub features: [u32; 55],
+}
+
+/// VkPhysicalDeviceShaderFloat16Int8Features (VK_KHR_shader_float16_int8): арифметика fp16 в шейдерах.
+#[repr(C)]
+pub struct PhysicalDeviceShaderFloat16Int8Features {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub shaderFloat16: u32,
+    pub shaderInt8: u32,
 }
 
 #[repr(C)]
@@ -429,6 +449,7 @@ extern "C" {
     pub fn vkDestroyInstance(instance: Instance, alloc: Alloc);
     pub fn vkEnumeratePhysicalDevices(instance: Instance, count: *mut u32, out: *mut PhysicalDevice) -> Result;
     pub fn vkGetPhysicalDeviceProperties(pd: PhysicalDevice, out: *mut PhysicalDeviceProperties);
+    pub fn vkGetPhysicalDeviceFeatures2(pd: PhysicalDevice, out: *mut PhysicalDeviceFeatures2);
     pub fn vkGetPhysicalDeviceQueueFamilyProperties(pd: PhysicalDevice, count: *mut u32, out: *mut QueueFamilyProperties);
     pub fn vkGetPhysicalDeviceMemoryProperties(pd: PhysicalDevice, out: *mut PhysicalDeviceMemoryProperties);
 

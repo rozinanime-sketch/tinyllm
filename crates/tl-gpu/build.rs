@@ -8,6 +8,7 @@ use std::process::Command;
 const VARIANTS: &[(&str, &str, &[&str])] = &[
     ("gemm128", "gemm.comp", &["-DTM=8", "-DTN=8"]),
     ("gemm128v4", "gemm.comp", &["-DTM=8", "-DTN=8", "-DVEC4"]),
+    ("gemm128h", "gemm.comp", &["-DTM=8", "-DTN=8", "-DVEC4", "-DHALF", "-DBK=32"]),
 ];
 
 fn compile(src: &Path, spv: &Path, defines: &[&str]) {

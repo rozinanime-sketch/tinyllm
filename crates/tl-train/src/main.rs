@@ -310,6 +310,7 @@ fn train_config(a: &mut Args, d: TrainConfig) -> Result<TrainConfig> {
         sample_tokens: a.get("sample-tokens", d.sample_tokens)?,
         out_dir: PathBuf::from(a.get("out", d.out_dir.display().to_string())?),
         seed: a.get("seed", d.seed)?,
+        fp16: a.get("fp16", d.fp16)?,
     })
 }
 

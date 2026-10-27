@@ -10,7 +10,18 @@
 // Параметры подобраны перебором (examples/sweep_gemm.rs): ~1,9 TFLOPS при потолке карты ~2,8.
 // Сборки: gemm.spv — плитка 64×64 (4×4 на поток), gemm128.spv — 128×128 (8×8 на поток),
 // gemm128v4.spv — то же с чтением по 4 числа (VEC4; размеры кратны 4).
+// gemm128h.spv (HALF, вместе с VEC4, BK=32) — в памяти fp32, в общей памяти группы fp16, умножение
+// парами f16vec2 (у Turing вдвое быстрее fp32); сумма плитки по BK — в fp16, к накопителю
+// результата она прибавляется в fp32, так ошибка не растёт с k. B в общей памяти лежит
+// парами, как их берёт поток: собирать пару из двух чисел съедало весь выигрыш (было 0.9×),
+// а A парами — в 2.4 раза медленнее. На формах medium 1.2–1.5× к fp32, ошибка ~1e-3.
 #version 450
+#ifdef HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SH float16_t
+#else
+#define SH float
+#endif
 #ifndef TM
 #define TM 4
 #endif
@@ -40,8 +51,17 @@ layout(push_constant) uniform P {
 const uint BM = 16 * TM, BN = 16 * TN;
 const uint LOADS_A = BK * BM / 256, LOADS_B = BK * BN / 256;
 // +1: соседние потоки пишут в разные банки общей памяти
-shared float As[BK][BM + 1];
-shared float Bs[BK][BN + 1];
+shared SH As[BK][BM + 1];
+#ifdef HALF
+// B парами: в [kk][16p + t] — столбцы t + 32p и t + 32p + 16 (пара одного потока, см. multiply)
+shared f16vec2 Bs2[BK][BN / 2 + 1];
+void put_b(uint kk, uint j, float v) {
+    uint q = j / 16u, t = j % 16u;
+    Bs2[kk][(q / 2u) * 16u + t][q % 2u] = float16_t(v);
+}
+#else
+shared SH Bs[BK][BN + 1];
+#endif
 
 #ifdef VEC4
 const uint LA = LOADS_A / 4, LB = LOADS_B / 4;
@@ -81,20 +101,27 @@ void store_tiles(vec4 ra[LA], vec4 rb[LB], bool at, bool bt, uint tid) {
         uint idx = tid + 256u * r;
         if (at) {
             uint kk = idx / (BM / 4), i = (idx % (BM / 4)) * 4;
-            for (uint c = 0; c < 4; c++) As[kk][i + c] = ra[r][c];
+            for (uint c = 0; c < 4; c++) As[kk][i + c] = SH(ra[r][c]);
         } else {
             uint i = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
-            for (uint c = 0; c < 4; c++) As[kk + c][i] = ra[r][c];
+            for (uint c = 0; c < 4; c++) As[kk + c][i] = SH(ra[r][c]);
         }
     }
     for (uint r = 0; r < LB; r++) {
         uint idx = tid + 256u * r;
         if (bt) {
             uint j = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
+#ifdef HALF
+            for (uint c = 0; c < 4; c++) put_b(kk + c, j, rb[r][c]);
+        } else {
+            uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
+            for (uint c = 0; c < 4; c++) put_b(kk, j + c, rb[r][c]);
+#else
             for (uint c = 0; c < 4; c++) Bs[kk + c][j] = rb[r][c];
         } else {
             uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
             for (uint c = 0; c < 4; c++) Bs[kk][j + c] = rb[r][c];
+#endif
         }
     }
 }
@@ -143,6 +170,24 @@ void store_tiles(float ra[LOADS_A], float rb[LOADS_B], bool at, bool bt, uint ti
 
 #endif
 
+#ifdef HALF
+// столбцы tx + 16·2p и tx + 16·(2p+1) потока — пара f16vec2: одно умножение-сложение на два числа
+void multiply(inout float acc[TM][TN], uint tx, uint ty) {
+    f16vec2 part[TM][TN / 2];
+    for (uint r = 0; r < TM; r++) for (uint p = 0; p < TN / 2; p++) part[r][p] = f16vec2(0.0hf);
+    for (uint kk = 0; kk < BK; kk++) {
+        float16_t av[TM];
+        f16vec2 bv[TN / 2];
+        for (uint r = 0; r < TM; r++) av[r] = As[kk][ty + 16u * r];
+        for (uint p = 0; p < TN / 2; p++) bv[p] = Bs2[kk][16u * p + tx];
+        for (uint r = 0; r < TM; r++) for (uint p = 0; p < TN / 2; p++) part[r][p] = fma(f16vec2(av[r]), bv[p], part[r][p]);
+    }
+    for (uint r = 0; r < TM; r++) for (uint p = 0; p < TN / 2; p++) {
+        acc[r][2u * p] += float(part[r][p].x);
+        acc[r][2u * p + 1u] += float(part[r][p].y);
+    }
+}
+#else
 void multiply(inout float acc[TM][TN], uint tx, uint ty) {
     for (uint kk = 0; kk < BK; kk++) {
         float av[TM], bv[TN];
@@ -151,6 +196,7 @@ void multiply(inout float acc[TM][TN], uint tx, uint ty) {
         for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) acc[r][q] += av[r] * bv[q];
     }
 }
+#endif
 
 void main() {
     uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
