@@ -46,6 +46,8 @@ pub fn load_jsonl(path: &str) -> Result<Vec<SftExample>> {
 pub struct SftData {
     seqs: Vec<(Vec<usize>, Vec<usize>)>,
     pad: usize,
+    /// Дополнять каждый батч до этой длины, а не до самого длинного примера в нём.
+    fixed_len: Option<usize>,
     /// Сколько примеров не влезло в контекст модели и было пропущено.
     pub skipped: usize,
 }
@@ -71,7 +73,25 @@ impl SftData {
         if seqs.is_empty() {
             return Err("no SFT example fits into the model context".into());
         }
-        Ok(SftData { seqs, pad: eot, skipped })
+        Ok(SftData { seqs, pad: eot, fixed_len: None, skipped })
+    }
+
+    /// Все батчи — одной длины, самого длинного примера (округлённой вверх до 16).
+    /// На видеокарте это быстрее, хотя считается больше: при каждый раз новой длине пул
+    /// буферов не находит готовых, видеопамять забивается буферами прошлых размеров и
+    /// раз за разом освобождается целиком — шаг medium был в 1.6 раза медленнее.
+    pub fn fixed_length(mut self, max_len: usize) -> SftData {
+        let longest = self.seqs.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
+        self.fixed_len = Some(longest.div_ceil(16).saturating_mul(16).min(max_len));
+        self
+    }
+
+    /// Длины примеров в токенах: (средняя, медиана, 90-й перцентиль, наибольшая).
+    pub fn length_stats(&self) -> (f32, usize, usize, usize) {
+        let mut lens: Vec<usize> = self.seqs.iter().map(|(ids, _)| ids.len()).collect();
+        lens.sort_unstable();
+        let mean = lens.iter().sum::<usize>() as f32 / lens.len() as f32;
+        (mean, lens[lens.len() / 2], lens[lens.len() * 9 / 10], lens[lens.len() - 1])
     }
 
     pub fn len(&self) -> usize {
@@ -84,11 +104,12 @@ impl SftData {
 }
 
 impl Batches for SftData {
-    /// Случайные примеры, дополненные до длины самого длинного в батче.
+    /// Случайные примеры, дополненные до длины самого длинного в батче (или до `fixed_len`).
     /// Дополнение стоит после примера, поэтому из-за причинной маски на него не влияет.
     fn sample(&self, batch: usize, rng: &mut Rng) -> Batch {
         let picked: Vec<&(Vec<usize>, Vec<usize>)> = (0..batch).map(|_| &self.seqs[rng.gen_range(self.seqs.len())]).collect();
-        let t = picked.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
+        let longest = picked.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
+        let t = self.fixed_len.map_or(longest, |f| f.max(longest));
         let mut ids = Vec::with_capacity(batch * t);
         let mut targets = Vec::with_capacity(batch * t);
         for (i, tg) in picked {

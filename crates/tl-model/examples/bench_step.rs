@@ -1,5 +1,6 @@
 //! Сколько времени занимает один шаг обучения (forward + backward + AdamW).
 //! Запуск: cargo run --release -p tl-model --example bench_step [debug|small|medium] [batch] [seq] [copy] [gpu] [clip|clip-old]
+//! vary — длина каждого шага случайная от seq·0.8 до seq (как батчи SFT, дополненные до самого длинного)
 //! clip — с отсечением нормы градиентов (одна синхронизация), clip-old — норма по одному параметру
 
 use std::time::Instant;
@@ -31,8 +32,9 @@ fn main() {
 
     println!("{} params, batch {batch} × seq {seq} = {n} tokens/step", model.num_params());
     let clip = args.iter().find(|a| a.starts_with("clip")).cloned();
+    let vary = args.iter().any(|a| a == "vary");
     let params = model.parameters();
-    let steps = 5;
+    let steps: usize = std::env::var("TL_BENCH_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
     // первый шаг — прогрев (видеокарта поднимает частоту, пул буферов заполняется)
     let loss = model.loss(&ids, &targets, batch);
     loss.backward();
@@ -41,9 +43,13 @@ fn main() {
     loss.item();
     let mut fwd = 0.0;
     let mut total = 0.0;
+    let mut tokens = 0;
     for _ in 0..steps {
+        let t = if vary { seq - rng.gen_range(seq / 5 + 1) } else { seq };
+        let (ids, targets) = (&ids[..batch * t], &targets[..batch * t]);
+        tokens += batch * t;
         let t0 = Instant::now();
-        let loss = model.loss(&ids, &targets, batch);
+        let loss = model.loss(ids, targets, batch);
         loss.item(); // на видеокарте операции ленивые: ждём, чтобы честно замерить прямой проход
         let t1 = Instant::now();
         opt.zero_grad();
@@ -64,7 +70,7 @@ fn main() {
         total += t0.elapsed().as_secs_f64();
     }
     let (fwd, total) = (fwd / steps as f64, total / steps as f64);
-    println!("forward {fwd:.2}s, full step {total:.2}s, {:.0} tokens/s", n as f64 / total);
+    println!("forward {fwd:.2}s, full step {total:.2}s, {:.0} tokens/s", tokens as f64 / steps as f64 / total);
     if std::env::var("TL_PROFILE").is_ok() {
         print!("{}", tl_tensor::profile_report());
     }

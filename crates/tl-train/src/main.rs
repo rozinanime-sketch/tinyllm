@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 use tl_model::{Config, Model};
+use tl_nn::Module;
 use tl_tensor::Rng;
 use tl_tokenizer::Tokenizer;
 use tl_train::{
@@ -28,6 +29,7 @@ const USAGE: &str = "usage:
       --qa-data DIR --qa-rate F (0)  share of rows with QA pairs from DIR/train.jsonl; --eval-qa N (100) on DIR/eval.jsonl
   tl-train sft --init <model.tlm> --tokenizer <tok.bpe> [--data DIR (data/sft)] [--eval-qa N (100)]
       same training options; defaults: --steps 2000 --batch 8 --lr 3e-4 --warmup 50 --eval-every 250
+      --pad fixed|longest (fixed on GPU): pad every batch to the longest example of the data, or of the batch
   tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)]
   tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
       [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N]";
@@ -160,11 +162,24 @@ fn run(args: Vec<String>) -> Result<()> {
             let model = model_from_args(&mut a, &tok)?;
             let train_ex = load_jsonl(&data_dir.join("train.jsonl").display().to_string())?;
             let eval_ex = load_jsonl(&data_dir.join("eval.jsonl").display().to_string())?;
-            let tr = SftData::new(&train_ex, &tok, model.cfg.max_seq_len)?;
-            let va = SftData::new(&eval_ex, &tok, model.cfg.max_seq_len)?;
+            let mut tr = SftData::new(&train_ex, &tok, model.cfg.max_seq_len)?;
+            let mut va = SftData::new(&eval_ex, &tok, model.cfg.max_seq_len)?;
             if tr.skipped + va.skipped > 0 {
                 println!("skipped {} train / {} eval examples longer than the context", tr.skipped, va.skipped);
             }
+            // fixed — все батчи одной длины (быстрее на видеокарте), longest — до самого длинного в батче
+            let on_gpu = model.parameters().first().is_some_and(|p| p.is_gpu());
+            let pad = a.get("pad", if on_gpu { "fixed".to_string() } else { "longest".to_string() })?;
+            let (mean, p50, p90, max) = tr.length_stats();
+            match pad.as_str() {
+                "fixed" => {
+                    tr = tr.fixed_length(model.cfg.max_seq_len);
+                    va = va.fixed_length(model.cfg.max_seq_len);
+                }
+                "longest" => {}
+                other => return Err(format!("--pad {other}: expected fixed or longest").into()),
+            }
+            println!("example tokens: mean {mean:.0}, median {p50}, p90 {p90}, max {max}; batches padded: {pad}");
             let qa_n = a.get("eval-qa", 100usize)?;
             let defaults = TrainConfig {
                 steps: 2000,
