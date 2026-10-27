@@ -1,0 +1,15 @@
+// Запись на место: dst[rows[i], h, starts[i] + j, d] = src[i, h, j, d].
+// dst [N, H, T, D] (например, KV-кэш), src [n, H, t, D]; at — пары (rows[i], starts[i]).
+#version 450
+#include "elementwise.glsl"
+layout(std430, binding = 0) buffer Dst { float dst[]; };
+layout(std430, binding = 1) readonly buffer Src { float src[]; };
+layout(std430, binding = 2) readonly buffer At { uint at[]; };
+layout(push_constant) uniform P { uint n; uint h; uint t; uint d; uint dst_t; };
+
+void main() {
+    FOR_EACH(n * h * t * d) {
+        uint dd = i % d, j = (i / d) % t, hh = (i / (d * t)) % h, s = i / (d * t * h);
+        dst[((at[2u * s] * h + hh) * dst_t + at[2u * s + 1u] + j) * d + dd] = src[i];
+    }
+}

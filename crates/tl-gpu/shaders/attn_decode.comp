@@ -1,0 +1,48 @@
+// Внимание одного нового токена по KV-кэшу: для строки (b, h)
+// o = softmax(scale · q · K[0..=pos[b]]ᵀ) · V[0..=pos[b]].
+// q [B, H, D], K и V [B, H, T, D], pos [B], o [B, H, D]. Одна группа на (b, h).
+// Через обычное умножение матриц это строка на матрицу: плитка 128×128 считала бы
+// 127 строк впустую, а маска по невидимым позициям — лишние ключи.
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer Pos { uint pos[]; };
+layout(std430, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint b; uint h; uint t; uint d; float scale; };
+
+#define MAX_T 2048u
+shared float sc[MAX_T];
+
+void main() {
+    uint l = gl_LocalInvocationID.x;
+    FOR_ROWS(b * h) {
+        uint n = min(pos[row / h] + 1u, t);
+        uint qo = row * d, ko = row * t * d;
+        float m = -3.4e38;
+        for (uint j = l; j < n; j += WG) {
+            float s = 0.0;
+            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+            s *= scale;
+            sc[j] = s;
+            m = max(m, s);
+        }
+        m = group_max(m);
+        float sum = 0.0;
+        for (uint j = l; j < n; j += WG) {
+            float e = exp(sc[j] - m);
+            sc[j] = e;
+            sum += e;
+        }
+        sum = group_sum(sum);
+        memoryBarrierShared();
+        barrier();
+        for (uint c = l; c < d; c += WG) {
+            float acc = 0.0;
+            for (uint j = 0u; j < n; j++) acc += sc[j] * v[ko + j * d + c];
+            o[qo + c] = acc / sum;
+        }
+        barrier();
+    }
+}

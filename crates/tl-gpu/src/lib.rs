@@ -448,6 +448,8 @@ kernels! {
     fill: "fill", 1, 2;
     causal_softmax: "causal_softmax", 2, 3;
     causal_softmax_grad: "causal_softmax_grad", 3, 4;
+    write_rows: "write_rows", 3, 5;
+    attn_decode: "attn_decode", 5, 5;
 }
 
 /// Вариант ядра умножения матриц: размер плитки результата на рабочую группу.

@@ -28,7 +28,7 @@ use crate::{Config, INIT_STD};
 /// полагается на словарь и ведёт себя как без головы.
 const GATE_BIAS: f32 = 2.0;
 /// Защита от log(0).
-const EPS: f32 = 1e-9;
+pub(crate) const EPS: f32 = 1e-9;
 
 pub struct CopyHead {
     pub wq: Linear,
@@ -91,7 +91,7 @@ impl CopyHead {
         cache.ids.extend_from_slice(ids);
     }
 
-    fn scale(&self) -> f32 {
+    pub(crate) fn scale(&self) -> f32 {
         1.0 / (self.dim as f32).sqrt()
     }
 

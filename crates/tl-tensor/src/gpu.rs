@@ -202,6 +202,22 @@ pub(crate) fn matmul(a: &Tensor, b: &Tensor, shape: Vec<usize>) -> Tensor {
     Tensor::from_gpu_op(out, shape, Op::MatMul(a.clone(), b.clone()))
 }
 
+/// a · bᵀ без копии bᵀ: ядро читает b транспонированной. Без градиента.
+pub(crate) fn matmul_t(a: &Tensor, b: &Tensor, shape: Vec<usize>) -> Tensor {
+    let (na, nb) = (a.ndim(), b.ndim());
+    let (batch, b_batch) = (numel(&a.shape()[..na - 2]), numel(&b.shape()[..nb - 2]));
+    let (m, k, n) = (a.shape()[na - 2], a.shape()[na - 1], b.shape()[nb - 2]);
+    let (ba, bb, out) = (buf(a), buf(b), alloc(batch * m * n));
+    record(|r| {
+        if b_batch == 1 {
+            r.gemm(&ba, false, &bb, true, &out, batch * m, k, n, false);
+        } else {
+            r.gemm_batched(&ba, false, &bb, true, &out, batch, m, k, n, false);
+        }
+    });
+    Tensor::from_gpu_op(out, shape, Op::Leaf)
+}
+
 /// Отпускает буфер входа `x`, который новой операции не нужен для обратного прохода, —
 /// если `x` временный: кроме `owners` ссылок, взятых новой операцией, и ссылки вызывающего
 /// на него никто не ссылается, значит, его данные больше никто не прочтёт. Свой выход
@@ -304,6 +320,25 @@ pub(crate) fn scatter_cols(a: &Tensor, ids: &[usize], v: usize) -> Tensor {
         r.scatter_cols(&ba, (&pos, &starts, &uid, idx.rows_at), b, t, s, v, &out);
     });
     Tensor::from_gpu_op(out, vec![b, t, v], Op::ScatterCols(a.clone(), ids.to_vec()))
+}
+
+/// См. [`Tensor::attn_decode`].
+pub(crate) fn attn_decode(q: &Tensor, k: &Tensor, v: &Tensor, pos: &[usize], scale: f32) -> Tensor {
+    let (b, h, t, d) = (k.shape()[0], k.shape()[1], k.shape()[2], k.shape()[3]);
+    let p: Vec<u32> = pos.iter().map(|&p| p as u32).collect();
+    let (bq, bk, bv, bp, out) = (buf(q), buf(k), buf(v), upload_u32(&p), alloc(b * h * d));
+    record(|r| r.attn_decode(&bq, &bk, &bv, &bp, b, h, t, d, scale, &out));
+    Tensor::from_gpu_op(out, q.shape().to_vec(), Op::Leaf)
+}
+
+/// См. [`Tensor::write_rows`]: dst [N, H, T, D] на видеокарте, src [n, H, t, D].
+pub(crate) fn write_rows(dst: &Tensor, src: &Tensor, rows: &[usize], starts: &[usize]) {
+    let (n, h, t, d) = (src.shape()[0], src.shape()[1], src.shape()[2], src.shape()[3]);
+    let at: Vec<u32> = rows.iter().zip(starts).flat_map(|(&r, &s)| [r as u32, s as u32]).collect();
+    let (bd, bs, ba) = (buf(dst), buf(src), upload_u32(&at));
+    let dst_t = dst.shape()[2];
+    record(|r| r.write_rows(&bd, &bs, &ba, n, h, t, d, dst_t));
+    dst.0.host_ok.set(false);
 }
 
 pub(crate) fn pointer_mix(z: &Tensor, gate: &Tensor, copy: &Tensor, eps: f32) -> Tensor {

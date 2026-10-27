@@ -30,7 +30,7 @@ const USAGE: &str = "usage:
   tl-train sft --init <model.tlm> --tokenizer <tok.bpe> [--data DIR (data/sft)] [--eval-qa N (100)]
       same training options; defaults: --steps 2000 --batch 8 --lr 3e-4 --warmup 50 --eval-every 250
       --pad fixed|longest (fixed on GPU): pad every batch to the longest example of the data, or of the batch
-  tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)]
+  tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)] [--gpu true]
   tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
       [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N]";
 
@@ -200,8 +200,12 @@ fn run(args: Vec<String>) -> Result<()> {
         ["eval-qa", model_path, tok_path, file] => {
             let n = a.get("n", 200usize)?;
             let show = a.get("show", 5usize)?;
+            let gpu = a.get("gpu", false)?;
             a.finish()?;
             let model = Model::load(model_path)?;
+            if gpu {
+                eprintln!("GPU: {}", model.to_gpu()?);
+            }
             let tok = Tokenizer::load(tok_path)?;
             let examples = load_jsonl(file)?;
             let m = eval_qa(&model, &tok, &examples, n, show);

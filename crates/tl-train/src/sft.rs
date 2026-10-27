@@ -198,18 +198,33 @@ pub fn answer(model: &Model, tok: &Tokenizer, prompt: &str, max_new: usize) -> S
     tok.decode(&out).trim().to_string()
 }
 
+/// Сколько ответов генерировать одной пачкой на видеокарте. Кэш medium на 32 строки — около
+/// 540 МБ; больше пачка уже не быстрее (100 ответов medium: по одному 44.6 с, пачкой 32 — 6.4 с).
+pub const QA_BATCH: usize = 32;
+
+/// Жадные ответы на несколько промптов, как [`answer`] у каждого. На видеокарте — пачками
+/// по [`QA_BATCH`]; на процессоре по одному: там внимание пачки по всему кэшу не окупается.
+pub fn answer_batch(model: &Model, tok: &Tokenizer, prompts: &[&str], max_new: usize) -> Vec<String> {
+    if !model.tok_emb.weight.is_gpu() {
+        return prompts.iter().map(|p| answer(model, tok, p, max_new)).collect();
+    }
+    let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
+    let ids: Vec<Vec<usize>> = prompts.iter().map(|p| tok.encode(p).into_iter().map(|t| t as usize).collect()).collect();
+    ids.chunks(QA_BATCH)
+        .flat_map(|chunk| model.generate_batch(chunk, max_new, eot))
+        .map(|out| tok.decode(&out.iter().map(|&t| t as u32).collect::<Vec<_>>()).trim().to_string())
+        .collect()
+}
+
 /// Прогоняет первые `n` примеров и считает метрики. Примеры, не влезающие в контекст, пропускаются.
 pub fn eval_qa(model: &Model, tok: &Tokenizer, examples: &[SftExample], n: usize, keep_mistakes: usize) -> QaMetrics {
     let mut m = QaMetrics::default();
-    for ex in examples {
-        if m.total == n {
-            break;
-        }
-        // промпт плюс запас на ответ должен влезть в окно, иначе начало источников обрежется
-        if tok.encode(&ex.prompt).len() + 64 > model.cfg.max_seq_len {
-            continue;
-        }
-        let got = answer(model, tok, &ex.prompt, 120);
+    // промпт плюс запас на ответ должен влезть в окно, иначе начало источников обрежется
+    let picked: Vec<&SftExample> =
+        examples.iter().filter(|ex| tok.encode(&ex.prompt).len() + 64 <= model.cfg.max_seq_len).take(n).collect();
+    let prompts: Vec<&str> = picked.iter().map(|ex| ex.prompt.as_str()).collect();
+    let answers = answer_batch(model, tok, &prompts, 120);
+    for (ex, got) in picked.into_iter().zip(answers) {
         let ok = got == ex.answer.trim();
         m.total += 1;
         m.exact += ok as usize;

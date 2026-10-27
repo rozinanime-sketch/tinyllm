@@ -321,6 +321,34 @@ impl Batch<'_> {
         self.run(&self.gpu.kernels.embedding, &[w, ids, out], &[n as u32, d as u32], flat_groups(n));
     }
 
+    /// Наибольшая длина кэша для [`Batch::attn_decode`] (оценки лежат в общей памяти группы).
+    pub const ATTN_DECODE_MAX_T: usize = 2048;
+
+    /// Внимание нового токена по кэшу: o[b, h] = softmax(scale · q[b, h] · K[b, h, ..=pos[b]]ᵀ) · V[b, h, ..=pos[b]].
+    /// q и o [B, H, D], K и V [B, H, T, D], `pos` — B позиций из `upload_u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_decode(&mut self, q: &Buffer, k: &Buffer, v: &Buffer, pos: &Buffer, b: usize, h: usize, t: usize, d: usize, scale: f32, o: &Buffer) {
+        assert!(t <= Self::ATTN_DECODE_MAX_T, "attn_decode: cache of {t} positions, at most {}", Self::ATTN_DECODE_MAX_T);
+        check(q, b * h * d, "attn_decode q");
+        check(k, b * h * t * d, "attn_decode k");
+        check(v, b * h * t * d, "attn_decode v");
+        check(pos, b, "attn_decode pos");
+        check(o, b * h * d, "attn_decode o");
+        let push = [b as u32, h as u32, t as u32, d as u32, scale.to_bits()];
+        self.run(&self.gpu.kernels.attn_decode, &[q, k, v, pos, o], &push, row_groups(b * h));
+    }
+
+    /// Запись на место: dst[rows[i], :, starts[i] + j, :] = src[i, :, j, :] для dst [N, H, dst_t, d]
+    /// и src [n, H, t, d]. `at` — пары (rows[i], starts[i]) из `upload_u32`. Нужна KV-кэшу.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_rows(&mut self, dst: &Buffer, src: &Buffer, at: &Buffer, n: usize, h: usize, t: usize, d: usize, dst_t: usize) {
+        let len = n * h * t * d;
+        check(src, len, "write_rows src");
+        check(at, 2 * n, "write_rows at");
+        let push = [n as u32, h as u32, t as u32, d as u32, dst_t as u32];
+        self.run(&self.gpu.kernels.write_rows, &[dst, src, at], &push, flat_groups(len));
+    }
+
     /// dw [V, d] (+)= Σ g по строкам каждого токена; `starts`, `rows` — из [`embedding_index`].
     pub fn embedding_grad(&mut self, g: &Buffer, starts: &Buffer, rows: &Buffer, d: usize, dw: &Buffer, acc: bool) {
         let n = (starts.len() - 1) * d;

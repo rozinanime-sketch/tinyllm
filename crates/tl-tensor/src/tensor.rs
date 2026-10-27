@@ -23,6 +23,11 @@ thread_local! {
 
 /// Выполняет `f`, не строя граф вычислений: результаты операций не требуют градиента
 /// и не держат ссылок на входы. Для генерации и оценки — быстрее и экономнее по памяти.
+/// Идёт ли сейчас вычисление внутри [`no_grad`].
+pub(crate) fn grad_disabled() -> bool {
+    NO_GRAD.with(|c| c.get())
+}
+
 pub fn no_grad<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {

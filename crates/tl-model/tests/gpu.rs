@@ -76,3 +76,27 @@ fn gpu_model_matches_cpu() {
 fn gpu_model_with_copy_head_matches_cpu() {
     check(true);
 }
+
+/// Генерация пачкой на видеокарте даёт те же токены, что на процессоре.
+fn check_generate(copy_head: bool) {
+    if let Err(e) = tl_tensor::gpu::available() {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let cpu = Model::new(Config { max_seq_len: 40, ..cfg(copy_head) }, &mut Rng::new(5));
+    let gpu = Model::new(Config { max_seq_len: 40, ..cfg(copy_head) }, &mut Rng::new(5));
+    gpu.to_gpu().unwrap();
+    let mut rng = Rng::new(6);
+    let prompts: Vec<Vec<usize>> = [3, 12, 7, 25].iter().map(|&n| (0..n).map(|_| rng.gen_range(50)).collect()).collect();
+    assert_eq!(gpu.generate_batch(&prompts, 15, Some(2)), cpu.generate_batch(&prompts, 15, Some(2)));
+}
+
+#[test]
+fn gpu_generate_batch_matches_cpu() {
+    check_generate(false);
+}
+
+#[test]
+fn gpu_generate_batch_matches_cpu_with_copy_head() {
+    check_generate(true);
+}

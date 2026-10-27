@@ -320,6 +320,26 @@ impl Tensor {
     }
 
     /// Транспонирование двух последних измерений.
+    /// self · otherᵀ (транспонируются две последние оси `other`). На видеокарте — без копии
+    /// otherᵀ: при генерации так не переписывается на каждом шаге весь кэш ключей.
+    /// Градиента нет: с ним — обычные `matmul` и `transpose`.
+    pub fn matmul_t(&self, other: &Tensor) -> Tensor {
+        let grad = !crate::tensor::grad_disabled() && (self.requires_grad() || other.requires_grad());
+        if grad || !crate::gpu::any(&[self, other]) {
+            return self.matmul(&other.transpose());
+        }
+        let (na, nb) = (self.ndim(), other.ndim());
+        assert!(na >= 2 && nb >= 2, "matmul_t needs at least 2D");
+        let (k, kb) = (self.shape()[na - 1], other.shape()[nb - 1]);
+        assert_eq!(k, kb, "matmul_t: inner dims {k} and {kb} differ");
+        let batch_a = &self.shape()[..na - 2];
+        let batch_b = &other.shape()[..nb - 2];
+        assert!(batch_b.iter().product::<usize>() == 1 || batch_a == batch_b, "matmul_t: batch dims {batch_a:?} and {batch_b:?}");
+        let mut shape = batch_a.to_vec();
+        shape.extend([self.shape()[na - 2], other.shape()[nb - 2]]);
+        crate::gpu::matmul_t(self, other, shape)
+    }
+
     pub fn transpose(&self) -> Tensor {
         assert!(self.ndim() >= 2, "transpose needs at least 2D");
         let mut shape = self.shape().to_vec();
@@ -537,6 +557,70 @@ impl Tensor {
             }
         });
         Tensor::from_op(out, self.shape().to_vec(), Op::PointerMix(self.clone(), gate.clone(), copy.clone(), eps))
+    }
+
+    /// Внимание одного нового токена на строку по KV-кэшу, без градиента: self — запросы
+    /// [B, H, 1, D], `k` и `v` — кэш [B, H, T, D]; строка b видит позиции 0..=pos[b].
+    /// Результат [B, H, 1, D] = softmax(scale · q · kᵀ) · v по видимым позициям.
+    pub fn attn_decode(&self, k: &Tensor, v: &Tensor, pos: &[usize], scale: f32) -> Tensor {
+        let ks = k.shape();
+        assert!(ks.len() == 4 && v.shape() == ks, "attn_decode: cache must be [B, H, T, D]");
+        let (b, h, t, d) = (ks[0], ks[1], ks[2], ks[3]);
+        assert_eq!(self.shape(), [b, h, 1, d], "attn_decode: queries must be [B, H, 1, D]");
+        assert_eq!(pos.len(), b, "attn_decode: one position per row");
+        assert!(pos.iter().all(|&p| p < t), "attn_decode: position out of the cache");
+        if crate::gpu::any(&[self, k, v]) {
+            return crate::gpu::attn_decode(self, k, v, pos, scale);
+        }
+        let (q, kd, vd) = (self.data(), k.data(), v.data());
+        let mut out = vec![0.0f32; b * h * d];
+        for row in 0..b * h {
+            let n = pos[row / h] + 1;
+            let (qr, base) = (&q[row * d..(row + 1) * d], row * t * d);
+            let mut sc: Vec<f32> = (0..n)
+                .map(|j| qr.iter().zip(&kd[base + j * d..base + (j + 1) * d]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                .collect();
+            let m = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0;
+            for s in sc.iter_mut() {
+                *s = (*s - m).exp();
+                sum += *s;
+            }
+            let o = &mut out[row * d..(row + 1) * d];
+            for (j, &p) in sc.iter().enumerate() {
+                for (oc, &vc) in o.iter_mut().zip(&vd[base + j * d..base + (j + 1) * d]) {
+                    *oc += p * vc;
+                }
+            }
+            o.iter_mut().for_each(|x| *x /= sum);
+        }
+        Tensor::from_vec(out, &[b, h, 1, d])
+    }
+
+    /// Запись на место, без градиента (для KV-кэша при генерации): для каждого i
+    /// self[rows[i], :, starts[i] + j, :] = src[i, :, j, :], где self [N, H, T, D], src [n, H, t, D].
+    pub fn write_rows(&self, src: &Tensor, rows: &[usize], starts: &[usize]) {
+        assert!(self.ndim() == 4 && src.ndim() == 4, "write_rows needs [N, H, T, D] tensors");
+        let (n, h, t, d) = (src.shape()[0], src.shape()[1], src.shape()[2], src.shape()[3]);
+        let (nn, dst_t) = (self.shape()[0], self.shape()[2]);
+        assert!(self.shape()[1] == h && self.shape()[3] == d, "write_rows: {:?} into {:?}", src.shape(), self.shape());
+        assert!(rows.len() == n && starts.len() == n, "write_rows: {n} rows of src, {} positions", rows.len());
+        assert!(rows.iter().zip(starts).all(|(&r, &s)| r < nn && s + t <= dst_t), "write_rows: position out of range");
+        assert!(!self.requires_grad(), "write_rows changes the tensor in place: not for tensors with gradients");
+        if self.is_gpu() {
+            return crate::gpu::write_rows(self, src, rows, starts);
+        }
+        let s = src.data();
+        let mut dst = self.0.data.borrow_mut();
+        for i in 0..n {
+            for hh in 0..h {
+                let from = ((i * h + hh) * t) * d;
+                let to = ((rows[i] * h + hh) * dst_t + starts[i]) * d;
+                dst[to..to + t * d].copy_from_slice(&s[from..from + t * d]);
+            }
+        }
+        // загруженная копия устарела
+        *self.0.gpu.borrow_mut() = None;
     }
 
     /// Раскладывает веса позиций по токенам: self [B, T, S], `ids` — B·S токенов,

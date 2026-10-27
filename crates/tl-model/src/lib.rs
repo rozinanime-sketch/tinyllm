@@ -12,6 +12,7 @@
 //!
 //! Смещений (bias) нет нигде, позиции кодируются только через RoPE.
 
+mod batch;
 mod checkpoint;
 mod copy;
 
