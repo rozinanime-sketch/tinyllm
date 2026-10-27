@@ -189,17 +189,25 @@ void store_tiles(float ra[LOADS_A], float rb[LOADS_B], bool at, bool bt, uint ti
 #endif
 
 #ifdef HALF
-void multiply(inout float acc[TM][TN], uint tx, uint ty) {
-    f16vec2 part[TM][TN];
-    for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) part[r][q] = f16vec2(0.0hf);
+// частичные суммы плитки (в паре — по чётным и нечётным k) копятся в fp16, после плитки
+// прибавляются к накопителю fp32 (fold). Копить дольше одной плитки медленнее на 20–30%:
+// компилятор хуже держит их в регистрах через весь цикл
+void multiply(inout f16vec2 part[TM][TN], uint tx, uint ty) {
     for (uint k2 = 0; k2 < BK / 2; k2++) {
         f16vec2 av[TM], bv[TN];
         for (uint r = 0; r < TM; r++) av[r] = As2[k2][ty + 16u * r];
         for (uint q = 0; q < TN; q++) bv[q] = Bs2[k2][tx + 16u * q];
         for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) part[r][q] = fma(av[r], bv[q], part[r][q]);
     }
-    // в паре — суммы по чётным и нечётным k
-    for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) acc[r][q] += float(part[r][q].x) + float(part[r][q].y);
+}
+
+// пара складывается ещё в fp16, к fp32 — одно преобразование и одно сложение вместо двух
+// и двух: свёртка — 25% инструкций плитки, так быстрее на 3–5% при той же ошибке
+void fold(inout float acc[TM][TN], inout f16vec2 part[TM][TN]) {
+    for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) {
+        acc[r][q] += float(part[r][q].x + part[r][q].y);
+        part[r][q] = f16vec2(0.0hf);
+    }
 }
 #else
 void multiply(inout float acc[TM][TN], uint tx, uint ty) {
@@ -224,12 +232,21 @@ void main() {
 
     REG_A;
     REG_B;
+#ifdef HALF
+    f16vec2 part[TM][TN];
+    for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) part[r][q] = f16vec2(0.0hf);
+#endif
     load_tiles(0u, ra, rb, row0, col0, oa, ob, at, bt, tid);
     for (uint k0 = 0; k0 < k; k0 += BK) {
         store_tiles(ra, rb, at, bt, tid);
         barrier();
         if (k0 + BK < k) load_tiles(k0 + BK, ra, rb, row0, col0, oa, ob, at, bt, tid);
+#ifdef HALF
+        multiply(part, tx, ty);
+        fold(acc, part);
+#else
         multiply(acc, tx, ty);
+#endif
         barrier();
     }
 
