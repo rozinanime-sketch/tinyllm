@@ -73,6 +73,9 @@ fn main() {
         }
         opt.step();
         tl_tensor::gpu::flush();
+        if on_gpu && std::env::var("TL_GPU_DEBUG").is_ok() {
+            eprintln!("step: {} GPU allocations so far", tl_tensor::gpu::stats().allocations);
+        }
         fwd += (t1 - t0).as_secs_f64();
         total += t0.elapsed().as_secs_f64();
     }

@@ -12,15 +12,13 @@
 // gemm128v4.spv — то же с чтением по 4 числа (VEC4; размеры кратны 4).
 // gemm128h.spv (HALF, вместе с VEC4, BK=32) — в памяти fp32, в общей памяти группы fp16, умножение
 // парами f16vec2 (у Turing вдвое быстрее fp32); сумма плитки по BK — в fp16, к накопителю
-// результата она прибавляется в fp32, так ошибка не растёт с k. B в общей памяти лежит
-// парами, как их берёт поток: собирать пару из двух чисел съедало весь выигрыш (было 0.9×),
-// а A парами — в 2.4 раза медленнее. На формах medium 1.2–1.5× к fp32, ошибка ~1e-3.
+// результата она прибавляется в fp32, так ошибка не растёт с k. В общей памяти A и B лежат
+// парами соседних k: одно f16vec2-умножение — два шага по k для одного числа результата,
+// и чтений общей памяти на умножение вдвое меньше. Пробовали и пары столбцов B (1.1–1.3×)
+// и строк A (в 2.4 раза медленнее). Сейчас на формах medium 1.3–1.6× к fp32, ошибка ~1e-3.
 #version 450
 #ifdef HALF
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#define SH float16_t
-#else
-#define SH float
 #endif
 #ifndef TM
 #define TM 4
@@ -51,16 +49,14 @@ layout(push_constant) uniform P {
 const uint BM = 16 * TM, BN = 16 * TN;
 const uint LOADS_A = BK * BM / 256, LOADS_B = BK * BN / 256;
 // +1: соседние потоки пишут в разные банки общей памяти
-shared SH As[BK][BM + 1];
 #ifdef HALF
-// B парами: в [kk][16p + t] — столбцы t + 32p и t + 32p + 16 (пара одного потока, см. multiply)
-shared f16vec2 Bs2[BK][BN / 2 + 1];
-void put_b(uint kk, uint j, float v) {
-    uint q = j / 16u, t = j % 16u;
-    Bs2[kk][(q / 2u) * 16u + t][q % 2u] = float16_t(v);
-}
+// пары соседних k: As2[kk/2][i] = (A[i, kk], A[i, kk+1]), Bs2[kk/2][j] = (B[kk, j], B[kk+1, j]).
+// Одно f16vec2-умножение — два шага по k для одного числа результата
+shared f16vec2 As2[BK / 2][BM + 1];
+shared f16vec2 Bs2[BK / 2][BN + 1];
 #else
-shared SH Bs[BK][BN + 1];
+shared float As[BK][BM + 1];
+shared float Bs[BK][BN + 1];
 #endif
 
 #ifdef VEC4
@@ -96,35 +92,57 @@ void load_tiles(uint k0, out vec4 ra[LA], out vec4 rb[LB], uint row0, uint col0,
     }
 }
 
+#ifdef HALF
 void store_tiles(vec4 ra[LA], vec4 rb[LB], bool at, bool bt, uint tid) {
     for (uint r = 0; r < LA; r++) {
         uint idx = tid + 256u * r;
         if (at) {
+            // четвёрка вдоль строк при одном k
             uint kk = idx / (BM / 4), i = (idx % (BM / 4)) * 4;
-            for (uint c = 0; c < 4; c++) As[kk][i + c] = SH(ra[r][c]);
+            for (uint c = 0; c < 4; c++) As2[kk / 2u][i + c][kk % 2u] = float16_t(ra[r][c]);
         } else {
+            // четвёрка вдоль k: две готовые пары
             uint i = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
-            for (uint c = 0; c < 4; c++) As[kk + c][i] = SH(ra[r][c]);
+            As2[kk / 2u][i] = f16vec2(ra[r].xy);
+            As2[kk / 2u + 1u][i] = f16vec2(ra[r].zw);
         }
     }
     for (uint r = 0; r < LB; r++) {
         uint idx = tid + 256u * r;
         if (bt) {
             uint j = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
-#ifdef HALF
-            for (uint c = 0; c < 4; c++) put_b(kk + c, j, rb[r][c]);
+            Bs2[kk / 2u][j] = f16vec2(rb[r].xy);
+            Bs2[kk / 2u + 1u][j] = f16vec2(rb[r].zw);
         } else {
             uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
-            for (uint c = 0; c < 4; c++) put_b(kk, j + c, rb[r][c]);
+            for (uint c = 0; c < 4; c++) Bs2[kk / 2u][j + c][kk % 2u] = float16_t(rb[r][c]);
+        }
+    }
+}
 #else
+void store_tiles(vec4 ra[LA], vec4 rb[LB], bool at, bool bt, uint tid) {
+    for (uint r = 0; r < LA; r++) {
+        uint idx = tid + 256u * r;
+        if (at) {
+            uint kk = idx / (BM / 4), i = (idx % (BM / 4)) * 4;
+            for (uint c = 0; c < 4; c++) As[kk][i + c] = ra[r][c];
+        } else {
+            uint i = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
+            for (uint c = 0; c < 4; c++) As[kk + c][i] = ra[r][c];
+        }
+    }
+    for (uint r = 0; r < LB; r++) {
+        uint idx = tid + 256u * r;
+        if (bt) {
+            uint j = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
             for (uint c = 0; c < 4; c++) Bs[kk + c][j] = rb[r][c];
         } else {
             uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
             for (uint c = 0; c < 4; c++) Bs[kk][j + c] = rb[r][c];
-#endif
         }
     }
 }
+#endif
 #else
 #define REG_A float ra[LOADS_A]
 #define REG_B float rb[LOADS_B]
@@ -171,21 +189,17 @@ void store_tiles(float ra[LOADS_A], float rb[LOADS_B], bool at, bool bt, uint ti
 #endif
 
 #ifdef HALF
-// столбцы tx + 16·2p и tx + 16·(2p+1) потока — пара f16vec2: одно умножение-сложение на два числа
 void multiply(inout float acc[TM][TN], uint tx, uint ty) {
-    f16vec2 part[TM][TN / 2];
-    for (uint r = 0; r < TM; r++) for (uint p = 0; p < TN / 2; p++) part[r][p] = f16vec2(0.0hf);
-    for (uint kk = 0; kk < BK; kk++) {
-        float16_t av[TM];
-        f16vec2 bv[TN / 2];
-        for (uint r = 0; r < TM; r++) av[r] = As[kk][ty + 16u * r];
-        for (uint p = 0; p < TN / 2; p++) bv[p] = Bs2[kk][16u * p + tx];
-        for (uint r = 0; r < TM; r++) for (uint p = 0; p < TN / 2; p++) part[r][p] = fma(f16vec2(av[r]), bv[p], part[r][p]);
+    f16vec2 part[TM][TN];
+    for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) part[r][q] = f16vec2(0.0hf);
+    for (uint k2 = 0; k2 < BK / 2; k2++) {
+        f16vec2 av[TM], bv[TN];
+        for (uint r = 0; r < TM; r++) av[r] = As2[k2][ty + 16u * r];
+        for (uint q = 0; q < TN; q++) bv[q] = Bs2[k2][tx + 16u * q];
+        for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) part[r][q] = fma(av[r], bv[q], part[r][q]);
     }
-    for (uint r = 0; r < TM; r++) for (uint p = 0; p < TN / 2; p++) {
-        acc[r][2u * p] += float(part[r][p].x);
-        acc[r][2u * p + 1u] += float(part[r][p].y);
-    }
+    // в паре — суммы по чётным и нечётным k
+    for (uint r = 0; r < TM; r++) for (uint q = 0; q < TN; q++) acc[r][q] += float(part[r][q].x) + float(part[r][q].y);
 }
 #else
 void multiply(inout float acc[TM][TN], uint tx, uint ty) {

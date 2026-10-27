@@ -98,6 +98,14 @@ impl Ctx {
             return Ok(raw);
         }
         self.allocations.set(self.allocations.get() + 1);
+        if std::env::var("TL_GPU_DEBUG").is_ok_and(|v| v == "alloc") {
+            let what = match kind {
+                Kind::Device => "device",
+                Kind::Upload => "upload",
+                Kind::Readback => "readback",
+            };
+            eprintln!("gpu alloc #{}: {what} {bytes} bytes", self.allocations.get());
+        }
         let transfer = vk::BUFFER_USAGE_TRANSFER_SRC_BIT | vk::BUFFER_USAGE_TRANSFER_DST_BIT;
         let host = vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let local = vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -782,7 +790,7 @@ impl Gpu {
                 vk::vkCmdWriteTimestamp(cb, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
             }
         }
-        Batch { gpu: self, dispatches: 0, commands: 0, staged: Vec::new(), names: Vec::new(), temps: Vec::new() }
+        Batch { gpu: self, dispatches: 0, commands: 0, staged: Vec::new(), names: Vec::new(), temps: Vec::new(), label: None }
     }
 }
 
@@ -814,6 +822,8 @@ pub struct Batch<'a> {
     names: Vec<&'static str>,
     /// Временные буферы самого пакета (частичные произведения split-K): живут до его конца.
     temps: Vec<Buffer>,
+    /// Имя следующего запуска в профиле вместо имени ядра.
+    label: Option<&'static str>,
 }
 
 impl Batch<'_> {
@@ -874,7 +884,7 @@ impl Batch<'_> {
             if let (Some(_), Some(q)) = (&ctx.profile, ctx.queries) {
                 // барьеры между запусками: метка после запуска — конец именно его работы
                 vk::vkCmdWriteTimestamp(cb, vk::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, 2 + self.dispatches);
-                self.names.push(k.name);
+                self.names.push(self.label.take().unwrap_or(k.name));
             }
         }
         self.dispatches += 1;
@@ -1008,6 +1018,12 @@ impl Batch<'_> {
                 (self.gpu.gemm_f16.as_ref().expect("this GPU has no fp16 arithmetic"), 128)
             }
         };
+        // TL_GPU_PROFILE=shapes — профиль умножений по формам (имя с размерами; строки утекают,
+        // но форм за программу — десятки)
+        if self.gpu.ctx.profile.is_some() && std::env::var("TL_GPU_PROFILE").is_ok_and(|v| v == "shapes") {
+            let label = format!("{} {batch}×{m}×{k}×{n} t{}{}", kernel.name, a_trans as u8, b_trans as u8);
+            self.label = Some(Box::leak(label.into_boxed_str()));
+        }
         let flags = a_trans as u32 | (b_trans as u32) << 1 | (accumulate as u32) << 2;
         let push = [m, k, n, flags as usize, m * k, k * n, m * n].map(|x| x as u32);
         let groups = [n.div_ceil(size) as u32, m.div_ceil(size) as u32, batch as u32];

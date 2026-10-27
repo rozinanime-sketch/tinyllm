@@ -164,6 +164,9 @@ pub(crate) fn alloc(n: usize) -> Rc<Buffer> {
         return Rc::new(b);
     }
     flush();
+    if std::env::var("TL_GPU_DEBUG").is_ok() {
+        eprintln!("gpu: out of memory for {n} floats, freeing the pool");
+    }
     with(|dev| {
         dev.gpu.trim();
         Rc::new(dev.gpu.try_alloc(n).unwrap_or_else(|e| panic!("{e}: the model or batch is too big for this GPU")))

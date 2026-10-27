@@ -30,6 +30,28 @@ fn main() {
         }
         b.submit();
     }
+    // TL_BENCH_SECONDS=N — N секунд подряд одно умножение (FFN вниз), скорость каждую секунду:
+    // видно, держит ли видеокарта темп под долгой нагрузкой
+    if let Some(secs) = std::env::var("TL_BENCH_SECONDS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        let (m, k, n) = (t, 1376, 512);
+        let a = gpu.upload(&(0..m * k).map(|_| rng.next_f32()).collect::<Vec<_>>());
+        let b = gpu.upload(&(0..k * n).map(|_| rng.next_f32()).collect::<Vec<_>>());
+        let c = gpu.alloc(m * n);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < secs {
+            let (mut busy, mut flops, s0) = (0.0, 0.0, std::time::Instant::now());
+            while s0.elapsed().as_secs_f64() < 1.0 {
+                let mut rec = gpu.batch();
+                for _ in 0..20 {
+                    rec.gemm_tiled(&a, false, &b, true, &c, 1, m, k, n, false, Tile::T128V4);
+                }
+                busy += rec.submit();
+                flops += 20.0 * 2.0 * (m * k * n) as f64;
+            }
+            println!("{:>3}s  {:>6.0} GF/s (по часам видеокарты)", t0.elapsed().as_secs(), flops / busy / 1e9);
+        }
+        return;
+    }
     println!("{:<20} {:>10} {:>10} {:>7} {:>12}", "", "fp32 GF/s", "fp16 GF/s", "×", "отн. ошибка");
     for (name, batch, m, k, n, at, bt, scale) in shapes {
         let a: Vec<f32> = (0..batch * m * k).map(|_| (rng.next_f32() * 2.0 - 1.0) * scale).collect();
