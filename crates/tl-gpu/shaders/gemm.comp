@@ -72,7 +72,13 @@ void load_tiles(uint k0, out vec4 ra[LA], out vec4 rb[LB], uint row0, uint col0,
         uint idx = tid + 256u * r;
         ra[r] = vec4(0.0);
         if (at) {
+#ifdef HALF
+            // две соседние строки k (r = 2p и 2p + 1) с одними столбцами: пары по k — в регистрах
+            uint pi = tid + 256u * (r / 2u);
+            uint kk = 2u * (pi / (BM / 4)) + r % 2u, i = (pi % (BM / 4)) * 4;
+#else
             uint kk = idx / (BM / 4), i = (idx % (BM / 4)) * 4;
+#endif
             if (row0 + i < m && k0 + kk < k) ra[r] = a[(oa + (k0 + kk) * m + row0 + i) / 4];
         } else {
             uint i = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
@@ -86,7 +92,12 @@ void load_tiles(uint k0, out vec4 ra[LA], out vec4 rb[LB], uint row0, uint col0,
             uint j = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
             if (col0 + j < n && k0 + kk < k) rb[r] = b[(ob + (col0 + j) * k + k0 + kk) / 4];
         } else {
+#ifdef HALF
+            uint pi = tid + 256u * (r / 2u);
+            uint kk = 2u * (pi / (BN / 4)) + r % 2u, j = (pi % (BN / 4)) * 4;
+#else
             uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
+#endif
             if (col0 + j < n && k0 + kk < k) rb[r] = b[(ob + (k0 + kk) * n + col0 + j) / 4];
         }
     }
@@ -97,9 +108,11 @@ void store_tiles(vec4 ra[LA], vec4 rb[LB], bool at, bool bt, uint tid) {
     for (uint r = 0; r < LA; r++) {
         uint idx = tid + 256u * r;
         if (at) {
-            // четвёрка вдоль строк при одном k
-            uint kk = idx / (BM / 4), i = (idx % (BM / 4)) * 4;
-            for (uint c = 0; c < 4; c++) As2[kk / 2u][i + c][kk % 2u] = float16_t(ra[r][c]);
+            // ra[2p] и ra[2p + 1] — строки k и k + 1 одних столбцов: четыре готовые пары
+            if (r % 2u == 1u) continue;
+            uint pi = tid + 256u * (r / 2u);
+            uint k2 = pi / (BM / 4), i = (pi % (BM / 4)) * 4;
+            for (uint c = 0; c < 4; c++) As2[k2][i + c] = f16vec2(ra[r][c], ra[r + 1u][c]);
         } else {
             // четвёрка вдоль k: две готовые пары
             uint i = idx / (BK / 4), kk = (idx % (BK / 4)) * 4;
@@ -114,8 +127,10 @@ void store_tiles(vec4 ra[LA], vec4 rb[LB], bool at, bool bt, uint tid) {
             Bs2[kk / 2u][j] = f16vec2(rb[r].xy);
             Bs2[kk / 2u + 1u][j] = f16vec2(rb[r].zw);
         } else {
-            uint kk = idx / (BN / 4), j = (idx % (BN / 4)) * 4;
-            for (uint c = 0; c < 4; c++) Bs2[kk / 2u][j + c][kk % 2u] = float16_t(rb[r][c]);
+            if (r % 2u == 1u) continue;
+            uint pi = tid + 256u * (r / 2u);
+            uint k2 = pi / (BN / 4), j = (pi % (BN / 4)) * 4;
+            for (uint c = 0; c < 4; c++) Bs2[k2][j + c] = f16vec2(rb[r][c], rb[r + 1u][c]);
         }
     }
 }
