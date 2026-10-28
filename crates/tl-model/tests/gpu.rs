@@ -30,7 +30,9 @@ fn close(got: &[f32], want: &[f32], what: &str) {
 
 fn check(copy_head: bool) {
     if let Err(e) = tl_tensor::gpu::available() {
-        eprintln!("skipping: {e}");
+        // TL_GPU_REQUIRE=1 (проверка на облачной машине): нет GPU — ошибка, а не пропуск
+            assert!(std::env::var("TL_GPU_REQUIRE").is_err(), "no GPU: {e}");
+            eprintln!("skipping: {e}");
         return;
     }
     let cpu = Model::new(cfg(copy_head), &mut Rng::new(3));
@@ -80,7 +82,9 @@ fn gpu_model_with_copy_head_matches_cpu() {
 /// Генерация пачкой на видеокарте даёт те же токены, что на процессоре.
 fn check_generate(copy_head: bool) {
     if let Err(e) = tl_tensor::gpu::available() {
-        eprintln!("skipping: {e}");
+        // TL_GPU_REQUIRE=1 (проверка на облачной машине): нет GPU — ошибка, а не пропуск
+            assert!(std::env::var("TL_GPU_REQUIRE").is_err(), "no GPU: {e}");
+            eprintln!("skipping: {e}");
         return;
     }
     let cpu = Model::new(Config { max_seq_len: 40, ..cfg(copy_head) }, &mut Rng::new(5));

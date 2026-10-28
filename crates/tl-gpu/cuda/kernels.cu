@@ -122,12 +122,19 @@ __device__ void put4(half* p, float4 v) {
     *(half2*)(p + 2) = __floats2half2_rn(v.z, v.w);
 }
 
+// Общая память — одна на ядро (у каждого варианта шаблона своя сложилась бы: 4 × 28 КБ).
+// A без транспонирования: As[r][kk], ldm 40; с ним: As[kk][r], ldm 136. B — так же.
+struct TcSmem {
+    half As[TC_SMEM];
+    half Bs[TC_SMEM];
+    float stage[8][16 * 16];
+};
+
 template <bool AT, bool BT>
-__device__ void gemm_tc_body(const float* a, const float* b, float* c, uint m, uint k, uint n, bool add) {
-    // A без транспонирования: As[r][kk], ldm 40; с ним: As[kk][r], ldm 136. B — так же
-    __shared__ __align__(32) half As[TC_SMEM];
-    __shared__ __align__(32) half Bs[TC_SMEM];
-    __shared__ __align__(32) float stage[8][16 * 16];
+__device__ void gemm_tc_body(TcSmem& sm, const float* a, const float* b, float* c, uint m, uint k, uint n, bool add) {
+    half* As = sm.As;
+    half* Bs = sm.Bs;
+    float (*stage)[16 * 16] = sm.stage;
     const uint lda = AT ? TC_BM + TC_PAD : TC_BK + TC_PAD;
     const uint ldb = BT ? TC_BK + TC_PAD : TC_BN + TC_PAD;
     using LA = typename std::conditional<AT, wmma::col_major, wmma::row_major>::type;
@@ -874,11 +881,12 @@ __global__ void gemm_tc(Args args) {
     const float* a = A + (size_t)blockIdx.z * P.sa;
     const float* b = B + (size_t)blockIdx.z * P.sb;
     float* c = C + (size_t)blockIdx.z * P.sc;
+    __shared__ __align__(32) TcSmem sm;
     // раскладка фрагментов — при компиляции: четыре варианта, выбор по флагам
-    if (!at && !bt) gemm_tc_body<false, false>(a, b, c, P.m, P.k, P.n, add);
-    else if (!at && bt) gemm_tc_body<false, true>(a, b, c, P.m, P.k, P.n, add);
-    else if (at && !bt) gemm_tc_body<true, false>(a, b, c, P.m, P.k, P.n, add);
-    else gemm_tc_body<true, true>(a, b, c, P.m, P.k, P.n, add);
+    if (!at && !bt) gemm_tc_body<false, false>(sm, a, b, c, P.m, P.k, P.n, add);
+    else if (!at && bt) gemm_tc_body<false, true>(sm, a, b, c, P.m, P.k, P.n, add);
+    else if (at && !bt) gemm_tc_body<true, false>(sm, a, b, c, P.m, P.k, P.n, add);
+    else gemm_tc_body<true, true>(sm, a, b, c, P.m, P.k, P.n, add);
 }
 
 }  // extern "C"

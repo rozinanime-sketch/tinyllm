@@ -26,6 +26,8 @@ fn gpu_ok() -> bool {
     match tl_tensor::gpu::available() {
         Ok(_) => true,
         Err(e) => {
+            // TL_GPU_REQUIRE=1 (проверка на облачной машине): нет GPU — ошибка, а не пропуск
+            assert!(std::env::var("TL_GPU_REQUIRE").is_err(), "no GPU: {e}");
             eprintln!("skipping: {e}");
             false
         }

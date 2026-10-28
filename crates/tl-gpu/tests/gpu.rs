@@ -8,6 +8,8 @@ fn gpu() -> Option<Gpu> {
     match Gpu::new() {
         Ok(g) => Some(g),
         Err(e) => {
+            // TL_GPU_REQUIRE=1 (проверка на облачной машине): нет GPU — ошибка, а не пропуск
+            assert!(std::env::var("TL_GPU_REQUIRE").is_err(), "no GPU: {e}");
             eprintln!("skipping: {e}");
             None
         }

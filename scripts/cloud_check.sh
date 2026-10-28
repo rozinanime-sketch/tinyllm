@@ -59,6 +59,7 @@ fi
 cargo --version
 
 say "build and GPU tests (backend: ${TL_GPU_BACKEND:-vulkan})"
+export TL_GPU_REQUIRE=1  # тесты без GPU — ошибка, а не тихий пропуск
 cargo test --release -q -p tl-gpu 2>&1 | grep -E "test result|FAILED|panicked|error" | head -20
 cargo test --release -q -p tl-model --test gpu 2>&1 | grep -E "test result|FAILED|panicked|error" | head -20
 

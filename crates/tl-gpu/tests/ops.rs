@@ -6,7 +6,13 @@ use tl_gpu::{embedding_index, scatter_index, AdamW, Binary, Gpu, Side, Unary, IG
 use tl_tensor::{Rng, Tensor};
 
 fn gpu() -> Option<Gpu> {
-    Gpu::new().map_err(|e| eprintln!("skipping: {e}")).ok()
+    Gpu::new()
+        .map_err(|e| {
+            // TL_GPU_REQUIRE=1 (проверка на облачной машине): нет GPU — ошибка, а не пропуск
+            assert!(std::env::var("TL_GPU_REQUIRE").is_err(), "no GPU: {e}");
+            eprintln!("skipping: {e}")
+        })
+        .ok()
 }
 
 fn random(n: usize, rng: &mut Rng, lo: f32, hi: f32) -> Vec<f32> {
