@@ -594,9 +594,10 @@ fn quote_line(src: &str, must: &str) -> Option<String> {
 }
 
 /// Ответ с цитатой: «Цитата [n]: «строка источника»» и с новой строки сам ответ. Без цитаты —
-/// отказ и пересказ сцены (он сам почти копия источника).
+/// отказ, пересказ сцены (он сам почти копия источника) и «кто говорит»: реплика уже в вопросе,
+/// а с цитатой модель переписывала верную строку и называла другое имя (medium-v9: 35 -> 20%).
 pub fn with_quote(kind: &str, lang: &str, answer: String, gold: usize, source: &str, must: &str) -> String {
-    if gold == 0 || kind == "summary" {
+    if gold == 0 || kind == "summary" || kind == "who_said" {
         return answer;
     }
     match quote_line(source, must) {
@@ -732,6 +733,7 @@ mod tests {
         assert!(q.split_whitespace().count() <= QUOTE_WORDS && q.contains("Cautus"), "{q}");
         assert_eq!(with_quote("summary", "ru", "Кратко: x [1]".into(), 1, "x", "x"), "Кратко: x [1]");
         assert_eq!(with_quote("field:race", "ru", "ответ [1]".into(), 0, "x", "x"), "ответ [1]");
+        assert_eq!(with_quote("who_said", "ru", "Это говорит X [1].".into(), 1, "X: y", "y"), "Это говорит X [1].");
         assert_eq!(final_answer("В источниках нет ответа."), "В источниках нет ответа.");
     }
 
