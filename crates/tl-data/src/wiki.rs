@@ -12,6 +12,8 @@ use serde_json::Value;
 use crate::Result;
 
 pub const RU_WIKI_API: &str = "https://arknights.wiki.gg/ru/api.php";
+/// Английская вики: биографии персонажей (см. [`crate::characters`]).
+pub const EN_WIKI_API: &str = "https://arknights.wiki.gg/api.php";
 const USER_AGENT: &str = "tinyllm-data/0.1 (personal non-commercial project)";
 /// Пауза между запросами: не нагружаем чужой сервер.
 const PAUSE: Duration = Duration::from_millis(1000);
@@ -35,8 +37,8 @@ pub struct WikiName {
     pub game_id: Option<String>,
 }
 
-fn get(params: &[(&str, &str)]) -> Result<Value> {
-    let mut req = ureq::get(RU_WIKI_API).set("User-Agent", USER_AGENT).timeout(Duration::from_secs(60));
+fn get(api: &str, params: &[(&str, &str)]) -> Result<Value> {
+    let mut req = ureq::get(api).set("User-Agent", USER_AGENT).timeout(Duration::from_secs(60));
     for (k, v) in params {
         req = req.query(k, v);
     }
@@ -45,16 +47,15 @@ fn get(params: &[(&str, &str)]) -> Result<Value> {
     Ok(v)
 }
 
-/// Названия всех статей, где используется шаблон.
-fn pages_with_template(template: &str) -> Result<Vec<String>> {
-    let title = format!("Шаблон:{template}");
+/// Названия всех статей вики `api`, где используется шаблон `title` (с пространством имён).
+pub(crate) fn pages_with_template(api: &str, title: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut cont: Option<String> = None;
     loop {
         let mut params = vec![
             ("action", "query"),
             ("list", "embeddedin"),
-            ("eititle", title.as_str()),
+            ("eititle", title),
             ("einamespace", "0"),
             ("eilimit", "500"),
             ("format", "json"),
@@ -62,7 +63,7 @@ fn pages_with_template(template: &str) -> Result<Vec<String>> {
         if let Some(c) = &cont {
             params.push(("eicontinue", c.as_str()));
         }
-        let v = get(&params)?;
+        let v = get(api, &params)?;
         for p in v["query"]["embeddedin"].as_array().into_iter().flatten() {
             if let Some(t) = p["title"].as_str() {
                 out.push(t.to_string());
@@ -76,11 +77,11 @@ fn pages_with_template(template: &str) -> Result<Vec<String>> {
 }
 
 /// Викитекст страниц, пачками по 50 (предел API для содержимого).
-fn wikitexts(titles: &[String]) -> Result<Vec<(String, String)>> {
+pub(crate) fn wikitexts(api: &str, titles: &[String]) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for batch in titles.chunks(50) {
         let joined = batch.join("|");
-        let v = get(&[
+        let v = get(api, &[
             ("action", "query"),
             ("prop", "revisions"),
             ("rvprop", "content"),
@@ -166,9 +167,9 @@ pub fn parse_names(kind: &str, template: &str, page: &str, text: &str) -> Option
 pub fn fetch_names(progress: impl Fn(&str, usize)) -> Result<Vec<WikiName>> {
     let mut out = Vec::new();
     for (template, kind) in INFOBOXES {
-        let titles = pages_with_template(template)?;
+        let titles = pages_with_template(RU_WIKI_API, &format!("Шаблон:{template}"))?;
         progress(kind, titles.len());
-        for (page, text) in wikitexts(&titles)? {
+        for (page, text) in wikitexts(RU_WIKI_API, &titles)? {
             if let Some(n) = parse_names(kind, template, &page, &text) {
                 out.push(n);
             }
@@ -212,7 +213,7 @@ pub fn parse_name_table(lua: &str) -> Vec<(String, String)> {
 
 /// Скачивает таблицу имён [`NAME_TABLE`]: (английское, русское).
 pub fn fetch_name_table() -> Result<Vec<(String, String)>> {
-    let pages = wikitexts(&[NAME_TABLE.to_string()])?;
+    let pages = wikitexts(RU_WIKI_API, &[NAME_TABLE.to_string()])?;
     let (_, text) = pages.into_iter().next().ok_or_else(|| format!("{NAME_TABLE}: no such page"))?;
     Ok(parse_name_table(&text))
 }

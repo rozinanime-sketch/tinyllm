@@ -4,6 +4,7 @@
 //! в `documents.jsonl`. Повторный сбор обновляет записи, а не дублирует их.
 
 pub mod arknights;
+pub mod characters;
 mod store;
 pub mod wiki;
 

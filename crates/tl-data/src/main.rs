@@ -9,7 +9,7 @@
 //! Хранилище — каталог из переменной TL_STORE (по умолчанию data/store).
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
 use tl_data::{arknights, wiki, Result, Source, Store};
@@ -19,6 +19,7 @@ const DEFAULT_STORE: &str = "data/store";
 const USAGE: &str = "usage:
   tl-data ingest arknights <path/to/en_US/gamedata>
   tl-data aliases [collection]       Russian names from arknights.wiki.gg/ru, checked against our data
+  tl-data wiki-characters [preview.txt]   NPC biographies from the English arknights.wiki.gg (trust 3)
   tl-data stats
   tl-data search <collection> <query...>
   tl-data export <collection> <out.txt>";
@@ -86,6 +87,23 @@ fn run(args: &[String]) -> Result<()> {
             let bad: Vec<String> = checked.iter().filter(|(_, v)| !*v).take(8).map(|(n, _)| format!("{} → {}", n.ru, n.en)).collect();
             println!("not found in our data (kept, but not used), e.g.: {}", bad.join(", "));
             println!("saved {saved} aliases");
+        }
+        ["wiki-characters", rest @ ..] if rest.len() <= 1 => {
+            // биографии NPC с английской вики (уровень доверия 3); весь текст — ещё и в файл,
+            // чтобы посмотреть глазами
+            let preview = rest.first().copied().unwrap_or("data/wiki-characters.txt");
+            println!("fetching characters from {} ...", wiki::EN_WIKI_API);
+            let docs = tl_data::characters::fetch(|n| println!("  {n} pages with a character infobox"))?;
+            let mut w = BufWriter::new(File::create(preview)?);
+            for d in &docs {
+                writeln!(w, "{}
+{}
+", d.body, "-".repeat(60))?;
+            }
+            w.flush()?;
+            let n = store()?.upsert(&docs)?;
+            let chars: usize = docs.iter().map(|d| d.body.chars().count()).sum();
+            println!("saved {n} character documents ({chars} characters), text in {preview}");
         }
         ["stats"] => {
             println!("{:<12} {:<10} {:>9} {:>14}", "collection", "source", "documents", "characters");
