@@ -126,6 +126,12 @@ pub fn run_all(
     };
     for ((q, normalized), searched) in questions.iter().zip(normalized).zip(for_search) {
         let query = expand_query(&searched);
+        // переведённый вопрос — модели по-английски с пометкой языка ответа (как в парах
+        // make-qa --ru-as-en): «[ru] What is Amiya's race?»
+        let normalized = match crate::translate::lang_of(&normalized) {
+            Some(lang) if translator.is_some() && searched != normalized => crate::qa::lang_mark(lang, &searched),
+            _ => normalized,
+        };
         let hits = index.search(collection, &query, k)?;
         let (prompt, used) = answerer.prompt(&normalized, &query, &hits);
         let ask = !hits.is_empty() && !answerer.refuses(&query, &used);

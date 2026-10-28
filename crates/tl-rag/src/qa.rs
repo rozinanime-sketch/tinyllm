@@ -408,6 +408,15 @@ pub struct QaConfig {
     pub synthetic: usize,
     pub langs: Vec<&'static str>,
     pub chunk: ChunkConfig,
+    /// Русский вопрос — по-английски с пометкой языка ответа: «[ru] What is Amiya's race?».
+    /// Так модель видит вопрос, когда перед ней переводчик (`tl_rag::translate`); ответ —
+    /// по-прежнему русский.
+    pub ru_as_en: bool,
+}
+
+/// Пометка языка ответа перед переведённым вопросом.
+pub fn lang_mark(lang: &str, question_en: &str) -> String {
+    format!("[{lang}] {question_en}")
 }
 
 impl Default for QaConfig {
@@ -420,6 +429,7 @@ impl Default for QaConfig {
             synthetic: 0,
             langs: vec!["en", "ru"],
             chunk: ChunkConfig::default(),
+            ru_as_en: false,
         }
     }
 }
@@ -733,6 +743,15 @@ pub fn generate_mixed(
         }
     }
 
+    if cfg.ru_as_en {
+        for d in drafts.iter_mut().filter(|d| d.lang == "ru") {
+            // «Кто в сцене S говорит …» по-английски записан без сцены — такой остаётся русским
+            if d.kind == "who_said" && d.question.contains("сцен") {
+                continue;
+            }
+            d.question = lang_mark("ru", d.query_en());
+        }
+    }
     let n_drafts = drafts.len();
     let mut dropped: std::collections::BTreeMap<String, usize> = Default::default();
     let examples: Vec<QaExample> = drafts
