@@ -11,7 +11,6 @@ use tl_tensor::{Rng, IGNORE};
 use tl_tokenizer::Tokenizer;
 
 use crate::data::{Batch, Batches};
-use crate::sample::Sampler;
 use crate::Result;
 
 /// Пример из `tl-rag make-qa` (одна строка JSONL).
@@ -187,12 +186,15 @@ pub fn answer(model: &Model, tok: &Tokenizer, prompt: &str, max_new: usize) -> S
     let mut session = Session::new(model);
     let mut logits = session.feed(&ids);
     let mut out: Vec<u32> = Vec::new();
+    let mut ids_out: Vec<usize> = Vec::new();
     for _ in 0..max_new {
-        let next = Sampler::greedy().sample(&logits, &mut Rng::new(0));
+        // жадно, но без повторов троек токенов в ответе (иначе маленькая модель зацикливается)
+        let next = tl_model::greedy_no_repeat(&logits, &ids_out);
         if Some(next) == eot {
             break;
         }
         out.push(next as u32);
+        ids_out.push(next);
         logits = session.feed(&[next]);
     }
     tok.decode(&out).trim().to_string()

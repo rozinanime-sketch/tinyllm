@@ -22,6 +22,39 @@ use crate::{Attention, Block, Model};
 /// Токен для дополнения: его позиции никто не видит, подойдёт любой.
 const PAD: usize = 0;
 
+/// Длина n-граммы, которую ответ не может повторить (no-repeat n-gram). Маленькая модель
+/// при жадном выборе зацикливается («The The The…», «Engineererer…»); тройка токенов
+/// в коротком нормальном ответе почти никогда не повторяется.
+pub const NO_REPEAT_NGRAM: usize = 3;
+
+/// Жадный выбор токена по `logits`, кроме тех, что повторили бы n-грамму (n =
+/// [`NO_REPEAT_NGRAM`]), уже встречавшуюся в `out`, или стали бы третьим одинаковым подряд;
+/// `out` — сгенерированный ответ (не промпт:
+/// копировать из источников можно и нужно). При равенстве — последний из лучших, как
+/// у `Sampler::greedy`.
+pub fn greedy_no_repeat(logits: &[f32], out: &[usize]) -> usize {
+    let n = NO_REPEAT_NGRAM;
+    let mut banned: Vec<usize> = Vec::new();
+    // и не больше двух одинаковых токенов подряд: первую «The The The» тройка ещё не ловит
+    if let [.., x, y] = out {
+        if x == y {
+            banned.push(*y);
+        }
+    }
+    if out.len() >= n {
+        let tail = &out[out.len() - (n - 1)..];
+        for w in out.windows(n) {
+            if w[..n - 1] == *tail {
+                banned.push(w[n - 1]);
+            }
+        }
+    }
+    (0..logits.len())
+        .filter(|t| !banned.contains(t))
+        .max_by(|&x, &y| logits[x].total_cmp(&logits[y]))
+        .unwrap_or(0)
+}
+
 /// KV-кэш пачки: по тензору [B, H, T, Dh] ключей и значений на слой, а для копирующей
 /// головы — её ключи [B, 1, T, Dc] и токены всех позиций.
 struct Caches {
@@ -65,8 +98,7 @@ impl Model {
                         continue;
                     }
                     let row = &data[i * v..(i + 1) * v];
-                    // как Sampler::greedy: при равенстве — последний из лучших
-                    let tok = (0..v).max_by(|&x, &y| row[x].total_cmp(&row[y])).unwrap();
+                    let tok = greedy_no_repeat(row, &out[i]);
                     if Some(tok) == stop {
                         done[i] = true;
                         continue;
@@ -233,7 +265,7 @@ mod tests {
         let mut logits = s.feed(prompt);
         let mut out = Vec::new();
         for _ in 0..max_new {
-            let tok = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap();
+            let tok = super::greedy_no_repeat(&logits, &out);
             if s.tokens().len() >= model.cfg.max_seq_len || Some(tok) == stop {
                 break;
             }
@@ -259,6 +291,19 @@ mod tests {
         // упирается в контекст: 30 + 20 > 48
         assert!(got[3].len() <= 48 - 30);
         assert!(got.iter().any(|g| g.len() < 20), "some rows should stop early");
+    }
+
+    #[test]
+    fn no_repeat_blocks_a_repeated_trigram_only() {
+        // после «1 2 3 1 2» токен 3 повторил бы «1 2 3»
+        let mut logits = vec![0.0f32; 5];
+        logits[3] = 9.0;
+        logits[4] = 1.0;
+        assert_eq!(super::greedy_no_repeat(&logits, &[1, 2, 3, 1, 2]), 4);
+        // повтор пары без тройки — можно
+        assert_eq!(super::greedy_no_repeat(&logits, &[1, 2, 3, 2]), 3);
+        // третий одинаковый подряд — нельзя
+        assert_eq!(super::greedy_no_repeat(&logits, &[0, 3, 3]), 4);
     }
 
     #[test]
