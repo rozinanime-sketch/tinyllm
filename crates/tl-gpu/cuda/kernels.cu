@@ -10,6 +10,7 @@
 
 #include <mma.h>
 #include <cuda_fp16.h>
+#include <type_traits>
 using namespace nvcuda;
 
 typedef unsigned int uint;
@@ -98,6 +99,134 @@ __device__ float gelu(float x) { return 0.5f * x * (1.0f + tanh_safe(GELU_C * (x
 __device__ float gelu_grad(float x) {
     float t = tanh_safe(GELU_C * (x + GELU_A * x * x * x));
     return 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * GELU_C * (1.0f + 3.0f * GELU_A * x * x);
+}
+
+// Умножение на тензорных ядрах (WMMA, sm_70+): в памяти fp32, в общей памяти блока — fp16,
+// сумма — fp32 (как fp16-путь шейдеров). Блок 256 потоков = 8 варпов считает плитку 128×128:
+// варпы 2×4, у каждого 64×32 = 4×2 фрагмента 16×16. По k — шагами по 32.
+// Все размеры кратны 4 (как у T128H шейдеров): из памяти — по 4 числа подряд. Плитки лежат в
+// общей памяти так же, как в видеопамяти (транспонированная A — по столбцам, col_major у WMMA):
+// и чтение, и запись подряд при любом транспонировании. Следующая плитка читается в регистры,
+// пока считается текущая. У целых плиток результат пишется фрагментами прямо в память, а
+// «прибавить к C» — это C в накопителе до цикла; у краевых — через буфер варпа.
+#define TC_BM 128
+#define TC_BN 128
+#define TC_BK 32
+#define TC_PAD 8
+// плитка A: [128][32+8] без транспонирования или [32][128+8] с ним; B — наоборот
+#define TC_SMEM (TC_BK * (TC_BM + TC_PAD) > TC_BM * (TC_BK + TC_PAD) ? TC_BK * (TC_BM + TC_PAD) : TC_BM * (TC_BK + TC_PAD))
+
+// Четыре числа — в общую память подряд (два half2)
+__device__ void put4(half* p, float4 v) {
+    *(half2*)p = __floats2half2_rn(v.x, v.y);
+    *(half2*)(p + 2) = __floats2half2_rn(v.z, v.w);
+}
+
+template <bool AT, bool BT>
+__device__ void gemm_tc_body(const float* a, const float* b, float* c, uint m, uint k, uint n, bool add) {
+    // A без транспонирования: As[r][kk], ldm 40; с ним: As[kk][r], ldm 136. B — так же
+    __shared__ __align__(32) half As[TC_SMEM];
+    __shared__ __align__(32) half Bs[TC_SMEM];
+    __shared__ __align__(32) float stage[8][16 * 16];
+    const uint lda = AT ? TC_BM + TC_PAD : TC_BK + TC_PAD;
+    const uint ldb = BT ? TC_BK + TC_PAD : TC_BN + TC_PAD;
+    using LA = typename std::conditional<AT, wmma::col_major, wmma::row_major>::type;
+    using LB = typename std::conditional<BT, wmma::col_major, wmma::row_major>::type;
+    uint tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
+    uint wm = warp / 4u, wn = warp % 4u;  // варп: строки wm·64, столбцы wn·32
+    uint m0 = blockIdx.y * TC_BM, n0 = blockIdx.x * TC_BN;
+    bool full = m0 + TC_BM <= m && n0 + TC_BN <= n;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][2];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 2; j++) {
+            if (full && add) {
+                size_t o = (size_t)(m0 + wm * 64u + i * 16) * n + n0 + wn * 32u + j * 16;
+                wmma::load_matrix_sync(acc[i][j], c + o, n, wmma::mem_row_major);
+            } else {
+                wmma::fill_fragment(acc[i][j], 0.0f);
+            }
+        }
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 ra[4], rb[4];
+    // плитка шага k0 в регистры: 128·32 чисел A и 32·128 B — по 4 float4 на поток, подряд по памяти
+    auto load = [&](uint k0) {
+        #pragma unroll
+        for (int q = 0; q < 4; q++) {
+            uint idx = tid + 256u * q;
+            if (!AT) {  // A [m][k]
+                uint r = idx / 8u, kk = (idx % 8u) * 4u;
+                ra[q] = m0 + r < m && k0 + kk < k ? *(const float4*)&a[(size_t)(m0 + r) * k + k0 + kk] : zero;
+            } else {    // A [k][m]
+                uint kk = idx / 32u, r = (idx % 32u) * 4u;
+                ra[q] = k0 + kk < k && m0 + r < m ? *(const float4*)&a[(size_t)(k0 + kk) * m + m0 + r] : zero;
+            }
+            if (!BT) {  // B [k][n]
+                uint kk = idx / 32u, cc = (idx % 32u) * 4u;
+                rb[q] = k0 + kk < k && n0 + cc < n ? *(const float4*)&b[(size_t)(k0 + kk) * n + n0 + cc] : zero;
+            } else {    // B [n][k]
+                uint cc = idx / 8u, kk = (idx % 8u) * 4u;
+                rb[q] = n0 + cc < n && k0 + kk < k ? *(const float4*)&b[(size_t)(n0 + cc) * k + k0 + kk] : zero;
+            }
+        }
+    };
+    // в общую память в той же раскладке — подряд
+    auto store = [&]() {
+        #pragma unroll
+        for (int q = 0; q < 4; q++) {
+            uint idx = tid + 256u * q;
+            if (!AT) put4(&As[(idx / 8u) * lda + (idx % 8u) * 4u], ra[q]);
+            else put4(&As[(idx / 32u) * lda + (idx % 32u) * 4u], ra[q]);
+            if (!BT) put4(&Bs[(idx / 32u) * ldb + (idx % 32u) * 4u], rb[q]);
+            else put4(&Bs[(idx / 8u) * ldb + (idx % 8u) * 4u], rb[q]);
+        }
+    };
+    load(0);
+    for (uint k0 = 0; k0 < k; k0 += TC_BK) {
+        store();
+        __syncthreads();
+        if (k0 + TC_BK < k) load(k0 + TC_BK);
+        #pragma unroll
+        for (uint kk = 0; kk < TC_BK; kk += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, LA> fa[4];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, LB> fb[2];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                uint r = wm * 64u + i * 16;
+                // фрагмент (r, kk): по строкам — As[r][kk], по столбцам — As[kk][r]
+                wmma::load_matrix_sync(fa[i], AT ? &As[kk * lda + r] : &As[r * lda + kk], lda);
+            }
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                uint cc = wn * 32u + j * 16;
+                wmma::load_matrix_sync(fb[j], BT ? &Bs[cc * ldb + kk] : &Bs[kk * ldb + cc], ldb);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                #pragma unroll
+                for (int j = 0; j < 2; j++) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 2; j++) {
+            uint r0 = m0 + wm * 64u + i * 16, c0 = n0 + wn * 32u + j * 16;
+            if (full) {
+                wmma::store_matrix_sync(c + (size_t)r0 * n + c0, acc[i][j], n, wmma::mem_row_major);
+                continue;
+            }
+            wmma::store_matrix_sync(stage[warp], acc[i][j], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (uint e = lane; e < 256u; e += 32u) {
+                uint gr = r0 + e / 16u, gc = c0 + e % 16u;
+                if (gr < m && gc < n) {
+                    size_t o = (size_t)gr * n + gc;
+                    float v = stage[warp][e];
+                    c[o] = add ? c[o] + v : v;
+                }
+            }
+            __syncwarp();
+        }
+    }
 }
 
 extern "C" {
@@ -738,147 +867,18 @@ __global__ void gemm(Args args) {
     }
 }
 
-// То же умножение на тензорных ядрах (WMMA, sm_70+): в памяти fp32, в общей памяти блока —
-// fp16, сумма — fp32 (как fp16-путь шейдеров). Блок 256 потоков = 8 варпов считает плитку
-// 128×128: варпы 2×4, у каждого 64×32 = 4×2 фрагмента 16×16. По k — шагами по 32.
-// Все размеры кратны 4 (как у T128H шейдеров): из памяти читается по 4 числа, подряд при любом
-// транспонировании. Следующая плитка читается в регистры, пока считается текущая. У целых
-// плиток (почти все) результат пишется фрагментами прямо в память, а «прибавить к C» — это
-// C, загруженное в накопитель до цикла; у краевых — через буфер варпа с проверкой границ.
-#define TC_BM 128
-#define TC_BN 128
-#define TC_BK 32
-#define TC_PAD 8
-
-struct TcTile {
-    float4 a[4], b[4];
-};
-
-// Плитка op(A) [128 × 32] и op(B) [32 × 128] шага k0 — в регистры (по 4 float4 на поток)
-__device__ void tc_load(TcTile& t, const float* a, const float* b, uint m, uint k, uint n, uint m0, uint n0, uint k0,
-                        bool at, bool bt, uint tid) {
-    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    #pragma unroll
-    for (int q = 0; q < 4; q++) {
-        uint idx = tid + 256u * q;
-        if (!at) {  // A [m][k]: подряд по k
-            uint r = idx / 8u, kk = (idx % 8u) * 4u;
-            bool in = m0 + r < m && k0 + kk < k;
-            t.a[q] = in ? *(const float4*)&a[(size_t)(m0 + r) * k + k0 + kk] : zero;
-        } else {    // A [k][m]: подряд по m
-            uint kk = idx / 32u, r = (idx % 32u) * 4u;
-            bool in = k0 + kk < k && m0 + r < m;
-            t.a[q] = in ? *(const float4*)&a[(size_t)(k0 + kk) * m + m0 + r] : zero;
-        }
-        if (!bt) {  // B [k][n]: подряд по n
-            uint kk = idx / 32u, cc = (idx % 32u) * 4u;
-            bool in = k0 + kk < k && n0 + cc < n;
-            t.b[q] = in ? *(const float4*)&b[(size_t)(k0 + kk) * n + n0 + cc] : zero;
-        } else {    // B [n][k]: подряд по k
-            uint cc = idx / 8u, kk = (idx % 8u) * 4u;
-            bool in = n0 + cc < n && k0 + kk < k;
-            t.b[q] = in ? *(const float4*)&b[(size_t)(n0 + cc) * k + k0 + kk] : zero;
-        }
-    }
-}
-
-__device__ void tc_store(const TcTile& t, half (*As)[TC_BK + TC_PAD], half (*Bs)[TC_BN + TC_PAD], bool at, bool bt, uint tid) {
-    #pragma unroll
-    for (int q = 0; q < 4; q++) {
-        uint idx = tid + 256u * q;
-        float4 v = t.a[q];
-        if (!at) {
-            uint r = idx / 8u, kk = (idx % 8u) * 4u;
-            As[r][kk] = __float2half(v.x); As[r][kk + 1] = __float2half(v.y);
-            As[r][kk + 2] = __float2half(v.z); As[r][kk + 3] = __float2half(v.w);
-        } else {
-            uint kk = idx / 32u, r = (idx % 32u) * 4u;
-            As[r][kk] = __float2half(v.x); As[r + 1][kk] = __float2half(v.y);
-            As[r + 2][kk] = __float2half(v.z); As[r + 3][kk] = __float2half(v.w);
-        }
-        v = t.b[q];
-        if (!bt) {
-            uint kk = idx / 32u, cc = (idx % 32u) * 4u;
-            Bs[kk][cc] = __float2half(v.x); Bs[kk][cc + 1] = __float2half(v.y);
-            Bs[kk][cc + 2] = __float2half(v.z); Bs[kk][cc + 3] = __float2half(v.w);
-        } else {
-            uint cc = idx / 8u, kk = (idx % 8u) * 4u;
-            Bs[kk][cc] = __float2half(v.x); Bs[kk + 1][cc] = __float2half(v.y);
-            Bs[kk + 2][cc] = __float2half(v.z); Bs[kk + 3][cc] = __float2half(v.w);
-        }
-    }
-}
-
 __global__ void gemm_tc(Args args) {
     BUF(const float, A, 0); BUF(const float, B, 1); BUF(float, C, 2);
     struct Pc { uint m, k, n, flags, sa, sb, sc; }; PUSH(Pc);
-    uint m = P.m, k = P.k, n = P.n;
     bool at = (P.flags & 1u) != 0u, bt = (P.flags & 2u) != 0u, add = (P.flags & 4u) != 0u;
     const float* a = A + (size_t)blockIdx.z * P.sa;
     const float* b = B + (size_t)blockIdx.z * P.sb;
     float* c = C + (size_t)blockIdx.z * P.sc;
-    // As — op(A) по строкам [128][32], Bs — op(B) по строкам [32][128]; отступ против конфликтов банков
-    __shared__ __align__(32) half As[TC_BM][TC_BK + TC_PAD];
-    __shared__ __align__(32) half Bs[TC_BK][TC_BN + TC_PAD];
-    __shared__ __align__(32) float stage[8][16 * 16];
-    uint tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
-    uint wm = warp / 4u, wn = warp % 4u;  // варп: строки wm·64, столбцы wn·32
-    uint m0 = blockIdx.y * TC_BM, n0 = blockIdx.x * TC_BN;
-    // плитка целиком внутри C: пишем фрагменты прямо в память (адреса выровнены: m, n кратны 4)
-    bool full = m0 + TC_BM <= m && n0 + TC_BN <= n;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][2];
-    for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 2; j++) {
-            if (full && add) {
-                size_t o = (size_t)(m0 + wm * 64u + i * 16) * n + n0 + wn * 32u + j * 16;
-                wmma::load_matrix_sync(acc[i][j], c + o, n, wmma::mem_row_major);
-            } else {
-                wmma::fill_fragment(acc[i][j], 0.0f);
-            }
-        }
-    TcTile t;
-    tc_load(t, a, b, m, k, n, m0, n0, 0, at, bt, tid);
-    for (uint k0 = 0; k0 < k; k0 += TC_BK) {
-        tc_store(t, As, Bs, at, bt, tid);
-        __syncthreads();
-        // следующая плитка — в регистры, пока тензорные ядра считают эту
-        if (k0 + TC_BK < k) tc_load(t, a, b, m, k, n, m0, n0, k0 + TC_BK, at, bt, tid);
-        #pragma unroll
-        for (uint kk = 0; kk < TC_BK; kk += 16u) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[4];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb[2];
-            #pragma unroll
-            for (int i = 0; i < 4; i++) wmma::load_matrix_sync(fa[i], &As[wm * 64u + i * 16][kk], TC_BK + TC_PAD);
-            #pragma unroll
-            for (int j = 0; j < 2; j++) wmma::load_matrix_sync(fb[j], &Bs[kk][wn * 32u + j * 16], TC_BN + TC_PAD);
-            #pragma unroll
-            for (int i = 0; i < 4; i++)
-                #pragma unroll
-                for (int j = 0; j < 2; j++) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
-        }
-        __syncthreads();
-    }
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 2; j++) {
-            uint r0 = m0 + wm * 64u + i * 16, c0 = n0 + wn * 32u + j * 16;
-            if (full) {
-                wmma::store_matrix_sync(c + (size_t)r0 * n + c0, acc[i][j], n, wmma::mem_row_major);
-                continue;
-            }
-            // край: через буфер варпа, с проверкой границ (и прибавлением, если нужно)
-            wmma::store_matrix_sync(stage[warp], acc[i][j], 16, wmma::mem_row_major);
-            __syncwarp();
-            for (uint e = lane; e < 256u; e += 32u) {
-                uint gr = r0 + e / 16u, gc = c0 + e % 16u;
-                if (gr < m && gc < n) {
-                    size_t o = (size_t)gr * n + gc;
-                    float v = stage[warp][e];
-                    c[o] = add ? c[o] + v : v;
-                }
-            }
-            __syncwarp();
-        }
-    }
+    // раскладка фрагментов — при компиляции: четыре варианта, выбор по флагам
+    if (!at && !bt) gemm_tc_body<false, false>(a, b, c, P.m, P.k, P.n, add);
+    else if (!at && bt) gemm_tc_body<false, true>(a, b, c, P.m, P.k, P.n, add);
+    else if (at && !bt) gemm_tc_body<true, false>(a, b, c, P.m, P.k, P.n, add);
+    else gemm_tc_body<true, true>(a, b, c, P.m, P.k, P.n, add);
 }
 
 }  // extern "C"
