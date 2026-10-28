@@ -16,6 +16,7 @@ pub mod names;
 pub mod own;
 pub mod qa;
 pub mod text;
+pub mod translate;
 
 pub use chunk::{chunk_document, ChunkConfig};
 pub use index::{Hit, Index};

@@ -426,6 +426,13 @@ fn maybe_quote(question: &str, name: &str, lang: &str, rng: &mut Rng) -> String 
     question.replacen(name, &quoted, 1)
 }
 
+impl Draft {
+    /// Тот же вопрос по-английски (у русского черновика — его перевод): пары для переводчика.
+    pub fn query_en(&self) -> &str {
+        self.query_en.strip_suffix(" profile").unwrap_or(&self.query_en)
+    }
+}
+
 pub struct Draft {
     pub kind: String,
     pub lang: &'static str,

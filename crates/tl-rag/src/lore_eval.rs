@@ -56,6 +56,8 @@ pub fn load(path: &str) -> Result<Vec<Question>> {
 /// Результат по одному вопросу.
 pub struct Outcome {
     pub normalized: String,
+    /// Запрос поиска (у русского вопроса с переводчиком — по переводу).
+    pub query: String,
     /// Место нужного документа в выдаче поиска (с 1), если он там есть.
     pub rank: Option<usize>,
     /// Номер нужного источника в промпте (с 1), если он туда попал.
@@ -89,23 +91,27 @@ pub fn run_one(
     collection: &str,
     names: &crate::names::Names,
     answerer: &dyn Answerer,
+    translator: Option<&crate::translate::Translator>,
     k: i64,
 ) -> Result<Outcome> {
-    Ok(run_all(std::slice::from_ref(q), index, collection, names, answerer, k)?.remove(0))
+    Ok(run_all(std::slice::from_ref(q), index, collection, names, answerer, translator, k)?.remove(0))
 }
 
 /// Все вопросы: сначала поиск и промпты, потом ответы разом (`complete_many`: своя модель
-/// на видеокарте отвечает пачками), потом проверка.
+/// на видеокарте отвечает пачками), потом проверка. С переводчиком русские вопросы ищутся
+/// по английскому переводу (модель видит исходный вопрос: язык ответа — по нему).
 pub fn run_all(
     questions: &[Question],
     index: &mut Index,
     collection: &str,
     names: &crate::names::Names,
     answerer: &dyn Answerer,
+    translator: Option<&crate::translate::Translator>,
     k: i64,
 ) -> Result<Vec<Outcome>> {
     struct Asked {
         normalized: String,
+        query: String,
         rank: Option<usize>,
         in_prompt: Option<usize>,
         prompt: String,
@@ -113,13 +119,17 @@ pub fn run_all(
         ask: bool,
     }
     let mut asked = Vec::with_capacity(questions.len());
-    for q in questions {
-        let normalized = names.normalize(&q.q);
-        let query = expand_query(&normalized);
+    let normalized: Vec<String> = questions.iter().map(|q| names.normalize(&q.q)).collect();
+    let for_search: Vec<String> = match translator {
+        Some(t) => t.translate_many(&normalized.iter().map(String::as_str).collect::<Vec<_>>()),
+        None => normalized.clone(),
+    };
+    for ((q, normalized), searched) in questions.iter().zip(normalized).zip(for_search) {
+        let query = expand_query(&searched);
         let hits = index.search(collection, &query, k)?;
         let (prompt, used) = answerer.prompt(&normalized, &query, &hits);
         let ask = !hits.is_empty() && !answerer.refuses(&query, &used);
-        asked.push(Asked { rank: position(&hits, &q.docs), in_prompt: position(&used, &q.docs), normalized, prompt, ask });
+        asked.push(Asked { rank: position(&hits, &q.docs), in_prompt: position(&used, &q.docs), normalized, query, prompt, ask });
     }
     // ничего не нашлось или ответа нет — модель не спрашиваем, система отказывается сама
     // (так же отвечает tl-web)
@@ -145,7 +155,7 @@ pub fn run_all(
             })
         };
         let cited = !q.no_answer && tl_train::sft::citations(&answer_only).into_iter().any(has_answer);
-        out.push(Outcome { normalized: a.normalized, rank: a.rank, in_prompt: a.in_prompt, answer, correct, cited });
+        out.push(Outcome { normalized: a.normalized, query: a.query, rank: a.rank, in_prompt: a.in_prompt, answer, correct, cited });
     }
     Ok(out)
 }

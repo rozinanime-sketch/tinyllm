@@ -1,0 +1,159 @@
+//! Переводчик вопросов RU -> EN. Корпус, поиск и модель — по-английски: русский своей модели
+//! почти не нужен, если вопрос перевести до поиска. Переводчик — та же модель (tl-model),
+//! дообученная на парах «русский вопрос -> английский» (`scripts/make_translate.py`:
+//! вопросы генератора и Tatoeba). Имена заменяются до него (`Names::normalize`).
+
+use tl_model::Model;
+use tl_tokenizer::Tokenizer;
+
+use crate::Result;
+
+/// Где лежит переводчик по умолчанию.
+pub const DEFAULT_PATH: &str = "data/models/translate.tlm";
+
+/// Самый длинный перевод в токенах: вопросы короткие.
+const MAX_TOKENS: usize = 80;
+
+pub struct Translator {
+    pub model: Model,
+    pub tok: Tokenizer,
+}
+
+impl Translator {
+    pub fn load(model_path: &str, tokenizer_path: &str) -> Result<Translator> {
+        let model = Model::load(model_path)?;
+        let tok = Tokenizer::load(tokenizer_path)?;
+        if model.cfg.vocab_size != tok.vocab_size() {
+            return Err(format!("translator {model_path}: vocab {} but tokenizer has {}", model.cfg.vocab_size, tok.vocab_size()).into());
+        }
+        Ok(Translator { model, tok })
+    }
+
+    /// Переводчик по умолчанию: из `TL_TRANSLATOR` (`off` — без него), иначе [`DEFAULT_PATH`],
+    /// если файл есть. Ошибка загрузки печатается, и система работает без перевода.
+    pub fn load_default(tokenizer_path: &str) -> Option<Translator> {
+        let path = std::env::var("TL_TRANSLATOR").unwrap_or_else(|_| DEFAULT_PATH.to_string());
+        if path == "off" || (path == DEFAULT_PATH && !std::path::Path::new(&path).exists()) {
+            return None;
+        }
+        Translator::load(&path, tokenizer_path).map_err(|e| eprintln!("translator: {e}")).ok()
+    }
+
+    /// Промпт как в обучающих парах; `ru:` — язык вопроса.
+    pub fn prompt(question: &str) -> String {
+        format!("<|user|>\nru: {question}\n<|assistant|>\n")
+    }
+
+    /// Переводит русские вопросы (остальные — как есть). На видеокарте — пачкой. Английские
+    /// куски (имена, названия, цитаты) переводчику не видны: они за метками (см. [`protect`]).
+    pub fn translate_many(&self, questions: &[&str]) -> Vec<String> {
+        let todo: Vec<usize> = (0..questions.len()).filter(|&i| crate::is_cyrillic_text(questions[i])).collect();
+        let protected: Vec<(String, Vec<String>)> = todo.iter().map(|&i| protect(questions[i])).collect();
+        let prompts: Vec<String> = protected.iter().map(|(q, _)| Self::prompt(q)).collect();
+        let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+        let mut out: Vec<String> = questions.iter().map(|q| q.to_string()).collect();
+        let answers = tl_train::sft::answer_batch(&self.model, &self.tok, &refs, MAX_TOKENS);
+        for ((i, (_, spans)), t) in todo.into_iter().zip(&protected).zip(answers) {
+            // пустой перевод или потерянная метка — хуже исходного вопроса
+            if let Some(t) = restore(&t, spans).filter(|t| !t.trim().is_empty()) {
+                out[i] = t;
+            }
+        }
+        out
+    }
+}
+
+/// Английские куски вопроса — за метками `#1`, `#2`…: (вопрос с метками, куски по порядку).
+/// Кусок — подряд идущие слова латиницей или цифрами («Executor the Ex Foedere», «3-1 Meeting
+/// (After Operation)») или цитата в кавычках без кириллицы. Маленький переводчик портит их при
+/// копировании («Muzzle's Elegy» -> «Exuzzle's Elegy»), а переводить их не нужно.
+pub fn protect(q: &str) -> (String, Vec<String>) {
+    let mut spans: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut put = |out: &mut String, span: &str, spans: &mut Vec<String>| {
+        let k = match spans.iter().position(|s| s == span) {
+            Some(k) => k,
+            None => {
+                spans.push(span.to_string());
+                spans.len() - 1
+            }
+        };
+        out.push_str(&format!("#{}", k + 1));
+    };
+    let latin = |w: &str| w.chars().any(|c| c.is_ascii_alphanumeric()) && !crate::is_cyrillic_text(w);
+    let mut rest = q;
+    while !rest.is_empty() {
+        // цитата целиком, если в ней нет кириллицы
+        if let Some((open, close)) = [('«', '»'), ('"', '"'), ('“', '”')].into_iter().find(|(o, _)| rest.starts_with(*o)) {
+            let inner = &rest[open.len_utf8()..];
+            if let Some(end) = inner.find(close) {
+                let quote = &inner[..end];
+                if latin(quote) {
+                    out.push(open);
+                    put(&mut out, quote, &mut spans);
+                    out.push(close);
+                    rest = &inner[end + close.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+        // серия латинских слов (между ними — только пробелы)
+        let words: Vec<&str> = rest.split(' ').collect();
+        let n = words.iter().take_while(|w| latin(w)).count();
+        if n > 0 {
+            let mut span = words[..n].join(" ");
+            // знаки в конце — не часть названия: «Amiya?» -> «Amiya» + «?»
+            let keep = span.trim_end_matches(['?', '!', '.', ',', ':', ';', '»', '"', '“', '”']).len();
+            let tail = span.split_off(keep);
+            put(&mut out, &span, &mut spans);
+            out.push_str(&tail);
+            rest = &rest[words[..n].join(" ").len()..];
+            continue;
+        }
+        // не латиница: до следующего пробела или кавычки
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    (out, spans)
+}
+
+/// Метки перевода — обратно в куски. None — если какой-то метки в переводе нет (или лишняя).
+pub fn restore(t: &str, spans: &[String]) -> Option<String> {
+    let mut out = String::new();
+    let mut seen = vec![false; spans.len()];
+    let mut rest = t;
+    while let Some(at) = rest.find('#') {
+        out.push_str(&rest[..at]);
+        let digits: String = rest[at + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let k: usize = digits.parse().ok()?;
+        let span = spans.get(k.checked_sub(1)?)?;
+        seen[k - 1] = true;
+        out.push_str(span);
+        rest = &rest[at + 1 + digits.len()..];
+    }
+    out.push_str(rest);
+    seen.iter().all(|&s| s).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_pieces_hide_behind_marks() {
+        let (q, spans) = protect("Как действует навык «Muzzle's Elegy» у Executor the Ex Foedere?");
+        assert_eq!(q, "Как действует навык «#1» у #2?");
+        assert_eq!(spans, ["Muzzle's Elegy", "Executor the Ex Foedere"]);
+        assert_eq!(
+            restore("What does #2's skill #1 do?", &spans).unwrap(),
+            "What does Executor the Ex Foedere's skill Muzzle's Elegy do?"
+        );
+        // потерянная метка — перевода нет
+        assert_eq!(restore("What does the skill #1 do?", &spans), None);
+        let (q, spans) = protect("О чём сцена 3-1 Meeting (After Operation)?");
+        assert_eq!((q.as_str(), spans[0].as_str()), ("О чём сцена #1?", "3-1 Meeting (After Operation)"));
+        let (q, spans) = protect("Почему Вавилон распался?");
+        assert_eq!((q.as_str(), spans.len()), ("Почему Вавилон распался?", 0));
+    }
+}

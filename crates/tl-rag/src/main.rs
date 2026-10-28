@@ -35,6 +35,11 @@ const USAGE: &str = "usage:
       ask/eval/make-qa use data/models/rerank.tlb if it exists; --rerank PATH|off to choose
   tl-rag dump-search <out.tsv> [--k N] [--from old.tsv]   search results for the eval questions and every 4th
       generator draft, or for the queries of an earlier dump (to compare search implementations)
+  tl-rag translate <question> | translate-eval <pairs.jsonl> [--verbose true]   the RU->EN question
+      translator alone (data/models/translate.tlm or TL_TRANSLATOR): one question, or held-out pairs
+      with exact match and word F1
+  tl-rag dump-translate <out.tsv>   russian questions of the generator and the same in English
+      (question, english, kind, entity): pairs for the translator
   tl-rag train-gate [out=data/models/gate.tlb] [--threads N (10)] [--dump DIR] (also train-rerank: --dump DIR
       writes the boosting data as CSV, to compare with other libraries)   classifier «is the answer in the sources»
       (gradient boosting); eval/ask/tl-web use data/models/gate.tlb if it exists (TL_GATE=off to disable)
@@ -244,12 +249,16 @@ fn run(args: Vec<String>) -> Result<()> {
             let mut answerer = OwnModel::load(&model_path, &tokenizer_path)?;
             answerer.gate = tl_rag::gate::AnswerGate::load_default(index.operator_names(&collection)?);
             let device = if gpu { answerer.model.to_gpu()? } else { "CPU".to_string() };
+            let mut translator = tl_rag::translate::Translator::load_default(&tokenizer_path);
+            if let Some(t) = translator.as_mut().filter(|_| gpu) {
+                t.model.to_gpu()?;
+            }
             let names = index.names(&collection)?;
             let rr = if index.has_reranker() { "BM25 + reranker" } else { "BM25" };
             let gate = answerer.gate.as_ref().map_or("none".to_string(), |g| format!("threshold {}", g.threshold));
-            println!("{} questions from {path}, model {model_path} ({device}), search: {rr}, answer gate: {gate}\n", questions.len());
+            println!("{} questions from {path}, model {model_path} ({device}), search: {rr}, answer gate: {gate}, translator: {}\n", questions.len(), if translator.is_some() { "yes" } else { "no" });
             let t0 = Instant::now();
-            let outcomes = lore_eval::run_all(&questions, &mut index, &collection, &names, &answerer, k)?;
+            let outcomes = lore_eval::run_all(&questions, &mut index, &collection, &names, &answerer, translator.as_ref(), k)?;
             let mut results = Vec::new();
             for (q, o) in questions.iter().zip(outcomes) {
                 let mark = |b: bool| if b { "+" } else { "-" };
@@ -268,7 +277,9 @@ fn run(args: Vec<String>) -> Result<()> {
                     );
                 }
                 if verbose {
-                    println!("    Q: {}\n    normalized: {}\n    answer: {}", q.q, o.normalized, o.answer);
+                    println!("    Q: {}\n    normalized: {}\n    query: {}\n    answer: {}", q.q, o.normalized, o.query, o.answer);
+                } else if tl_rag::is_cyrillic_text(&q.q) && o.query != tl_rag::expand_query(&o.normalized) {
+                    println!("    -> {}", o.query);
                 }
                 results.push((q, o));
             }
@@ -294,6 +305,73 @@ fn run(args: Vec<String>) -> Result<()> {
             let found = tl_rag::index::search_many(&mut index, &collection, &queries, k, threads, rerank_path.as_deref())?;
             eprintln!("{} queries in {:.2}s", queries.len(), t0.elapsed().as_secs_f32());
             write_dump(&text, &found)?;
+        }
+        "dump-translate" if !text.is_empty() => {
+            // русский вопрос генератора (имена уже заменены, как при ответе) -> тот же по-английски
+            let docs = index.documents(&collection)?;
+            let ru = index.names(&collection)?;
+            let mut out = BufWriter::new(File::create(&text)?);
+            let mut n = 0;
+            qa::generate_mixed(&docs, &qa_cfg, &mut tl_tensor::Rng::new(1), &mut |d, _| {
+                if d.lang == "ru" {
+                    let q = ru.normalize(&d.question).replace(['\t', '\n'], " ");
+                    let _ = writeln!(out, "{q}\t{}\t{}\t{}", d.query_en().replace(['\t', '\n'], " "), d.kind, d.entity);
+                    n += 1;
+                }
+                Some(None)
+            });
+            out.flush()?;
+            eprintln!("{n} pairs -> {text}");
+        }
+        "translate" | "translate-eval" if !text.is_empty() => {
+            // переводчик отдельно: один вопрос или отложенные пары (prompt/answer) с проверкой
+            let path = std::env::var("TL_TRANSLATOR").unwrap_or_else(|_| tl_rag::translate::DEFAULT_PATH.to_string());
+            let t = tl_rag::translate::Translator::load(&path, &tokenizer_path)?;
+            if gpu {
+                t.model.to_gpu()?;
+            }
+            if cmd == "translate" {
+                let q = index.names(&collection)?.normalize(&text);
+                println!("{q}\n-> {}", t.translate_many(&[q.as_str()]).remove(0));
+                return Ok(());
+            }
+            let rows: Vec<(String, String, String)> = std::fs::read_to_string(&text)?
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter_map(|v| {
+                    let p = v["prompt"].as_str()?;
+                    let q = p.split("ru: ").nth(1)?.split("\n<|assistant|>").next()?.to_string();
+                    Some((q, v["answer"].as_str()?.to_string(), v["kind"].as_str()?.to_string()))
+                })
+                .collect();
+            let t0 = Instant::now();
+            let got = t.translate_many(&rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>());
+            // точное совпадение и F1 по словам (без регистра и знаков)
+            let words = |s: &str| -> Vec<String> {
+                s.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+            };
+            let mut by: std::collections::BTreeMap<String, (usize, usize, f64)> = Default::default();
+            for ((q, want, kind), out) in rows.iter().zip(&got) {
+                let (w, o) = (words(want), words(out));
+                // общие слова с учётом повторов: каждое слово эталона засчитывается один раз
+                let mut left = w.clone();
+                let common = o.iter().filter(|x| left.iter().position(|y| y == *x).map(|i| left.swap_remove(i)).is_some()).count() as f64;
+                let f1 = if common == 0.0 { 0.0 } else { 2.0 * common / (w.len() + o.len()) as f64 };
+                for k in [kind.as_str(), "ALL"] {
+                    let e = by.entry(k.to_string()).or_default();
+                    e.0 += 1;
+                    e.1 += (w == o) as usize;
+                    e.2 += f1;
+                }
+                if verbose {
+                    println!("{q}\n  want: {want}\n  got:  {out}");
+                }
+            }
+            println!("{:<22} {:>5} {:>7} {:>7}", "kind", "n", "exact", "F1");
+            for (k, (n, ex, f1)) in &by {
+                println!("{k:<22} {n:>5} {:>6.1}% {:>6.1}%", 100.0 * *ex as f64 / *n as f64, 100.0 * f1 / *n as f64);
+            }
+            eprintln!("({:.1}s)", t0.elapsed().as_secs_f32());
         }
         "dump-search" if !text.is_empty() => {
             let docs = index.documents(&collection)?;
