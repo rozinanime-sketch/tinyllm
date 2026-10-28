@@ -56,7 +56,18 @@ fn run(args: &[String]) -> Result<()> {
             let collection = rest.first().copied().unwrap_or("arknights");
             let mut st = store()?;
             println!("fetching names from {} ...", wiki::RU_WIKI_API);
-            let names = wiki::fetch_names(|kind, pages| println!("  {kind}: {pages} pages"))?;
+            let mut names = wiki::fetch_names(|kind, pages| println!("  {kind}: {pages} pages"))?;
+            // таблица имён шаблона {{C|…}}: там и операторы без своей статьи; вид — по нашим
+            // данным (есть досье — оператор)
+            let table = wiki::fetch_name_table()?;
+            println!("  {}: {} names", wiki::NAME_TABLE, table.len());
+            for (en, ru) in table {
+                if names.iter().any(|n| n.en == en && n.ru == ru) {
+                    continue;
+                }
+                let kind = if st.has_operator(collection, &en) { "operator" } else { "character" };
+                names.push(wiki::WikiName { kind: kind.into(), page: wiki::NAME_TABLE.into(), ru, en, game_id: None });
+            }
             let mut checked = Vec::with_capacity(names.len());
             for n in names {
                 let ok = st.verify_name(collection, &n)?;

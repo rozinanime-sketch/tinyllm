@@ -177,9 +177,58 @@ pub fn fetch_names(progress: impl Fn(&str, usize)) -> Result<Vec<WikiName>> {
     Ok(out)
 }
 
+/// Страница вики с таблицей русских имён (английское имя -> русское), по которой шаблон
+/// `{{C|…}}` показывает имена: в ней и те операторы, у кого своей статьи с карточкой нет.
+pub const NAME_TABLE: &str = "Module:Character/ru";
+
+/// Строки таблицы `["Aak"] = {name = "Аак"},` -> (английское, русское). Кавычки внутри
+/// имён экранированы: `["\"Justice Knight\""]`.
+pub fn parse_name_table(lua: &str) -> Vec<(String, String)> {
+    // строка в кавычках с начала `s` (после открывающей): текст и остаток после закрывающей
+    fn quoted(s: &str) -> Option<(String, &str)> {
+        let mut out = String::new();
+        let mut chars = s.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next()?.1),
+                '"' => return Some((out, &s[i + 1..])),
+                c => out.push(c),
+            }
+        }
+        None
+    }
+    let mut out = Vec::new();
+    for line in lua.lines().map(str::trim) {
+        let Some(rest) = line.strip_prefix("[\"") else { continue };
+        let Some((en, rest)) = quoted(rest) else { continue };
+        let Some(at) = rest.find("name = \"") else { continue };
+        let Some((ru, _)) = quoted(&rest[at + 8..]) else { continue };
+        if !en.is_empty() && !ru.is_empty() {
+            out.push((en, ru));
+        }
+    }
+    out
+}
+
+/// Скачивает таблицу имён [`NAME_TABLE`]: (английское, русское).
+pub fn fetch_name_table() -> Result<Vec<(String, String)>> {
+    let pages = wikitexts(&[NAME_TABLE.to_string()])?;
+    let (_, text) = pages.into_iter().next().ok_or_else(|| format!("{NAME_TABLE}: no such page"))?;
+    Ok(parse_name_table(&text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_name_table() {
+        let lua = "return {\n\t[\"\\\"Justice Knight\\\"\"] = {name = \"\\\"Рыцарь правосудия\\\"\", link = \"Рыцарь правосудия\"},\n\t[\"Aak\"] = {name = \"Аак\"},\n}";
+        assert_eq!(
+            parse_name_table(lua),
+            vec![("\"Justice Knight\"".to_string(), "\"Рыцарь правосудия\"".to_string()), ("Aak".to_string(), "Аак".to_string())]
+        );
+    }
 
     #[test]
     fn parses_operator_infobox() {

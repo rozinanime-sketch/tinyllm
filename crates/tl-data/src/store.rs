@@ -162,6 +162,12 @@ impl Store {
     /// Проверяет название из вики по нашим данным. У оператора должен совпасть внутренний id
     /// игры и английское имя; у остальных английское название должно встречаться в текстах
     /// целым словом (без учёта регистра).
+    /// Есть ли досье оператора с таким английским именем.
+    pub fn has_operator(&self, collection: &str, en: &str) -> bool {
+        let title = format!("Operator file: {en}");
+        self.documents(collection).any(|d| d.title == title)
+    }
+
     pub fn verify_name(&self, collection: &str, n: &crate::wiki::WikiName) -> Result<bool> {
         let en = n.en.to_lowercase();
         Ok(match &n.game_id {
