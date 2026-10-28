@@ -7,7 +7,8 @@
     имена уже заменены на английские, как при ответе; деление по сущности, как у make-qa;
   - Tatoeba (tatoeba.org, CC BY 2.0 FR): обычные русские фразы и их английский перевод —
     «почему», «что случилось», «расскажи» и прочие слова, которых в шаблонах нет;
-  - по-китайски: те же вопросы генератора по китайским шаблонам (ZH) и китайская Tatoeba.
+  - по-китайски: те же вопросы генератора по китайским шаблонам (ZH), китайская Tatoeba и
+    реплики сюжета (китайская и английская выгрузки игры совпадают построчно).
     Китайские названия заменяются до переводчика (tl-data aliases-cn), поэтому в шаблонах —
     только метки английских имён.
 
@@ -208,6 +209,47 @@ for k, (z, e) in enumerate(zitems):
         continue
     q = z.endswith(('？', '?'))
     ex = example(*m, 'tatoeba-zh:question' if q else 'tatoeba-zh:other', 'zh')
+    (held if k % 100 == 0 else train).append(ex)
+
+# реплики сюжета: китайская и английская выгрузки совпадают построчно (в сценах с одинаковым
+# числом реплик) — точные пары из самого лора
+STORY = 'data/raw/arknights-gamedata-2026/{}/gamedata/story'
+STORY_PAIRS = 150000
+NAME = re.compile(r'^\[name="([^"]*)"\]\s*(.*)$', re.I)
+
+
+def scene_lines(path):
+    out = []
+    for line in open(path, encoding='utf-8', errors='replace'):
+        line = line.strip()
+        m = NAME.match(line)
+        if m:
+            out.append(m.group(2).strip())
+        elif line and not line.startswith('['):
+            out.append(line)
+    return out
+
+
+spairs = {}
+for root, _, files in sorted(os.walk(STORY.format('cn'))):
+    for f in sorted(files):
+        cp = os.path.join(root, f)
+        ep = cp.replace(STORY.format('cn'), STORY.format('en'), 1)
+        if not f.endswith('.txt') or not os.path.exists(ep):
+            continue
+        c, e = scene_lines(cp), scene_lines(ep)
+        if len(c) != len(e):
+            continue
+        for z, x in zip(c, e):
+            if 2 <= len(z) <= MAX_CHARS and 4 <= len(x) <= MAX_CHARS and CJK.search(z):
+                spairs.setdefault(z, x)
+sitems = sorted(spairs.items())
+rng.shuffle(sitems)
+for k, (z, e) in enumerate(sitems[:STORY_PAIRS]):
+    m = mark(z, e)
+    if m is None:
+        continue
+    ex = example(*m, 'story-zh:line', 'zh')
     (held if k % 100 == 0 else train).append(ex)
 
 rng.shuffle(train)
