@@ -50,7 +50,13 @@ impl Chat {
 
 pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initial_model: Option<String>) {
     let mut model: Option<OwnModel> = None;
-    let load = |path: &str| OwnModel::load(path, TOKENIZER_PATH).map_err(|e| format!("{path}: {e}"));
+    // с моделью — классификатор «есть ли ответ» (data/models/gate.tlb, если есть)
+    let load = |path: &str| {
+        let mut m = OwnModel::load(path, TOKENIZER_PATH).map_err(|e| format!("{path}: {e}"))?;
+        let names = index.lock().unwrap().operator_names(COLLECTION).map_err(|e| e.to_string())?;
+        m.gate = tl_rag::gate::AnswerGate::load_default(names);
+        Ok::<OwnModel, String>(m)
+    };
     if let Some(path) = initial_model {
         match load(&path) {
             Ok(m) => {
@@ -108,11 +114,18 @@ fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<In
     let model_name = chat.model_path.lock().unwrap().clone().unwrap_or_default();
     let event = ChatEvent::Sources { id, normalized: normalized.clone(), sources: sources.clone(), prompt: prompt.clone() };
     chat.update(id, event, |m| {
-        m.normalized = normalized;
+        m.normalized = normalized.clone();
         m.sources = sources;
         m.prompt = prompt.clone();
         m.model = model_name;
     });
+
+    // ответа в источниках нет — отказ без модели (её отказы ненадёжны: то выдумывает, то отказывается зря)
+    if tl_rag::Answerer::refuses(own, &query, &used) {
+        let text = if tl_rag::is_cyrillic_text(question) { tl_rag::qa::NO_ANSWER_RU } else { tl_rag::qa::NO_ANSWER_EN };
+        chat.update(id, ChatEvent::Token { id, text: text.to_string() }, |m| m.answer.push_str(text));
+        return Ok(());
+    }
 
     // жадная генерация с KV-кэшем; текст отдаём кусками, не разрывая UTF-8-символы
     let eot = own.tok.special_id("<|endoftext|>").map(|t| t as usize);
@@ -120,11 +133,14 @@ fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<In
     let mut session = Session::new(&own.model);
     let mut logits = session.feed(&ids);
     let mut pending: Vec<u8> = Vec::new();
+    let mut out: Vec<usize> = Vec::new();
     for _ in 0..own.max_answer_tokens {
-        let next = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap_or(0);
+        // жадно, без повторов троек токенов ответа (как в tl-train и tl-rag)
+        let next = tl_model::greedy_no_repeat(&logits, &out);
         if Some(next) == eot {
             break;
         }
+        out.push(next);
         pending.extend_from_slice(own.tok.token_bytes(next as u32));
         let valid = match std::str::from_utf8(&pending) {
             Ok(s) => s.len(),

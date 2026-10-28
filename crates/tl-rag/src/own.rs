@@ -14,6 +14,8 @@ const ANSWER_RESERVE: usize = 64;
 pub struct OwnModel {
     pub model: Model,
     pub tok: Tokenizer,
+    /// Есть ли в источниках ответ — решает он, а не модель (если задан).
+    pub gate: Option<crate::gate::AnswerGate>,
     pub n_sources: usize,
     pub source_words: usize,
     pub max_answer_tokens: usize,
@@ -37,7 +39,7 @@ impl OwnModel {
     /// Те же параметры источников, что у обучающих пар.
     pub fn new(model: Model, tok: Tokenizer) -> OwnModel {
         let qa = QaConfig::default();
-        OwnModel { model, tok, n_sources: qa.n_sources, source_words: qa.source_words, max_answer_tokens: 120 }
+        OwnModel { model, tok, gate: None, n_sources: qa.n_sources, source_words: qa.source_words, max_answer_tokens: 120 }
     }
 }
 
@@ -72,6 +74,10 @@ impl Answerer for OwnModel {
     fn prompt(&self, question: &str, query: &str, hits: &[Hit]) -> (String, Vec<Hit>) {
         let (sources, used) = select_sources(&self.tok, self.model.cfg.max_seq_len, self.n_sources, self.source_words, question, query, hits);
         (format_prompt(&sources, question), used)
+    }
+
+    fn refuses(&self, query: &str, used: &[Hit]) -> bool {
+        self.gate.as_ref().is_some_and(|g| g.refuses(query, used))
     }
 
     fn complete(&self, prompt: &str) -> Result<String> {

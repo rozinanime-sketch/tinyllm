@@ -6,6 +6,7 @@
 //! 4. `Generator` (сейчас — OpenAI-совместимый сервер) пишет ответ со ссылками [1], [2]...
 
 pub mod chunk;
+pub mod gate;
 pub mod index;
 pub mod llm;
 pub mod leaks;
@@ -21,6 +22,11 @@ pub use index::{Hit, Index};
 pub use llm::{Generator, OpenAiCompatible};
 pub use names::Names;
 pub use own::OwnModel;
+
+/// Есть ли в тексте кириллица (язык отказа: русский вопрос — русский ответ).
+pub fn is_cyrillic_text(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -53,6 +59,12 @@ pub trait Answerer {
     /// Промпт и источники, которые в него вошли (в порядке их номеров [1], [2], ...).
     fn prompt(&self, question: &str, query: &str, hits: &[Hit]) -> (String, Vec<Hit>);
     fn complete(&self, prompt: &str) -> Result<String>;
+    /// Отказаться без генерации: в источниках `used` для запроса `query` ответа нет
+    /// (см. [`gate`]). По умолчанию — никогда.
+    fn refuses(&self, _query: &str, _used: &[Hit]) -> bool {
+        false
+    }
+
     /// Ответы на несколько промптов; по умолчанию — по одному.
     fn complete_many(&self, prompts: &[String]) -> Result<Vec<String>> {
         prompts.iter().map(|p| self.complete(p)).collect()

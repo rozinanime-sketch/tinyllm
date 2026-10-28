@@ -35,6 +35,8 @@ const USAGE: &str = "usage:
       ask/eval/make-qa use data/models/rerank.tlb if it exists; --rerank PATH|off to choose
   tl-rag dump-search <out.tsv> [--k N] [--from old.tsv]   search results for the eval questions and every 4th
       generator draft, or for the queries of an earlier dump (to compare search implementations)
+  tl-rag train-gate [out=data/models/gate.tlb] [--threads N (10)]   classifier «is the answer in the sources»
+      (gradient boosting); eval/ask/tl-web use data/models/gate.tlb if it exists (TL_GATE=off to disable)
   tl-rag leaks <pairs.jsonl>   prompt features that give away the answer without reading the question (shortcuts)
   tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)
       --retrieved F (0)  share of pairs whose sources come from the real search, as when answering
@@ -213,11 +215,13 @@ fn run(args: Vec<String>) -> Result<()> {
         "eval" => {
             let path = if text.is_empty() { "data/eval/lore.jsonl" } else { text.as_str() };
             let questions = lore_eval::load(path)?;
-            let answerer = OwnModel::load(&model_path, &tokenizer_path)?;
+            let mut answerer = OwnModel::load(&model_path, &tokenizer_path)?;
+            answerer.gate = tl_rag::gate::AnswerGate::load_default(index.operator_names(&collection)?);
             let device = if gpu { answerer.model.to_gpu()? } else { "CPU".to_string() };
             let names = index.names(&collection)?;
             let rr = if index.has_reranker() { "BM25 + reranker" } else { "BM25" };
-            println!("{} questions from {path}, model {model_path} ({device}), search: {rr}\n", questions.len());
+            let gate = answerer.gate.as_ref().map_or("none".to_string(), |g| format!("threshold {}", g.threshold));
+            println!("{} questions from {path}, model {model_path} ({device}), search: {rr}, answer gate: {gate}\n", questions.len());
             let t0 = Instant::now();
             let outcomes = lore_eval::run_all(&questions, &mut index, &collection, &names, &answerer, k)?;
             let mut results = Vec::new();
@@ -312,6 +316,83 @@ fn run(args: Vec<String>) -> Result<()> {
                 let top: Vec<String> = l.top.iter().map(|(n, g)| format!("{n} {:.0}%", 100.0 * g)).collect();
                 println!("{:<36} {:>7.0}% {:>7.0}%   {}{flag}", l.target, 100.0 * l.accuracy, 100.0 * l.baseline, top.join(", "));
             }
+        }
+        "train-gate" => {
+            use tl_rag::gate::{feature_names, gate_features};
+            let out = if text.is_empty() { tl_rag::gate::DEFAULT_PATH } else { text.as_str() };
+            let docs = index.documents(&collection)?;
+            let ru = index.names(&collection)?;
+            let operator_names = index.operator_names(&collection)?;
+            let tok = tl_tokenizer::Tokenizer::load(&tokenizer_path)?;
+            // вопросы генератора с настоящим поиском — как при ответе; у трети ещё и вариант
+            // без кусков с ответом (отказ с правдоподобными источниками)
+            let mut items: Vec<(String, String, String, String)> = Vec::new(); // (вопрос, запрос, ответ, сущность)
+            qa::generate_mixed(&docs, &qa_cfg, &mut tl_tensor::Rng::new(1), &mut |d, _| {
+                let normalized = ru.normalize(&d.question);
+                let query = expand_query(&normalized);
+                items.push((normalized, query, d.must_contain.clone(), d.entity.clone()));
+                Some(None)
+            });
+            let queries: Vec<String> = items.iter().map(|i| i.1.clone()).collect();
+            let found = tl_rag::index::search_many(&mut index, &collection, &queries, k, threads, rerank_path.as_deref())?;
+            let names = feature_names();
+            let d = names.len();
+            let empty = || tl_boost::Dataset { x: Vec::new(), d, y: Vec::new(), groups: Vec::new() };
+            let (mut train, mut test) = (empty(), empty());
+            for (i, (normalized, query, must, entity)) in items.iter().enumerate() {
+                let Some(hits) = found.get(query) else { continue };
+                for remove in [false, true] {
+                    if remove && !qa::stable_hash(&format!("gate-neg {i}")).is_multiple_of(3) {
+                        continue;
+                    }
+                    let hits: Vec<tl_rag::Hit> =
+                        hits.iter().filter(|h| !remove || !h.text.contains(must.as_str())).cloned().collect();
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    let (sources, used) = select_sources(&tok, ctx, qa_cfg.n_sources, qa_cfg.source_words, normalized, query, &hits);
+                    let part = if qa::is_eval(entity, 20) { &mut test } else { &mut train };
+                    part.x.extend(gate_features(query, &operator_names, &used));
+                    part.y.push(sources.iter().any(|s| s.contains(must.as_str())) as u8 as f32);
+                }
+            }
+            let pos = |p: &tl_boost::Dataset| p.y.iter().filter(|&&y| y > 0.5).count();
+            println!(
+                "{} train ({} with the answer), {} held out ({} with the answer)",
+                train.n(),
+                pos(&train),
+                test.n(),
+                pos(&test)
+            );
+            let params = tl_boost::Params { trees: 300, depth: 5, learning_rate: 0.1, ..Default::default() };
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let t0 = Instant::now();
+            let model = tl_boost::train(&train, tl_boost::Objective::Logistic, &params, &refs);
+            println!("trained {} trees in {:.1}s\n", model.n_trees(), t0.elapsed().as_secs_f32());
+            println!("held out (unseen entities): threshold | accuracy | answers kept (of with answer) | refusals right (of without)");
+            let probs: Vec<f32> = (0..test.n()).map(|i| model.probability(test.row(i))).collect();
+            for th in [0.2f32, 0.3, 0.4, 0.5, 0.6, 0.7] {
+                let (mut ok, mut kept, mut refused) = (0, 0, 0);
+                for (p, y) in probs.iter().zip(&test.y) {
+                    let says = *p >= th;
+                    ok += (says == (*y > 0.5)) as usize;
+                    kept += (says && *y > 0.5) as usize;
+                    refused += (!says && *y < 0.5) as usize;
+                }
+                let (np, nn) = (pos(&test), test.n() - pos(&test));
+                println!(
+                    "  {th:.1} | {:.1}% | {:.1}% | {:.1}%",
+                    100.0 * ok as f32 / test.n() as f32,
+                    100.0 * kept as f32 / np.max(1) as f32,
+                    100.0 * refused as f32 / nn.max(1) as f32
+                );
+            }
+            println!("\nfeature importance (top 10):");
+            for (name, share) in model.importance().into_iter().take(10) {
+                println!("  {name:<40} {:>5.1}%", 100.0 * share);
+            }
+            std::fs::write(out, model.save())?;
+            println!("\nsaved {out}");
         }
         "train-rerank" => {
             use tl_rag::rerank::{features, FEATURES};

@@ -109,7 +109,8 @@ pub fn run_all(
         rank: Option<usize>,
         in_prompt: Option<usize>,
         prompt: String,
-        found: bool,
+        /// Спрашивать модель (иначе — отказ системы: поиск пуст или ответа нет по классификатору).
+        ask: bool,
     }
     let mut asked = Vec::with_capacity(questions.len());
     for q in questions {
@@ -117,20 +118,17 @@ pub fn run_all(
         let query = expand_query(&normalized);
         let hits = index.search(collection, &query, k)?;
         let (prompt, used) = answerer.prompt(&normalized, &query, &hits);
-        asked.push(Asked {
-            rank: position(&hits, &q.docs),
-            in_prompt: position(&used, &q.docs),
-            normalized,
-            prompt,
-            found: !hits.is_empty(),
-        });
+        let ask = !hits.is_empty() && !answerer.refuses(&query, &used);
+        asked.push(Asked { rank: position(&hits, &q.docs), in_prompt: position(&used, &q.docs), normalized, prompt, ask });
     }
-    // ничего не нашлось — модель не спрашиваем, ответ пустой
-    let prompts: Vec<String> = asked.iter().filter(|a| a.found).map(|a| a.prompt.clone()).collect();
+    // ничего не нашлось или ответа нет — модель не спрашиваем, система отказывается сама
+    // (так же отвечает tl-web)
+    let prompts: Vec<String> = asked.iter().filter(|a| a.ask).map(|a| a.prompt.clone()).collect();
     let mut answers = answerer.complete_many(&prompts)?.into_iter();
     let mut out = Vec::with_capacity(questions.len());
     for (q, a) in questions.iter().zip(asked) {
-        let answer = if a.found { answers.next().unwrap_or_default() } else { String::new() };
+        let refusal = if crate::is_cyrillic_text(&q.q) { crate::qa::NO_ANSWER_RU } else { crate::qa::NO_ANSWER_EN };
+        let answer = if a.ask { answers.next().unwrap_or_default() } else { refusal.to_string() };
         let lower = answer.to_lowercase();
         let correct = if q.no_answer {
             is_no_answer(&answer)
