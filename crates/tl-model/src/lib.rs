@@ -20,7 +20,7 @@ use tl_nn::{Embedding, Linear, Module, RMSNorm, Rope, SwiGLU};
 use tl_tensor::{Rng, Tensor};
 
 pub use checkpoint::CheckpointError;
-pub use batch::{greedy_no_repeat, NO_REPEAT_NGRAM};
+pub use batch::{greedy_no_repeat, LOOP_MAX_PERIOD};
 pub use copy::CopyHead;
 use copy::CopyCache;
 

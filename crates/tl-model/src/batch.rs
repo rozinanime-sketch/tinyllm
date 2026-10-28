@@ -22,35 +22,29 @@ use crate::{Attention, Block, Model};
 /// Токен для дополнения: его позиции никто не видит, подойдёт любой.
 const PAD: usize = 0;
 
-/// Длина n-граммы, которую ответ не может повторить (no-repeat n-gram). Маленькая модель
-/// при жадном выборе зацикливается («The The The…», «Engineererer…»); тройка токенов
-/// в коротком нормальном ответе почти никогда не повторяется.
-pub const NO_REPEAT_NGRAM: usize = 3;
+/// Самый длинный кусок, повтор которого считается зацикливанием (см. [`greedy_no_repeat`]).
+pub const LOOP_MAX_PERIOD: usize = 6;
 
-/// Жадный выбор токена по `logits`, кроме тех, что повторили бы n-грамму (n =
-/// [`NO_REPEAT_NGRAM`]), уже встречавшуюся в `out`, или стали бы третьим одинаковым подряд;
-/// `out` — сгенерированный ответ (не промпт:
-/// копировать из источников можно и нужно). При равенстве — последний из лучших, как
-/// у `Sampler::greedy`.
+/// Жадный выбор токена по `logits`, кроме тех, что зациклили бы ответ `out`: после такого
+/// токена конец ответа — один и тот же кусок длиной 1..=[`LOOP_MAX_PERIOD`] трижды подряд
+/// («The The The», «val: val: val:», «er er er»). Маленькая модель при жадном выборе так
+/// зацикливается. Запрет любого повтора тройки токенов был бы строже, но ломал ответ после
+/// цитаты: значение из «Цитата [1]: «[Height] 169cm»» нельзя было бы переписать в ответ.
+/// При равенстве — последний из лучших, как у `Sampler::greedy`.
 pub fn greedy_no_repeat(logits: &[f32], out: &[usize]) -> usize {
-    let n = NO_REPEAT_NGRAM;
-    let mut banned: Vec<usize> = Vec::new();
-    // и не больше двух одинаковых токенов подряд: первую «The The The» тройка ещё не ловит
-    if let [.., x, y] = out {
-        if x == y {
-            banned.push(*y);
-        }
-    }
-    if out.len() >= n {
-        let tail = &out[out.len() - (n - 1)..];
-        for w in out.windows(n) {
-            if w[..n - 1] == *tail {
-                banned.push(w[n - 1]);
+    let loops = |t: usize| {
+        (1..=LOOP_MAX_PERIOD).any(|p| {
+            let n = out.len() + 1;
+            if n < 3 * p {
+                return false;
             }
-        }
-    }
+            // элемент i с конца нового ответа (0 — сам t)
+            let at = |i: usize| if i == 0 { t } else { out[out.len() - i] };
+            (0..p).all(|i| at(i) == at(i + p) && at(i) == at(i + 2 * p))
+        })
+    };
     (0..logits.len())
-        .filter(|t| !banned.contains(t))
+        .filter(|&t| !loops(t))
         .max_by(|&x, &y| logits[x].total_cmp(&logits[y]))
         .unwrap_or(0)
 }
@@ -294,16 +288,17 @@ mod tests {
     }
 
     #[test]
-    fn no_repeat_blocks_a_repeated_trigram_only() {
-        // после «1 2 3 1 2» токен 3 повторил бы «1 2 3»
-        let mut logits = vec![0.0f32; 5];
+    fn no_repeat_blocks_loops_but_allows_copying_once() {
+        let mut logits = vec![0.0f32; 6];
         logits[3] = 9.0;
         logits[4] = 1.0;
-        assert_eq!(super::greedy_no_repeat(&logits, &[1, 2, 3, 1, 2]), 4);
-        // повтор пары без тройки — можно
-        assert_eq!(super::greedy_no_repeat(&logits, &[1, 2, 3, 2]), 3);
         // третий одинаковый подряд — нельзя
         assert_eq!(super::greedy_no_repeat(&logits, &[0, 3, 3]), 4);
+        // «1 3 1 3 1» + 3 — кусок «1 3» трижды
+        assert_eq!(super::greedy_no_repeat(&logits, &[1, 3, 1, 3, 1]), 4);
+        // повторить кусок один раз (цитата -> ответ) — можно
+        assert_eq!(super::greedy_no_repeat(&logits, &[2, 3, 5, 0, 2]), 3);
+        assert_eq!(super::greedy_no_repeat(&logits, &[1, 3, 0, 1]), 3);
     }
 
     #[test]
