@@ -122,6 +122,10 @@ pub fn expand_query(question: &str) -> String {
             }
         }
     }
+    // «кто такой X»: описание лежит в разделе [Profile] досье
+    if qa::asks_who_is(question) && !question.to_lowercase().contains("profile") {
+        extra.push("profile");
+    }
     extra.dedup();
     if extra.is_empty() {
         question.to_string()
@@ -171,7 +175,7 @@ mod tests {
         assert_eq!(expand_query("Какая раса у Amiya?"), "Какая раса у Amiya? race");
         assert_eq!(expand_query("Какой рост и класс у Texas?"), "Какой рост и класс у Texas? height tall class");
         // «расскажи» не путается с «раса»: сравниваются целые слова
-        assert_eq!(expand_query("Расскажи про Amiya"), "Расскажи про Amiya");
+        assert_eq!(expand_query("Расскажи про Amiya"), "Расскажи про Amiya profile"); // «кто такой» — описание из [Profile]
         assert_eq!(expand_query("What is Amiya's race?"), "What is Amiya's race?");
         assert_eq!(expand_query("How tall is Hoshiguma?"), "How tall is Hoshiguma? height");
         assert_eq!(expand_query("Where was Saria born?"), "Where was Saria born? birth");

@@ -74,6 +74,18 @@ const STOPWORDS: &[&str] = &[
 pub const SCENE_WORDS: &[&str] =
     &["happens", "happen", "happened", "summarize", "summary", "about", "происходит", "перескажи", "пересказ", "сцена", "сцене"];
 
+/// Вопрос «кто такой X» («Who is X?», «Кто такая X?», «Расскажи про X»): ответ — описание
+/// из раздела [Profile] досье. «Кто говорит …» и «Who says …» — не он.
+pub fn asks_who_is(query: &str) -> bool {
+    let w: Vec<String> = words(query).collect();
+    let has = |x: &str| w.iter().any(|v| v == x);
+    if has("says") || has("said") || has("говорит") {
+        return false;
+    }
+    has("такой") || has("такая") || has("расскажи") || has("profile") || (has("who") && (has("is") || has("was")))
+        || (has("tell") && has("about"))
+}
+
 /// Слова вопроса, которые в источнике пишутся иначе: «How tall» ищет строку [Height].
 pub const EXPANSIONS: &[(&str, &[&str])] = &[
     ("tall", &["height"]),
@@ -121,6 +133,14 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
         keep[0] = true;
         budget = budget.saturating_sub(lines[0].split_whitespace().count());
     }
+    // вопрос «кто такой»: описание из [Profile] досье (строка после заголовка раздела) остаётся
+    // всегда — слов вопроса в нём тоже нет
+    if heading.starts_with("Operator file") && asks_who_is(query) {
+        if let Some(p) = lines.iter().position(|l| l.trim() == "[Profile]").map(|p| p + 1).filter(|&p| p < lines.len()) {
+            keep[p] = true;
+            budget = budget.saturating_sub(lines[p].split_whitespace().count());
+        }
+    }
     for &i in &order {
         let w = lines[i].split_whitespace().count();
         if !keep[i] && w <= budget {
@@ -145,6 +165,8 @@ pub struct Operator {
     pub chunk: String,
     /// Выдуманный оператор (см. [`synthetic_operator`]).
     pub synthetic: bool,
+    /// Первое предложение раздела [Profile] и фрагмент досье, где оно лежит («кто такой»).
+    pub profile: Option<(String, String)>,
 }
 
 pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
@@ -184,8 +206,16 @@ pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
         }
         i += 1;
     }
-    let chunk = chunk_document(&doc.title, &doc.body, chunk_cfg).into_iter().next()?;
-    Some(Operator { name, class, fields, chunk, synthetic: false })
+    let chunks = chunk_document(&doc.title, &doc.body, chunk_cfg);
+    let chunk = chunks.first()?.clone();
+    // описание: строка после [Profile], первое предложение (не длиннее 40 слов)
+    let profile = lines.iter().position(|l| *l == "[Profile]").and_then(|p| lines.get(p + 1)).and_then(|line| {
+        let first = line.split_inclusive(". ").next().unwrap_or(line).trim();
+        let sentence = if first.split_whitespace().count() > 40 { return None } else { first.to_string() };
+        let chunk = chunks.iter().find(|c| c.lines().any(|l| l.trim() == "[Profile]") && c.contains(&sentence))?.clone();
+        (sentence.split_whitespace().count() >= 5).then_some((sentence, chunk))
+    });
+    Some(Operator { name, class, fields, chunk, synthetic: false, profile })
 }
 
 const SYLLABLES: &[&str] = &[
@@ -244,7 +274,7 @@ pub fn synthetic_operator(base: &Operator, all: &[Operator], rng: &mut Rng) -> O
         .into_iter()
         .map(|(k, v)| if k == "Code Name" { (k, name.clone()) } else { (k, v) })
         .collect();
-    Operator { name, class, fields, chunk: lines.join("\n"), synthetic: true }
+    Operator { name, class, fields, chunk: lines.join("\n"), synthetic: true, profile: None }
 }
 
 /// Сцена: название без группы, краткое содержание и фрагменты.
@@ -335,6 +365,8 @@ const FIELD_TEMPLATES: &[(&str, &[&str], &[&str], &str, &str)] = &[
 
 const CLASS_EN: &[&str] = &["What class is {n}?", "What is {n}'s operator class?", "Which class does {n} belong to?"];
 const CLASS_RU: &[&str] = &["Какой класс у {n}?", "К какому классу относится {n}?"];
+const WHO_IS_EN: &[&str] = &["Who is {n}?", "Who is the operator {n}?", "Tell me about {n}."];
+const WHO_IS_RU: &[&str] = &["Кто {такой} {n}?", "Кто {такой} оператор {n}?", "Расскажи про {n}."];
 const SUMMARY_EN: &[&str] = &["What happens in {s}?", "What is {s} about?", "Summarize {s}."];
 const SUMMARY_RU: &[&str] = &["Что происходит в {s}?", "О чём сцена {s}?", "Кратко перескажи {s}."];
 const WHO_EN: &[&str] = &["Who says \"{q}\"?", "Who said: \"{q}\"", "In {s}, who says \"{q}\"?"];
@@ -456,6 +488,34 @@ pub fn generate_mixed(
         if let Some(c) = &op.class {
             let (en, ru) = (format!("The class of {n} is {c} [{{i}}]."), format!("Класс {n}: {c} [{{i}}]."));
             facts.push(("Class", CLASS_EN, CLASS_RU, en, ru, format!("({c}")));
+        }
+        if let (Some((sentence, chunk)), false) = (&op.profile, op.synthetic) {
+            // «кто такой/такая» — по полю [Gender]
+            let female = op.fields.iter().any(|(k, v)| k == "Gender" && v == "Female");
+            let tak = if female { "такая" } else { "такой" };
+            let class_en = op.class.as_ref().map_or(String::new(), |c| format!(" ({c})"));
+            let class_ru = op.class.as_ref().map_or(String::new(), |c| format!(" ({c})"));
+            let query_en = fill(pick(rng, WHO_IS_EN), &[("{n}", n)]);
+            for &lang in &cfg.langs {
+                let (question, answer) = match lang {
+                    "ru" => (
+                        fill(pick(rng, WHO_IS_RU), &[("{n}", n), ("{такой}", tak)]),
+                        format!("{n}{class_ru} — {sentence} [{{i}}]"),
+                    ),
+                    _ => (fill(pick(rng, WHO_IS_EN), &[("{n}", n)]), format!("{n}{class_en}: {sentence} [{{i}}]")),
+                };
+                drafts.push(Draft {
+                    kind: "who_is".into(),
+                    lang,
+                    entity: op.name.clone(),
+                    query_en: format!("{query_en} profile"),
+                    question,
+                    answer,
+                    gold_chunk: chunk.clone(),
+                    must_contain: sentence.clone(),
+                    pool: Pool::Operators,
+                });
+            }
         }
         for (field, en_q, ru_q, en_a, ru_a, must) in facts {
             let query_en = fill(pick(rng, en_q), &[("{n}", n)]);
@@ -597,7 +657,7 @@ fn quote_line(src: &str, must: &str) -> Option<String> {
 /// отказ, пересказ сцены (он сам почти копия источника) и «кто говорит»: реплика уже в вопросе,
 /// а с цитатой модель переписывала верную строку и называла другое имя (medium-v9: 35 -> 20%).
 pub fn with_quote(kind: &str, lang: &str, answer: String, gold: usize, source: &str, must: &str) -> String {
-    if gold == 0 || kind == "summary" || kind == "who_said" {
+    if gold == 0 || kind == "summary" || kind == "who_said" || kind == "who_is" {
         return answer;
     }
     match quote_line(source, must) {
@@ -724,6 +784,20 @@ mod tests {
             assert!(ex.sources[ex.gold - 1].contains("[Race] Cautus"));
             assert!(ex.sources[..ex.gold - 1].iter().all(|s| !s.contains("[Race] Cautus")));
         }
+    }
+
+    #[test]
+    fn who_is_questions_keep_the_profile_line() {
+        assert!(asks_who_is("Кто такая Kal'tsit? profile"));
+        assert!(asks_who_is("Who is Amiya?") && asks_who_is("Tell me about W."));
+        assert!(!asks_who_is("Who says \"Hi\"?") && !asks_who_is("Кто говорит «Привет»?"));
+        assert!(!asks_who_is("What race is Amiya?"));
+        let chunk = "Operator file: Amiya (Caster, rhodes)\n[Basic Info]\n[Race] Cautus\n[Profile]\n\
+                     The public face of Rhodes Island and its top executive.\n[Clinical Analysis]\nImaging tests";
+        assert!(compress("Who is Amiya? profile", chunk, 8).contains("The public face of Rhodes Island"));
+        let doc = op_doc("Amiya", "Cautus");
+        let op = parse_operator(&Doc { body: format!("{}\n[Profile]\nA young leader of the island. More text.", doc.body), ..doc }, &ChunkConfig::default()).unwrap();
+        assert_eq!(op.profile.unwrap().0, "A young leader of the island.");
     }
 
     #[test]
