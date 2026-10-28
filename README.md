@@ -23,16 +23,16 @@
 ## Сбор данных Arknights
 
 ```sh
-# тексты игры (только сюжет и нужные таблицы, ~85 МБ)
+# тексты игры (сюжет и нужные таблицы, ~120 МБ) — автоматическая выгрузка из клиента,
+# обновляется после патчей (старый Kengxxiao/ArknightsGameData_YoStar стоит с ноября 2025)
 git clone --depth 1 --filter=blob:none --sparse \
-  https://github.com/Kengxxiao/ArknightsGameData_YoStar data/raw/arknights-gamedata
-git -C data/raw/arknights-gamedata sparse-checkout set --no-cone \
-  'en_US/gamedata/story/' \
-  '/en_US/gamedata/excel/character_table.json' \
-  '/en_US/gamedata/excel/handbook_info_table.json' \
-  '/en_US/gamedata/excel/story_review_table.json'
+  https://github.com/ArknightsAssets/ArknightsGamedata data/raw/arknights-gamedata-2026
+git -C data/raw/arknights-gamedata-2026 sparse-checkout set --no-cone 'en/gamedata/story/' \
+  '/en/gamedata/excel/character_table.json' '/en/gamedata/excel/handbook_info_table.json' \
+  '/en/gamedata/excel/story_review_table.json' '/en/gamedata/excel/charword_table.json' \
+  '/en/gamedata/excel/uniequip_table.json' '/en/gamedata/excel/enemy_handbook_table.json'
 
-cargo run --release -p tl-data -- ingest arknights data/raw/arknights-gamedata/en_US/gamedata
+cargo run --release -p tl-data -- ingest arknights data/raw/arknights-gamedata-2026/en/gamedata
 cargo run --release -p tl-data -- stats
 cargo run --release -p tl-data -- search arknights "Kal'tsit Babel"
 cargo run --release -p tl-data -- export arknights data/arknights_corpus.txt   # корпус для обучения

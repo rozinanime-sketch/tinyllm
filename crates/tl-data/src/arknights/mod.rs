@@ -1,7 +1,9 @@
 //! Источник: файлы игры Arknights (репозиторий ArknightsGameData).
 //!
-//! Берём сюжет (основная линия, ивенты, Operator Records) по `story_review_table.json`
-//! и досье оперативников из `handbook_info_table.json`.
+//! Берём сюжет (основная линия, ивенты, Operator Records) по `story_review_table.json`,
+//! досье оперативников из `handbook_info_table.json`, а если таблицы есть — ещё реплики
+//! операторов (`charword_table.json`), модули (`uniequip_table.json`) и врагов
+//! (`enemy_handbook_table.json`).
 
 mod script;
 
@@ -163,6 +165,99 @@ impl GameData {
     }
 }
 
+impl GameData {
+    /// Таблица, если файл есть (у старых выгрузок части таблиц нет — тогда пропускаем).
+    fn table_opt(&self, name: &str) -> Result<Option<Value>> {
+        if self.root.join("excel").join(name).exists() {
+            self.table(name).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Имя оператора по id (из character_table).
+    fn char_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let chars = self.table("character_table.json")?;
+        Ok(obj(&chars).into_iter().map(|(id, c)| (id.clone(), s(c, "name").to_string())).filter(|(_, n)| !n.is_empty()).collect())
+    }
+
+    /// Реплики операторов: один документ на оператора, строки «[Название реплики] текст»
+    /// (без «Имя:», чтобы не путать с диалогами сцен).
+    fn voice_lines(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("charword_table.json")? else { return Ok(Vec::new()) };
+        let names = self.char_names()?;
+        let mut by_char: std::collections::BTreeMap<String, Vec<(i64, String)>> = Default::default();
+        for (_, w) in obj(&table["charWords"]) {
+            // реплики нарядов (wordKey — id наряда) повторяют основные или к ним не относятся
+            if s(w, "wordKey") != s(w, "charId") {
+                continue;
+            }
+            let text = clean(s(w, "voiceText"));
+            if text.is_empty() {
+                continue;
+            }
+            let line = format!("[{}] {text}", clean(s(w, "voiceTitle")));
+            by_char.entry(s(w, "charId").to_string()).or_default().push((w["voiceIndex"].as_i64().unwrap_or(0), line));
+        }
+        let mut docs = Vec::new();
+        for (char_id, mut lines) in by_char {
+            let Some(name) = names.get(&char_id) else { continue };
+            lines.sort();
+            lines.dedup_by(|a, b| a.1 == b.1);
+            let body = format!("Voice lines: {name}\n{}", lines.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n"));
+            let meta = json!({ "kind": "voice_lines", "char_id": char_id, "name": name });
+            docs.push(self.doc(format!("voice:{char_id}"), format!("Voice lines: {name}"), meta, body));
+        }
+        Ok(docs)
+    }
+
+    /// Модули: описание (часто короткая история о прошлом оператора). Начальные модули
+    /// (type INITIAL) у всех одинаковые — пропускаем.
+    fn modules(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("uniequip_table.json")? else { return Ok(Vec::new()) };
+        let names = self.char_names()?;
+        let mut docs = Vec::new();
+        for (id, e) in obj(&table["equipDict"]) {
+            if s(e, "type") == "INITIAL" {
+                continue;
+            }
+            let desc = clean_multiline(s(e, "uniEquipDesc"));
+            let (Some(op), false) = (names.get(s(e, "charId")), desc.is_empty()) else { continue };
+            let title = format!("Module: {} ({op})", clean(s(e, "uniEquipName")));
+            let meta = json!({ "kind": "module", "char_id": s(e, "charId"), "name": op, "module": s(e, "uniEquipName") });
+            docs.push(self.doc(format!("module:{id}"), title.clone(), meta, format!("{title}\n{desc}")));
+        }
+        Ok(docs)
+    }
+
+    /// Враги из справочника: уровень, описание, способности.
+    fn enemies(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("enemy_handbook_table.json")? else { return Ok(Vec::new()) };
+        let mut docs = Vec::new();
+        for (id, e) in obj(&table["enemyData"]) {
+            let name = clean(s(e, "name"));
+            let desc = clean_multiline(s(e, "description"));
+            if name.is_empty() || desc.is_empty() || e["hideInHandbook"].as_bool() == Some(true) {
+                continue;
+            }
+            let level = match s(e, "enemyLevel") {
+                "NORMAL" => "Normal",
+                "ELITE" => "Elite",
+                "BOSS" => "Leader",
+                other => other,
+            };
+            let mut body = format!("Enemy: {name} ({level})\n{desc}");
+            let abilities: Vec<String> = arr(&e["abilityList"]).iter().map(|a| clean(s(a, "text"))).filter(|t| !t.is_empty()).collect();
+            if !abilities.is_empty() {
+                body.push_str(&format!("\n[Abilities] {}", abilities.join(" ")));
+            }
+            let meta = json!({ "kind": "enemy", "enemy_id": id, "name": name, "level": level });
+            docs.push(self.doc(format!("enemy:{id}"), format!("Enemy: {name}"), meta, body));
+        }
+        Ok(docs)
+    }
+}
+
 impl Source for GameData {
     fn name(&self) -> &str {
         "arknights-gamedata"
@@ -171,6 +266,9 @@ impl Source for GameData {
     fn documents(&self) -> Result<Vec<Document>> {
         let mut docs = self.stories()?;
         docs.extend(self.operator_files()?);
+        docs.extend(self.voice_lines()?);
+        docs.extend(self.modules()?);
+        docs.extend(self.enemies()?);
         Ok(docs)
     }
 }
