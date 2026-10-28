@@ -36,8 +36,14 @@ if [ -z "$ICD" ]; then
 else
     echo "found $ICD"
 fi
+vk_ok() { vulkaninfo --summary 2>&1 | grep -q "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"; }
+if ! vk_ok; then
+    vulkaninfo --summary 2>&1 | grep -E "ERROR" | head -3
+    say "Vulkan does not see the GPU: taking the graphics part of the same driver version"
+    bash scripts/cloud_vulkan_fix.sh || exit 1
+fi
 vulkaninfo --summary 2>&1 | grep -E "deviceName|deviceType|apiVersion|driverName|ERROR" | head -10
-vulkaninfo --summary 2>&1 | grep -q "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" || { echo "FAIL: Vulkan sees no NVIDIA GPU"; exit 1; }
+vk_ok || { echo "FAIL: Vulkan sees no NVIDIA GPU"; ls /usr/local/nvidia/lib64 2>/dev/null | head -30; exit 1; }
 
 say "Rust"
 if ! command -v cargo >/dev/null; then
