@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Пары для переводчика вопросов RU -> EN (data/translate-v1/{train,eval}.jsonl, формат tl-train sft).
+"""Пары для переводчика вопросов RU/ZH -> EN (data/translate-v3/{train,eval}.jsonl, формат tl-train sft).
 
 Переводчик стоит перед поиском и моделью: они работают по-английски, на языке корпуса, а
 русский своей модели почти не нужен. Данные:
   - вопросы генератора (tl-rag dump-translate): тот же вопрос по-русски и по-английски,
     имена уже заменены на английские, как при ответе; деление по сущности, как у make-qa;
   - Tatoeba (tatoeba.org, CC BY 2.0 FR): обычные русские фразы и их английский перевод —
-    «почему», «что случилось», «расскажи» и прочие слова, которых в шаблонах нет.
+    «почему», «что случилось», «расскажи» и прочие слова, которых в шаблонах нет;
+  - по-китайски: те же вопросы генератора по китайским шаблонам (ZH) и китайская Tatoeba.
+    Китайские названия заменяются до переводчика (tl-data aliases-cn), поэтому в шаблонах —
+    только метки английских имён.
 
 Английские куски (имена, названия, цитаты) — за метками #1, #2… с обеих сторон, как при
 переводе (tl_rag::translate::protect): переводчик учится их переносить, а не переписывать.
@@ -20,7 +23,7 @@ import re
 
 LORE = 'data/translate-lore.tsv'
 TAT = 'data/raw/tatoeba/'
-OUT = 'data/translate-v2'
+OUT = 'data/translate-v3'
 MAX_CHARS = 160      # длинные предложения Tatoeba раздули бы дополнение батча
 TATOEBA_OTHER = 200000  # кроме вопросов — столько обычных предложений (просьбы, «расскажи о…»)
 LORE_REPEAT = 1      # с метками шаблонов лора мало, повторы приучили бы подгонять под них
@@ -35,10 +38,12 @@ def fnv(s: str) -> int:
 
 
 CYR = re.compile('[\u0400-\u04FF]')
+# как tl_rag::names::is_cjk: иероглифы и китайская пунктуация
+CJK = re.compile('[\u3000-\u303F\u3400-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]')
 
 
 def latin(w: str) -> bool:
-    return any(c.isascii() and c.isalnum() for c in w) and not CYR.search(w)
+    return any(c.isascii() and c.isalnum() for c in w) and not CYR.search(w) and not CJK.search(w)
 
 
 def protect(q: str):
@@ -87,16 +92,59 @@ def mark(ru: str, en: str):
     # длинные куски первыми: «Ch'en the Holungday» раньше «Ch'en»
     order = sorted(range(len(spans)), key=lambda k: -len(spans[k]))
     for k in order:
-        if spans[k] not in en:
+        # только целым словом: имя оператора «W» не должно попасть в «What»
+        pat = re.compile(r'(?<![A-Za-z0-9])' + re.escape(spans[k]) + r'(?![A-Za-z0-9])')
+        if not pat.search(en):
             return None
         # метка — между служебными символами, чтобы следующий кусок её не задел
-        en = en.replace(spans[k], f'\x00{k + 1}\x01')
+        en = pat.sub(lambda _: f'\x00{k + 1}\x01', en)
     return q, en.replace('\x00', '#').replace('\x01', '')
 
 
-def example(ru: str, en: str, kind: str) -> dict:
-    # «ru:» — язык вопроса: потом так же добавится «zh:»
-    return {'kind': kind, 'lang': 'ru', 'gold': 0, 'prompt': f'<|user|>\nru: {ru}\n<|assistant|>\n', 'answer': en}
+def example(q: str, en: str, kind: str, lang: str = 'ru') -> dict:
+    # «ru:» / «zh:» — язык вопроса
+    return {'kind': kind, 'lang': lang, 'gold': 0, 'prompt': f'<|user|>\n{lang}: {q}\n<|assistant|>\n', 'answer': en}
+
+
+# Китайские вопросы по лору — по английским шаблонам генератора (с метками): вид -> (шаблон
+# английского вопроса, китайские варианты). Английские имена — за метками и отделены пробелами,
+# как после Names::normalize («Yato 是什么种族？»).
+ZH = {
+    'who_is': [(r'(?:Who is|Tell me about|Who is the operator) (#\d+)[.?]', ['{0} 是谁？', '介绍一下 {0}。', '{0} 是什么人？', '说说 {0} 吧。'])],
+    'field:race': [(r'.*?(#\d+).*', ['{0} 是什么种族？', '{0} 的种族是什么？', '{0} 属于哪个种族？'])],
+    'field:place_of_birth': [(r'.*?(#\d+).*', ['{0} 来自哪里？', '{0} 的出生地是哪里？', '{0} 是哪里人？'])],
+    'field:date_of_birth': [(r'.*?(#\d+).*', ['{0} 的生日是哪天？', '{0} 是什么时候出生的？'])],
+    'field:height': [(r'.*?(#\d+).*', ['{0} 有多高？', '{0} 的身高是多少？'])],
+    'field:gender': [(r'.*?(#\d+).*', ['{0} 是男是女？', '{0} 的性别是什么？'])],
+    'field:combat_experience': [(r'.*?(#\d+).*', ['{0} 有多少战斗经验？', '{0} 战斗了多久？'])],
+    'field:faction': [(r'.*?(#\d+).*', ['{0} 属于哪个阵营？', '{0} 是哪个势力的？', '{0} 属于哪个组织？'])],
+    'field:class': [(r'.*?(#\d+).*', ['{0} 是什么职业？', '{0} 属于哪个职业？'])],
+    'skill': [(r"What does (#\d+)'s skill (#\d+) do\?", ['{0} 的技能 {1} 有什么效果？', '{0} 的技能“{1}”是做什么的？', '介绍一下 {0} 的技能 {1}。'])],
+    'module': [(r"What is (#\d+)'s module (#\d+) about\?", ['{0} 的模组 {1} 讲的是什么？', '介绍一下 {0} 的模组“{1}”。'])],
+    'summary': [(r'(?:Summarize|What happens in|What is) (#\d+)(?: about)?[.?]', ['{0} 讲了什么？', '概括一下 {0}。', '{0} 发生了什么？'])],
+    'enemy': [(r'What is the enemy (#\d+)\?', ['敌人 {0} 是什么？', '介绍一下敌人 {0}。', '{0} 是什么敌人？'])],
+    'who_said': [(r'Who says "(#\d+)"\?', ['“{0}”是谁说的？', '谁说了“{0}”？', '这句话是谁说的：“{0}”？'])],
+}
+
+
+def renumber(q: str, en: str):
+    """Метки — по порядку появления в вопросе (#1, #2…), как их ставит protect; в английском —
+    те же замены. Китайский шаблон мог поставить их в другом порядке («#2 的技能 #1»)."""
+    order = []
+    for k in re.findall(r'#(\d+)', q):
+        if k not in order:
+            order.append(k)
+    new = {k: str(i + 1) for i, k in enumerate(order)}
+    sub = lambda t: re.sub(r'#(\d+)', lambda x: '#' + new.get(x.group(1), x.group(1)), t)
+    return sub(q), sub(en)
+
+
+def zh_question(kind: str, en: str):
+    for pattern, variants in ZH.get(kind, []):
+        m = re.fullmatch(pattern, en)
+        if m:
+            return rng.choice(variants).format(*m.groups())
+    return None
 
 
 train, held = [], []
@@ -108,11 +156,15 @@ for line in open(LORE):
     m = mark(ru, en)
     if m is None:
         continue
-    ex = example(*m, 'lore:' + kind)
+    exs = [example(*m, 'lore:' + kind)]
+    # тот же вопрос по-китайски — по английскому шаблону
+    zq = zh_question(kind, m[1])
+    if zq is not None:
+        exs.append(example(*renumber(zq, m[1]), 'lore-zh:' + kind, 'zh'))
     if fnv(entity) % 20 == 0:  # qa::is_eval — те же сущности, что отложены у make-qa
-        held.append(ex)
+        held += exs
     else:
-        train += [ex] * LORE_REPEAT
+        train += exs * LORE_REPEAT
 
 ru = {}
 for line in open(TAT + 'rus_sentences.tsv'):
@@ -136,6 +188,26 @@ for k, (r, e) in enumerate(questions + other):
     if m is None:
         continue
     ex = example(*m, 'tatoeba:question' if r.endswith('?') else 'tatoeba:other')
+    (held if k % 100 == 0 else train).append(ex)
+
+# Tatoeba по-китайски (те же условия): все пары — их немного
+zh = {}
+for line in open(TAT + 'cmn_sentences.tsv'):
+    i, _, t = line.rstrip('\n').split('\t', 2)
+    zh[i] = t
+zpairs = {}
+for line in open(TAT + 'cmn-eng_links.tsv'):
+    a, b = line.split()
+    if a in zh and b in en and len(zh[a]) <= MAX_CHARS and len(en[b]) <= MAX_CHARS:
+        zpairs.setdefault(zh[a], en[b])
+zitems = sorted(zpairs.items())
+rng.shuffle(zitems)
+for k, (z, e) in enumerate(zitems):
+    m = mark(z, e)
+    if m is None:
+        continue
+    q = z.endswith(('？', '?'))
+    ex = example(*m, 'tatoeba-zh:question' if q else 'tatoeba-zh:other', 'zh')
     (held if k % 100 == 0 else train).append(ex)
 
 rng.shuffle(train)

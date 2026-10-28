@@ -340,7 +340,9 @@ fn run(args: Vec<String>) -> Result<()> {
                 .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
                 .filter_map(|v| {
                     let p = v["prompt"].as_str()?;
-                    let q = p.split("ru: ").nth(1)?.split("\n<|assistant|>").next()?.to_string();
+                    // «<|user|>\nru: вопрос\n<|assistant|>» (или zh:)
+                    let q = p.split("<|user|>\n").nth(1)?.split("\n<|assistant|>").next()?;
+                    let q = q.split_once(": ").map_or(q, |(_, q)| q).to_string();
                     Some((q, v["answer"].as_str()?.to_string(), v["kind"].as_str()?.to_string()))
                 })
                 .collect();

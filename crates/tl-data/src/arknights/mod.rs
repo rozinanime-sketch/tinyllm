@@ -7,6 +7,7 @@
 //! медали, этапы, фракции, подсказки о мире,
 //! тексты Integrated Strategies и сюжет вне списка сцен (режимы, сайд-истории ивентов).
 
+pub mod names_cn;
 mod script;
 
 use std::fs;

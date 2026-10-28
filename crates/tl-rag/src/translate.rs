@@ -1,4 +1,4 @@
-//! Переводчик вопросов RU -> EN. Корпус, поиск и модель — по-английски: русский своей модели
+//! Переводчик вопросов RU/ZH -> EN. Корпус, поиск и модель — по-английски: русский своей модели
 //! почти не нужен, если вопрос перевести до поиска. Переводчик — та же модель (tl-model),
 //! дообученная на парах «русский вопрос -> английский» (`scripts/make_translate.py`:
 //! вопросы генератора и Tatoeba). Имена заменяются до него (`Names::normalize`).
@@ -39,27 +39,38 @@ impl Translator {
         Translator::load(&path, tokenizer_path).map_err(|e| eprintln!("translator: {e}")).ok()
     }
 
-    /// Промпт как в обучающих парах; `ru:` — язык вопроса.
-    pub fn prompt(question: &str) -> String {
-        format!("<|user|>\nru: {question}\n<|assistant|>\n")
+    /// Промпт как в обучающих парах; `ru:` / `zh:` — язык вопроса.
+    pub fn prompt(question: &str, lang: &str) -> String {
+        format!("<|user|>\n{lang}: {question}\n<|assistant|>\n")
     }
 
-    /// Переводит русские вопросы (остальные — как есть). На видеокарте — пачкой. Английские
+    /// Переводит русские и китайские вопросы (остальные — как есть). На видеокарте — пачкой. Английские
     /// куски (имена, названия, цитаты) переводчику не видны: они за метками (см. [`protect`]).
     pub fn translate_many(&self, questions: &[&str]) -> Vec<String> {
-        let todo: Vec<usize> = (0..questions.len()).filter(|&i| crate::is_cyrillic_text(questions[i])).collect();
-        let protected: Vec<(String, Vec<String>)> = todo.iter().map(|&i| protect(questions[i])).collect();
-        let prompts: Vec<String> = protected.iter().map(|(q, _)| Self::prompt(q)).collect();
+        let todo: Vec<(usize, &str)> = (0..questions.len()).filter_map(|i| lang_of(questions[i]).map(|l| (i, l))).collect();
+        let protected: Vec<(String, Vec<String>)> = todo.iter().map(|&(i, _)| protect(questions[i])).collect();
+        let prompts: Vec<String> = protected.iter().zip(&todo).map(|((q, _), &(_, l))| Self::prompt(q, l)).collect();
         let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
         let mut out: Vec<String> = questions.iter().map(|q| q.to_string()).collect();
         let answers = tl_train::sft::answer_batch(&self.model, &self.tok, &refs, MAX_TOKENS);
-        for ((i, (_, spans)), t) in todo.into_iter().zip(&protected).zip(answers) {
+        for (((i, _), (_, spans)), t) in todo.into_iter().zip(&protected).zip(answers) {
             // пустой перевод или потерянная метка — хуже исходного вопроса
             if let Some(t) = restore(&t, spans).filter(|t| !t.trim().is_empty()) {
                 out[i] = t;
             }
         }
         out
+    }
+}
+
+/// Язык вопроса для переводчика: `ru` (кириллица), `zh` (иероглифы) или None — переводить не надо.
+pub fn lang_of(q: &str) -> Option<&'static str> {
+    if crate::is_cyrillic_text(q) {
+        Some("ru")
+    } else if q.chars().any(|c| crate::names::is_cjk(c) && c.is_alphanumeric()) {
+        Some("zh")
+    } else {
+        None
     }
 }
 
@@ -70,7 +81,7 @@ impl Translator {
 pub fn protect(q: &str) -> (String, Vec<String>) {
     let mut spans: Vec<String> = Vec::new();
     let mut out = String::new();
-    let mut put = |out: &mut String, span: &str, spans: &mut Vec<String>| {
+    let put = |out: &mut String, span: &str, spans: &mut Vec<String>| {
         let k = match spans.iter().position(|s| s == span) {
             Some(k) => k,
             None => {
@@ -80,7 +91,9 @@ pub fn protect(q: &str) -> (String, Vec<String>) {
         };
         out.push_str(&format!("#{}", k + 1));
     };
-    let latin = |w: &str| w.chars().any(|c| c.is_ascii_alphanumeric()) && !crate::is_cyrillic_text(w);
+    let latin = |w: &str| {
+        w.chars().any(|c| c.is_ascii_alphanumeric()) && !crate::is_cyrillic_text(w) && !w.chars().any(crate::names::is_cjk)
+    };
     let mut rest = q;
     while !rest.is_empty() {
         // цитата целиком, если в ней нет кириллицы
@@ -153,6 +166,9 @@ mod tests {
         assert_eq!(restore("What does the skill #1 do?", &spans), None);
         let (q, spans) = protect("О чём сцена 3-1 Meeting (After Operation)?");
         assert_eq!((q.as_str(), spans[0].as_str()), ("О чём сцена #1?", "3-1 Meeting (After Operation)"));
+        let (q, spans) = protect("Yato 是什么种族？");
+        assert_eq!((q.as_str(), spans[0].as_str()), ("#1 是什么种族？", "Yato"));
+        assert_eq!((lang_of("Yato 是什么种族？"), lang_of("Кто такая Amiya?"), lang_of("Who is Amiya?")), (Some("zh"), Some("ru"), None));
         let (q, spans) = protect("Почему Вавилон распался?");
         assert_eq!((q.as_str(), spans.len()), ("Почему Вавилон распался?", 0));
     }

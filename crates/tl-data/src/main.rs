@@ -19,6 +19,7 @@ const DEFAULT_STORE: &str = "data/store";
 const USAGE: &str = "usage:
   tl-data ingest arknights <path/to/en_US/gamedata>
   tl-data aliases [collection]       Russian names from arknights.wiki.gg/ru, checked against our data
+  tl-data aliases-cn <gamedata root with cn/ and en/>   Chinese names by game ids (operators, factions, enemies, skills, modules)
   tl-data wiki-characters [preview.txt]   NPC biographies from the English arknights.wiki.gg (trust 3)
   tl-data stats
   tl-data search <collection> <query...>
@@ -87,6 +88,21 @@ fn run(args: &[String]) -> Result<()> {
             let bad: Vec<String> = checked.iter().filter(|(_, v)| !*v).take(8).map(|(n, _)| format!("{} → {}", n.ru, n.en)).collect();
             println!("not found in our data (kept, but not used), e.g.: {}", bad.join(", "));
             println!("saved {saved} aliases");
+        }
+        ["aliases-cn", root] => {
+            // китайские названия по игровым id (выгрузки root/cn и root/en): из самой игры —
+            // проверять нечего
+            let names = arknights::names_cn::names(std::path::Path::new(root))?;
+            let checked: Vec<(wiki::WikiName, bool)> = names.into_iter().map(|n| (n, true)).collect();
+            let saved = store()?.replace_aliases("arknights", "gamedata-cn", &checked)?;
+            let mut by: std::collections::BTreeMap<&str, usize> = Default::default();
+            for (n, _) in &checked {
+                *by.entry(n.kind.as_str()).or_default() += 1;
+            }
+            println!("{by:?}");
+            let sample: Vec<String> = checked.iter().step_by(400).take(8).map(|(n, _)| format!("{} → {}", n.ru, n.en)).collect();
+            println!("e.g.: {}", sample.join(", "));
+            println!("saved {saved} chinese names");
         }
         ["wiki-characters", rest @ ..] if rest.len() <= 1 => {
             // биографии NPC с английской вики (уровень доверия 3); весь текст — ещё и в файл,
