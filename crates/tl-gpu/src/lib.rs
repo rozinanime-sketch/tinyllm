@@ -1311,6 +1311,14 @@ impl Batch<'_> {
         self.gemm_tiled(a, a_trans, b, b_trans, c, batch, m, k, n, accumulate, Tile::Auto);
     }
 
+    /// С какого k умножать в fp16 (короче — fp32 быстрее).
+    fn fp16_min_k(&self) -> usize {
+        match self.gpu.ctx.dev {
+            Dev::Vk(_) => 64,
+            Dev::Cu(_) => 128,
+        }
+    }
+
     /// На сколько частей делить k, если умножению не хватает рабочих групп; `None` — не делить.
     fn split_k(&self, batch: usize, m: usize, k: usize, n: usize, a_trans: bool, b_trans: bool) -> Option<usize> {
         if !self.gpu.ctx.split_k || batch != 1 || !a_trans || b_trans || k < 1024 {
@@ -1343,8 +1351,9 @@ impl Batch<'_> {
         assert!(a.len() >= batch * m * k && b.len() >= batch * k * n && c.len() >= batch * m * n, "gemm: buffers too small");
         let tile = match tile {
             Tile::Auto => match auto_tile(batch, m, k, n) {
-                // совсем короткое k — fp32 (при k = 64 у внимания fp16 уже на 3% быстрее)
-                Tile::T128V4 if self.gpu.ctx.fp16.get() && k >= 64 => Tile::T128H,
+                // совсем короткое k — fp32 (при k = 64 у внимания fp16 на Vulkan уже на 3% быстрее,
+                // а тензорные ядра CUDA на двух шагах по k не окупают подготовку плитки: 0.69× на T4)
+                Tile::T128V4 if self.gpu.ctx.fp16.get() && k >= self.fp16_min_k() => Tile::T128H,
                 t => t,
             },
             t => t,
