@@ -416,6 +416,16 @@ impl Default for QaConfig {
 
 /// Черновик примера: вопрос на английском нужен для сжатия источников
 /// (поиск и сжатие работают по английским словам), вопрос на нужном языке — для модели.
+/// Название `name` в вопросе — в половине случаев в кавычках («…» по-русски, "…" по-английски):
+/// так его часто пишут люди, и кавычки не должны значить «вопрос о реплике».
+fn maybe_quote(question: &str, name: &str, lang: &str, rng: &mut Rng) -> String {
+    if name.is_empty() || rng.gen_range(2) == 0 {
+        return question.to_string();
+    }
+    let quoted = if lang == "ru" { format!("«{name}»") } else { format!("\"{name}\"") };
+    question.replacen(name, &quoted, 1)
+}
+
 pub struct Draft {
     pub kind: String,
     pub lang: &'static str,
@@ -605,7 +615,8 @@ pub fn generate_mixed(
     for d in docs.iter().filter(|d| d.kind == "operator_skills") {
         let n = d.title.strip_prefix("Skills and talents: ").unwrap_or(&d.title).to_string();
         let Some(chunk) = chunk_document(&d.title, &d.body, &cfg.chunk).into_iter().next() else { continue };
-        let mut facts: Vec<(String, [String; 2], [String; 2], String, String, String)> = Vec::new(); // (вид, EN, RU, ответ EN, RU, must)
+        // (вид, EN, RU, ответ EN, RU, must, название — его иногда берут в кавычки)
+        let mut facts: Vec<(String, [String; 2], [String; 2], String, String, String, String)> = Vec::new();
         for line in d.body.lines() {
             if let Some(f) = line.strip_prefix("[Faction] ") {
                 facts.push((
@@ -615,6 +626,7 @@ pub fn generate_mixed(
                     format!("{n} belongs to {f} [{{i}}]."),
                     format!("Фракция {n}: {f} [{{i}}]."),
                     line.to_string(),
+                    String::new(),
                 ));
             } else if let Some((sn, sd)) = line.strip_prefix("[Skill] ").and_then(|r| r.split_once(": ")) {
                 if !(4..=45).contains(&sd.split_whitespace().count()) {
@@ -627,15 +639,17 @@ pub fn generate_mixed(
                     format!("{sd} [{{i}}]"),
                     format!("Кратко: {sd} [{{i}}]"),
                     sd.to_string(),
+                    sn.to_string(),
                 ));
             }
         }
-        for (kind, en_q, ru_q, en_a, ru_a, must) in facts {
+        for (kind, en_q, ru_q, en_a, ru_a, must, name) in facts {
             for &lang in &cfg.langs {
                 let (question, answer) = match lang {
                     "ru" => (ru_q[rng.gen_range(2)].clone(), ru_a.clone()),
                     _ => (en_q[rng.gen_range(2)].clone(), en_a.clone()),
                 };
+                let question = maybe_quote(&question, &name, lang, rng);
                 drafts.push(Draft {
                     kind: kind.clone(),
                     lang,
@@ -661,13 +675,14 @@ pub fn generate_mixed(
             continue;
         }
         let Some(chunk) = chunk_document(&d.title, &d.body, &cfg.chunk).into_iter().next() else { continue };
-        let (en_q, ru_q) = if d.kind == "module" {
+        let (en_q, ru_q, name) = if d.kind == "module" {
             // «Module: M (X)»
             let rest = d.title.strip_prefix("Module: ").unwrap_or(&d.title);
             let (m, op) = rest.rsplit_once(" (").map_or((rest, ""), |(m, o)| (m, o.trim_end_matches(')')));
             (
                 [format!("What is {op}'s module {m} about?"), format!("Tell me about the module {m} of {op}.")],
                 [format!("О чём модуль {m} оператора {op}?"), format!("Что рассказывает модуль {m} оператора {op}?")],
+                m.to_string(),
             )
         } else {
             let e = d.title.strip_prefix("Enemy: ").unwrap_or(&d.title).to_string();
@@ -678,6 +693,7 @@ pub fn generate_mixed(
             (
                 [format!("What is the enemy {e}?"), format!("Tell me about the enemy {e}.")],
                 [format!("Что известно о враге {e}?"), format!("Кто такой враг {e}?")],
+                e,
             )
         };
         for &lang in &cfg.langs {
@@ -685,6 +701,7 @@ pub fn generate_mixed(
                 "ru" => (ru_q[rng.gen_range(2)].clone(), format!("Кратко: {sentence} [{{i}}]")),
                 _ => (en_q[rng.gen_range(2)].clone(), format!("{sentence} [{{i}}]")),
             };
+            let question = maybe_quote(&question, &name, lang, rng);
             drafts.push(Draft {
                 kind: d.kind.clone(),
                 lang,

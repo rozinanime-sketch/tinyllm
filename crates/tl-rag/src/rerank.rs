@@ -17,7 +17,8 @@ pub const FEATURES: &[&str] = &[
     "dossier of the asked name",
     "title mentions the name",
     "name mentions in text",
-    "question has a quote",
+    // длина, а не «есть ли»: в кавычках бывает и реплика (8+ слов), и название навыка (2–3)
+    "words in the quote",
     "asked field",
     "has the asked field",
     "asks about a scene",
@@ -105,7 +106,7 @@ pub fn features(query: &str, names: &[String], hit: &Hit, rank: usize, best: f32
         tri.iter().filter(|t| t_joined.contains(&format!(" {t} "))).count() as f32 / tri.len() as f32
     };
     let short_title = hit.title.split_once(" — ").map_or(hit.title.as_str(), |(_, r)| r);
-    let quote = quoted(query).is_some();
+    let quote = quoted(query).map_or(0, |q| q.split_whitespace().count());
     vec![
         hit.score,
         if best > 0.0 { hit.score / best } else { 0.0 },
@@ -114,7 +115,7 @@ pub fn features(query: &str, names: &[String], hit: &Hit, rank: usize, best: f32
         names.iter().any(|n| hit.title == format!("Operator file: {n}")) as u8 as f32,
         names.iter().any(|n| hit.title.contains(n.as_str())) as u8 as f32,
         names.iter().map(|n| text.matches(&n.to_lowercase()).count()).sum::<usize>() as f32,
-        quote as u8 as f32,
+        quote as f32,
         field as f32,
         has_field,
         asks_about_scene(query) as u8 as f32,
@@ -208,7 +209,9 @@ mod tests {
         let scene = hit("Story — 1-1 Start", "Amiya: We must leave the city before night falls.", 5.0);
         let qq = "Who says \"We must leave the city before night falls\"? says";
         let s = features(qq, &[], &scene, 0, 5.0);
-        assert_eq!((s[at("question has a quote")], s[at("question 3-grams in text")]), (1.0, 1.0));
+        assert_eq!((s[at("words in the quote")], s[at("question 3-grams in text")]), (8.0, 1.0));
+        let skill = features("Как действует навык «Healing Up» у Ansel?", &[], &scene, 0, 5.0);
+        assert_eq!(skill[at("words in the quote")], 2.0);
         let s = features("What happens in 1-1 Start? happens", &[], &scene, 0, 5.0);
         assert_eq!((s[at("asks about a scene")], s[at("scene title in question")]), (1.0, 1.0));
         assert_eq!(s[at("starts with the scene summary")], 0.0);
