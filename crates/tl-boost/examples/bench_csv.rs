@@ -13,8 +13,11 @@ fn load(path: &str, with_score: bool) -> (Dataset, Vec<usize>) {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let (mut x, mut y, mut group) = (Vec::new(), Vec::new(), Vec::new());
     let mut d = 0;
-    for line in text.lines() {
-        let v: Vec<f32> = line.split(',').map(|s| s.parse().unwrap()).collect();
+    for (k, line) in text.lines().enumerate() {
+        let v: Vec<f32> = line
+            .split(',')
+            .map(|s| s.parse().unwrap_or_else(|e| panic!("{path}:{}: {s:?}: {e}", k + 1)))
+            .collect();
         let feats = &v[2..v.len() - with_score as usize];
         d = feats.len();
         group.push(v[0] as usize);
