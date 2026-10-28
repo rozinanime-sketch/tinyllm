@@ -47,12 +47,18 @@ has_tok=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --data|--qa-data)
-            # пары SFT в датасете плоскими файлами (sft-v12-train.jsonl, -eval.jsonl): tl-train
-            # ждёт каталог с train.jsonl и eval.jsonl — делаем его из ссылок
+            # пары SFT и токены в датасете — плоскими файлами (sft-v12-train.jsonl, -eval.jsonl):
+            # tl-train ждёт каталог с train.jsonl и eval.jsonl (train.bin, val.bin) — из ссылок
             if [ ! -d "$DATA/$2" ] && [ -f "$DATA/$2-train.jsonl" ]; then
                 mkdir -p "/tmp/$2"
                 ln -sf "$DATA/$2-train.jsonl" "/tmp/$2/train.jsonl"
                 ln -sf "$DATA/$2-eval.jsonl" "/tmp/$2/eval.jsonl"
+                args+=("$1" "/tmp/$2")
+            elif [ ! -d "$DATA/$2" ] && [ -f "$DATA/$2-train.bin" ]; then
+                # токены корпуса так же: tokens-v3-fineweb-train.bin, -val.bin
+                mkdir -p "/tmp/$2"
+                ln -sf "$DATA/$2-train.bin" "/tmp/$2/train.bin"
+                ln -sf "$DATA/$2-val.bin" "/tmp/$2/val.bin"
                 args+=("$1" "/tmp/$2")
             else
                 args+=("$1" "$DATA/$2")
@@ -64,7 +70,7 @@ while [ $# -gt 0 ]; do
         *) args+=("$1"); shift ;;
     esac
 done
-[ $has_tok = 1 ] || args+=(--tokenizer "$DATA/arknights-ru-4k.bpe")
+[ $has_tok = 1 ] || args+=(--tokenizer "$DATA/${TOKENIZER:-arknights-ru-4k.bpe}")
 
 log "tl-train $MODE ${args[*]}"
 ./target/release/tl-train "$MODE" "${args[@]}" --gpu true --out "$OUT" 2>&1 | tee "$OUT/train.log" \
