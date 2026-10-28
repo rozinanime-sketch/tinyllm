@@ -77,10 +77,11 @@ pub fn clean(s: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Тег разметки Unity: `i`, `/i`, `color=#ff0000`, `p=2`, `/`. Пробелов внутри не бывает.
+/// Тег разметки Unity: `i`, `/i`, `color=#ff0000`, `p=2`, `/` — и самой игры: `@lv.item`,
+/// `$ba.stun` (подсветка терминов в описаниях этапов и врагов). Пробелов внутри не бывает.
 fn is_tag(inner: &str) -> bool {
-    inner.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/')
-        && inner.chars().all(|c| c.is_ascii_alphanumeric() || "/=#.".contains(c))
+    inner.starts_with(|c: char| c.is_ascii_alphabetic() || "/@$".contains(c))
+        && inner.chars().all(|c| c.is_ascii_alphanumeric() || "/=#._@$".contains(c))
 }
 
 /// `name="X"] текст` -> (`name="X"`, `текст`). Скобка внутри кавычек не считается концом.

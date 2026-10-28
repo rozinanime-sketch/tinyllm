@@ -2,8 +2,9 @@
 //!
 //! Берём сюжет (основная линия, ивенты, Operator Records) по `story_review_table.json`,
 //! досье оперативников из `handbook_info_table.json`, а если таблицы есть — ещё реплики
-//! операторов (`charword_table.json`), модули (`uniequip_table.json`) и врагов
-//! (`enemy_handbook_table.json`).
+//! операторов (`charword_table.json`), модули (`uniequip_table.json`), врагов
+//! (`enemy_handbook_table.json`), предметы, наряды, медали, этапы, фракции, подсказки о мире,
+//! тексты Integrated Strategies и сюжет вне списка сцен (режимы, сайд-истории ивентов).
 
 mod script;
 
@@ -258,6 +259,226 @@ impl GameData {
     }
 }
 
+/// Каталоги сюжета, которые не берём, если файла нет в списке сцен: обучение и подсказки
+/// по игре, а `[uc]info` — краткие содержания (они уже в начале сцен).
+const STORY_SKIP: &[&str] = &["[uc]info", "obt/tutorial", "obt/guide"];
+
+impl GameData {
+    /// Сюжет, которого нет в story_review_table: Integrated Strategies, Reclamation Algorithm,
+    /// записи, сайд-истории ивентов. Название — по режиму и имени файла.
+    fn extra_stories(&self) -> Result<Vec<Document>> {
+        let story_dir = self.root.join("story");
+        let table = self.table("story_review_table.json")?;
+        let used: std::collections::HashSet<String> = obj(&table)
+            .into_iter()
+            .flat_map(|(_, g)| arr(&g["infoUnlockDatas"]).iter().map(|st| s(st, "storyTxt").to_string()))
+            .collect();
+        let mut files = Vec::new();
+        collect_txt(&story_dir, &story_dir, &mut files);
+        files.sort();
+        let mut docs = Vec::new();
+        for rel in files {
+            let id = rel.trim_end_matches(".txt").to_string();
+            if used.contains(&id) || STORY_SKIP.iter().any(|p| id.starts_with(p)) || id.contains("tutorial") || id.contains("training") {
+                continue;
+            }
+            let Some(script) = read_opt(&story_dir.join(&rel)) else { continue };
+            let lines = script_to_text(&script);
+            // совсем короткие — служебные вставки
+            if lines.split_whitespace().count() < 30 {
+                continue;
+            }
+            let mode = if id.starts_with("obt/rogue") {
+                "Integrated Strategies"
+            } else if id.starts_with("obt/sandboxperm") {
+                "Reclamation Algorithm"
+            } else if id.starts_with("obt/record") {
+                "Record"
+            } else if id.starts_with("activities") {
+                "Event story"
+            } else {
+                "Story"
+            };
+            let stem = id.rsplit('/').next().unwrap_or(&id);
+            let title = format!("{mode} — {stem}");
+            let meta = json!({ "kind": "story_extra", "mode": mode, "file": id });
+            docs.push(self.doc(format!("story:{id}"), title.clone(), meta, format!("{title}\n\n{lines}")));
+        }
+        Ok(docs)
+    }
+
+    /// Предметы с описанием: «Item: имя», назначение и описание.
+    fn items(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("item_table.json")? else { return Ok(Vec::new()) };
+        let mut docs = Vec::new();
+        for (id, it) in obj(&table["items"]) {
+            let (name, desc) = (clean(s(it, "name")), clean_multiline(s(it, "description")));
+            if name.is_empty() || desc.is_empty() {
+                continue;
+            }
+            let usage = clean(s(it, "usage"));
+            let body = [format!("Item: {name}"), usage, desc].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n");
+            let meta = json!({ "kind": "item", "item_id": id, "name": name });
+            docs.push(self.doc(format!("item:{id}"), format!("Item: {name}"), meta, body));
+        }
+        Ok(docs)
+    }
+
+    /// Наряды: описание наряда (часто кусочек лора) и подпись.
+    fn outfits(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("skin_table.json")? else { return Ok(Vec::new()) };
+        let mut docs = Vec::new();
+        for (id, sk) in obj(&table["charSkins"]) {
+            let d = &sk["displaySkin"];
+            let op = clean(s(d, "modelName"));
+            let name = match clean(s(d, "skinName")) {
+                n if n.is_empty() => clean(s(d, "skinGroupName")),
+                n => n,
+            };
+            let texts: Vec<String> =
+                ["content", "dialog", "description", "usage"].iter().map(|k| clean_multiline(s(d, k))).filter(|t| !t.is_empty()).collect();
+            if op.is_empty() || texts.is_empty() {
+                continue;
+            }
+            let title = format!("Outfit: {name} ({op})");
+            let meta = json!({ "kind": "outfit", "skin_id": id, "name": op });
+            docs.push(self.doc(format!("outfit:{id}"), title.clone(), meta, format!("{title}\n{}", texts.join("\n"))));
+        }
+        Ok(docs)
+    }
+
+    /// Медали: по документу на вид медалей, строки «[название] описание (как получить)».
+    fn medals(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("medal_table.json")? else { return Ok(Vec::new()) };
+        let mut by_type: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for m in arr(&table["medalList"]) {
+            let (name, desc) = (clean(s(m, "medalName")), clean(s(m, "description")));
+            if name.is_empty() || desc.is_empty() || m["isHidden"].as_bool() == Some(true) {
+                continue;
+            }
+            let how = clean(s(m, "getMethod"));
+            let line = if how.is_empty() { format!("[{name}] {desc}") } else { format!("[{name}] {desc} ({how})") };
+            by_type.entry(s(m, "medalType").to_string()).or_default().push(line);
+        }
+        Ok(by_type
+            .into_iter()
+            .map(|(t, lines)| {
+                let title = format!("Medals: {t}");
+                let meta = json!({ "kind": "medals", "type": t });
+                self.doc(format!("medals:{t}"), title.clone(), meta, format!("{title}\n{}", lines.join("\n")))
+            })
+            .collect())
+    }
+
+    /// Этапы: по документу на зону (главу, ивент), строки «код название: описание».
+    /// Сложные и прочие варианты этапа (id с «#») пропускаем.
+    fn stages(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("stage_table.json")? else { return Ok(Vec::new()) };
+        let mut by_zone: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (id, st) in obj(&table["stages"]) {
+            let desc = clean(s(st, "description"));
+            if id.contains('#') || desc.is_empty() {
+                continue;
+            }
+            let line = format!("{} {}: {desc}", s(st, "code"), clean(s(st, "name")));
+            by_zone.entry(s(st, "zoneId").to_string()).or_default().push(line);
+        }
+        Ok(by_zone
+            .into_iter()
+            .map(|(zone, mut lines)| {
+                lines.sort();
+                let title = format!("Stages: {zone}");
+                let meta = json!({ "kind": "stages", "zone": zone });
+                self.doc(format!("stages:{zone}"), title.clone(), meta, format!("{title}\n{}", lines.join("\n")))
+            })
+            .collect())
+    }
+
+    /// Фракции (одним списком) и подсказки о мире Терры (по документу на подсказку).
+    fn world(&self) -> Result<Vec<Document>> {
+        let mut docs = Vec::new();
+        if let Some(teams) = self.table_opt("handbook_team_table.json")? {
+            let names: Vec<String> =
+                obj(&teams).into_iter().map(|(_, t)| clean(s(t, "powerName"))).filter(|n| !n.is_empty() && n != "No team").collect();
+            if !names.is_empty() {
+                let meta = json!({ "kind": "factions" });
+                docs.push(self.doc("factions".into(), "Factions".into(), meta, format!("Factions\n{}", names.join("\n"))));
+            }
+        }
+        if let Some(tips) = self.table_opt("tip_table.json")? {
+            for t in arr(&tips["worldViewTips"]) {
+                let (title, desc) = (clean(s(t, "title")), clean_multiline(s(t, "description")));
+                if !title.is_empty() && !desc.is_empty() {
+                    let meta = json!({ "kind": "world_tip", "name": title });
+                    docs.push(self.doc(format!("worldtip:{title}"), format!("Terra: {title}"), meta, format!("Terra: {title}\n{desc}")));
+                }
+            }
+        }
+        Ok(docs)
+    }
+
+    /// Integrated Strategies: на каждую тему — находки (реликвии), события и концовки.
+    fn roguelike(&self) -> Result<Vec<Document>> {
+        let Some(table) = self.table_opt("roguelike_topic_table.json")? else { return Ok(Vec::new()) };
+        let mut docs = Vec::new();
+        for (topic_id, topic) in obj(&table["topics"]) {
+            let topic_name = clean(s(topic, "name"));
+            let d = &table["details"][topic_id.as_str()];
+            let mut parts: Vec<(&str, Vec<String>)> = Vec::new();
+            let items: Vec<String> = obj(&d["items"])
+                .into_iter()
+                .filter_map(|(_, it)| {
+                    let (name, desc, usage) = (clean(s(it, "name")), clean(s(it, "description")), clean(s(it, "usage")));
+                    (!name.is_empty() && !desc.is_empty()).then(|| format!("[{name}] {usage} {desc}").replace("  ", " "))
+                })
+                .collect();
+            parts.push(("finds", items));
+            let scenes: Vec<String> = obj(&d["choiceScenes"])
+                .into_iter()
+                .filter_map(|(_, sc)| {
+                    let (title, desc) = (clean(s(sc, "title")), clean(s(sc, "description")));
+                    (!title.is_empty() && !desc.is_empty()).then(|| format!("[{title}] {desc}"))
+                })
+                .collect();
+            parts.push(("events", scenes));
+            let endings: Vec<String> = obj(&d["endings"])
+                .into_iter()
+                .filter_map(|(_, e)| {
+                    let (name, desc) = (clean(s(e, "name")), clean(s(e, "desc")));
+                    (!name.is_empty() && !desc.is_empty()).then(|| format!("[{name}] {desc}"))
+                })
+                .collect();
+            parts.push(("endings", endings));
+            for (what, mut lines) in parts {
+                if lines.is_empty() {
+                    continue;
+                }
+                lines.sort();
+                lines.dedup();
+                let title = format!("Integrated Strategies: {topic_name} — {what}");
+                let meta = json!({ "kind": "roguelike", "topic": topic_id, "part": what });
+                docs.push(self.doc(format!("rogue:{topic_id}:{what}"), title.clone(), meta, format!("{title}\n{}", lines.join("\n"))));
+            }
+        }
+        Ok(docs)
+    }
+}
+
+/// Все .txt под `dir` — пути относительно `root`.
+fn collect_txt(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_txt(root, &p, out);
+        } else if p.extension().is_some_and(|x| x == "txt") {
+            if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
 impl Source for GameData {
     fn name(&self) -> &str {
         "arknights-gamedata"
@@ -269,6 +490,13 @@ impl Source for GameData {
         docs.extend(self.voice_lines()?);
         docs.extend(self.modules()?);
         docs.extend(self.enemies()?);
+        docs.extend(self.extra_stories()?);
+        docs.extend(self.items()?);
+        docs.extend(self.outfits()?);
+        docs.extend(self.medals()?);
+        docs.extend(self.stages()?);
+        docs.extend(self.world()?);
+        docs.extend(self.roguelike()?);
         Ok(docs)
     }
 }
