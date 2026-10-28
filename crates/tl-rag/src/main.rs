@@ -45,6 +45,8 @@ const USAGE: &str = "usage:
       (gradient boosting); eval/ask/tl-web use data/models/gate.tlb if it exists (TL_GATE=off to disable)
   tl-rag leaks <pairs.jsonl>   prompt features that give away the answer without reading the question (shortcuts)
   tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)
+      --ru-as-en true    russian questions as the translator gives them: «[ru] What is Amiya's race?»
+                         (answers stay russian; also for train-rerank / train-gate)
       --retrieved F (0)  share of pairs whose sources come from the real search, as when answering
                          (needs --tokenizer and --ctx N (512) of the model: sources are cut to fit it;
                          --threads N (10) parallel searches)
@@ -143,6 +145,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--tokenizer" => tokenizer_path = value("--tokenizer")?,
             "--k" => k = value("--k")?.parse().map_err(|_| "bad --k")?,
             "--synthetic" => qa_cfg.synthetic = value("--synthetic")?.parse().map_err(|_| "bad --synthetic")?,
+            "--ru-as-en" => qa_cfg.ru_as_en = value("--ru-as-en")?.parse().map_err(|_| "bad --ru-as-en (true or false)")?,
             "--verbose" => verbose = value("--verbose")?.parse().map_err(|_| "bad --verbose (true or false)")?,
             "--sources" => qa_cfg.n_sources = value("--sources")?.parse().ok().filter(|&n| n >= 1).ok_or("bad --sources")?,
             "--collection" => collection = value("--collection")?,

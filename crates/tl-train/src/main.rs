@@ -262,7 +262,8 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
                 "debug" => Config::debug(tok.vocab_size()),
                 "small" => Config::small(tok.vocab_size()),
                 "medium" => Config::medium(tok.vocab_size()),
-                other => return Err(format!("unknown --config '{other}' (debug, small or medium)").into()),
+                "base" => Config::base(tok.vocab_size()),
+                other => return Err(format!("unknown --config '{other}' (debug, small, medium or base)").into()),
             };
             cfg.max_seq_len = a.get("ctx", cfg.max_seq_len)?;
             let seed = a.get("seed", 1u64)?;
