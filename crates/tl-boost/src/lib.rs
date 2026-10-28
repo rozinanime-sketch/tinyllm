@@ -60,11 +60,17 @@ pub struct Params {
     /// Минимальная сумма h в каждой половине разбиения: не дробить на почти пустые листья.
     pub min_child_hessian: f32,
     pub bins: usize,
+    /// Доля строк (у LambdaRank — групп) на каждое дерево; 1 — все.
+    pub subsample: f32,
+    /// Доля признаков, среди которых ищется разбиение у каждого дерева; 1 — все.
+    pub colsample: f32,
+    /// Затравка для выбора строк и признаков.
+    pub seed: u64,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { trees: 200, depth: 5, learning_rate: 0.1, lambda: 1.0, min_child_hessian: 1.0, bins: 64 }
+        Params { trees: 200, depth: 5, learning_rate: 0.1, lambda: 1.0, min_child_hessian: 1.0, bins: 64, subsample: 1.0, colsample: 1.0, seed: 1 }
     }
 }
 
@@ -92,6 +98,7 @@ impl Tree {
     }
 }
 
+#[derive(Clone)]
 pub struct Model {
     pub objective: Objective,
     pub feature_names: Vec<String>,
@@ -114,6 +121,13 @@ impl Model {
 
     pub fn n_trees(&self) -> usize {
         self.trees.len()
+    }
+
+    /// Та же модель из первых `k` деревьев: число деревьев можно подобрать после одного обучения.
+    pub fn truncated(&self, k: usize) -> Model {
+        let mut m = self.clone();
+        m.trees.truncate(k);
+        m
     }
 
     /// Признаки по убыванию важности: (имя, доля суммарного выигрыша).
@@ -198,19 +212,21 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
 }
 
-/// `f(начало, кусок)` для кусков `xs` в нескольких потоках (мелкое — в одном).
-fn par_chunks<T: Send>(xs: &mut [T], min_per_thread: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    let t = threads().min(xs.len() / min_per_thread.max(1)).max(1);
-    if t == 1 {
-        return f(0, xs);
+/// xorshift64*: случайные числа для выбора строк и признаков, воспроизводимые по затравке.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
-    let per = xs.len().div_ceil(t);
-    std::thread::scope(|sc| {
-        for (k, chunk) in xs.chunks_mut(per).enumerate() {
-            let f = &f;
-            sc.spawn(move || f(k * per, chunk));
-        }
-    });
+
+    /// Равномерно в [0, 1).
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32
+    }
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -259,29 +275,41 @@ fn lambdarank_grads(scores: &[f32], y: &[f32], groups: &[usize], g: &mut [f32], 
 
 /// Градиенты LambdaRank (со знаком «плюс — предсказание надо уменьшить», как у Logistic).
 fn lambdarank_part(scores: &[f32], y: &[f32], groups: &[usize], g: &mut [f32], h: &mut [f32]) {
+    let gain = |v: f32| 2f32.powf(v) - 1.0;
+    let disc = |r: usize| 1.0 / ((r + 2) as f32).log2();
+    // буферы на все группы куска: группы маленькие, выделять память на каждую дороже счёта
+    let (mut order, mut ideal, mut gains, mut discs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut start = 0;
     for &len in groups {
         let (s, l) = (&scores[start..start + len], &y[start..start + len]);
-        // место каждого примера в текущем порядке по убыванию оценки
-        let mut order: Vec<usize> = (0..len).collect();
-        order.sort_by(|&a, &b| s[b].total_cmp(&s[a]));
-        let mut rank = vec![0usize; len];
-        for (r, &i) in order.iter().enumerate() {
-            rank[i] = r;
-        }
-        let gain = |v: f32| 2f32.powf(v) - 1.0;
-        let disc = |r: usize| 1.0 / ((r + 2) as f32).log2();
-        let mut ideal: Vec<f32> = l.to_vec();
-        ideal.sort_by(|a, b| b.total_cmp(a));
+        ideal.clear();
+        ideal.extend_from_slice(l);
+        ideal.sort_by(|a: &f32, b| b.total_cmp(a));
         let idcg: f32 = ideal.iter().enumerate().map(|(r, &v)| gain(v) * disc(r)).sum();
         if idcg > 0.0 {
+            // место каждого примера в текущем порядке по убыванию оценки -> его скидка
+            order.clear();
+            order.extend(0..len);
+            order.sort_by(|&a: &usize, &b| s[b].total_cmp(&s[a]));
+            discs.clear();
+            discs.resize(len, 0.0);
+            for (r, &i) in order.iter().enumerate() {
+                discs[i] = disc(r);
+            }
+            gains.clear();
+            gains.extend(l.iter().map(|&v| gain(v)));
+            let lowest = ideal[len - 1];
             for i in 0..len {
+                // у примера с наименьшей меткой нет пар, где он нужнее
+                if l[i] <= lowest {
+                    continue;
+                }
                 for j in 0..len {
                     if l[i] <= l[j] {
                         continue;
                     }
                     // i нужнее j: хотим s_i > s_j
-                    let delta = ((gain(l[i]) - gain(l[j])) * (disc(rank[i]) - disc(rank[j]))).abs() / idcg;
+                    let delta = ((gains[i] - gains[j]) * (discs[i] - discs[j])).abs() / idcg;
                     let rho = sigmoid(-(s[i] - s[j]));
                     g[start + i] -= rho * delta;
                     g[start + j] += rho * delta;
@@ -309,6 +337,8 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
         .map(|f| bin_edges(&mut (0..n).map(|i| data.x[i * d + f]).collect(), params.bins.min(255)))
         .collect();
     let x_bin: Vec<u8> = (0..n * d).map(|k| bin_of(&edges[k % d], data.x[k])).collect();
+    // то же по столбцам: разбиение узла читает один признак у его строк
+    let x_col: Vec<u8> = (0..n * d).map(|k| x_bin[(k % n) * d + k / n]).collect();
     let n_bins: Vec<usize> = edges.iter().map(|e| e.len() + 1).collect();
     let bins = Bins::new(&n_bins);
 
@@ -323,6 +353,13 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
     let (mut g, mut h) = (vec![0f32; n], vec![0f32; n]);
     let mut trees = Vec::with_capacity(params.trees);
     let mut gain_by_feature = vec![0f64; d];
+    let mut rng = Rng::new(params.seed);
+    // начало каждой группы: подвыборка у LambdaRank — целыми группами (пары — внутри групп)
+    let units: Vec<(usize, usize)> = match objective {
+        Objective::LambdaRank => data.groups.iter().scan(0, |s, &len| { *s += len; Some((*s - len, *s)) }).collect(),
+        Objective::Logistic => (0..n).map(|i| (i, i + 1)).collect(),
+    };
+    let mut in_sample = vec![true; n];
 
     for _ in 0..params.trees {
         match objective {
@@ -339,12 +376,31 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
                 lambdarank_grads(&pred, &data.y, &data.groups, &mut g, &mut h);
             }
         }
-        let tree = grow(&x_bin, d, &bins, &edges, &g, &h, params, &mut gain_by_feature);
-        par_chunks(&mut pred, 4096, |start, chunk| {
-            for (k, p) in chunk.iter_mut().enumerate() {
-                *p += tree.predict(data.row(start + k));
+        let rows: Vec<u32> = if params.subsample < 1.0 {
+            let mut rows = Vec::new();
+            for &(a, b) in &units {
+                let take = rng.next() < params.subsample;
+                in_sample[a..b].fill(take);
+                if take {
+                    rows.extend(a as u32..b as u32);
+                }
             }
-        });
+            rows
+        } else {
+            (0..n as u32).collect()
+        };
+        let mut features: Vec<bool> = (0..d).map(|_| params.colsample >= 1.0 || rng.next() < params.colsample).collect();
+        if !features.contains(&true) {
+            features[(rng.next() * d as f32) as usize % d.max(1)] = true;
+        }
+        let cols = Columns { x_bin: &x_bin, x_col: &x_col, d, bins: &bins, edges: &edges };
+        let tree = grow(&cols, &g, &h, params, rows, &features, &mut gain_by_feature, &mut pred);
+        // строки вне подвыборки — обычным проходом по дереву
+        if params.subsample < 1.0 {
+            for i in (0..n).filter(|&i| !in_sample[i]) {
+                pred[i] += tree.predict(data.row(i));
+            }
+        }
         trees.push(tree);
     }
     Model {
@@ -375,88 +431,159 @@ impl Bins {
     }
 }
 
-/// Гистограмма (Σg, Σh) по корзинам всех признаков узла: один проход по его строкам
-/// (строка x_bin лежит подряд). Большой узел — по потокам, суммы складываются по порядку.
-fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], idx: &[usize]) -> Vec<(f64, f64)> {
-    let part = |rows: &[usize]| {
-        let mut hist = vec![(0f64, 0f64); bins.total];
-        for &i in rows {
-            let (gi, hi) = (g[i] as f64, h[i] as f64);
-            for (f, &b) in x_bin[i * d..(i + 1) * d].iter().enumerate() {
-                let c = &mut hist[bins.offset[f] + b as usize];
-                c.0 += gi;
-                c.1 += hi;
-            }
-        }
-        hist
-    };
-    let t = threads().min(idx.len() / 8192).max(1);
-    if t == 1 {
-        return part(idx);
-    }
-    let per = idx.len().div_ceil(t);
-    let parts: Vec<Vec<(f64, f64)>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = idx.chunks(per).map(|c| sc.spawn(move || part(c))).collect();
-        hs.into_iter().map(|h| h.join().expect("histogram thread panicked")).collect()
-    });
-    let mut out = parts[0].clone();
-    for p in &parts[1..] {
-        for (o, v) in out.iter_mut().zip(p) {
-            o.0 += v.0;
-            o.1 += v.1;
+/// Гистограмма (Σg, Σh) по корзинам всех признаков по строкам `rows` (строка x_bin лежит подряд).
+fn histogram(x_bin: &[u8], d: usize, bins: &Bins, g: &[f32], h: &[f32], rows: &[u32]) -> Vec<(f64, f64)> {
+    let mut hist = vec![(0f64, 0f64); bins.total];
+    for &i in rows {
+        let i = i as usize;
+        let (gi, hi) = (g[i] as f64, h[i] as f64);
+        for (f, &b) in x_bin[i * d..(i + 1) * d].iter().enumerate() {
+            let c = &mut hist[bins.offset[f] + b as usize];
+            c.0 += gi;
+            c.1 += hi;
         }
     }
-    out
+    hist
 }
 
-/// Одно дерево по уровням: у каждого узла — свои примеры и гистограмма (g, h) по корзинам.
-/// Гистограмму строим только меньшему ребёнку, у большего она — родитель минус меньший.
+/// Гистограммы нескольких узлов сразу: строки всех узлов режутся на куски, потоки разбирают
+/// куски по очереди, куски узла складываются по порядку (итог не зависит от того, кто что считал).
+fn histograms(c: &Columns, g: &[f32], h: &[f32], jobs: &[&[u32]]) -> Vec<Vec<(f64, f64)>> {
+    let one = |rows: &[u32]| histogram(c.x_bin, c.d, c.bins, g, h, rows);
+    let total: usize = jobs.iter().map(|j| j.len()).sum();
+    let t = threads().min(total / 4096).max(1);
+    if t == 1 {
+        return jobs.iter().map(|j| one(j)).collect();
+    }
+    let piece = (total / (t * 4)).max(2048);
+    let tasks: Vec<(usize, &[u32])> =
+        jobs.iter().enumerate().flat_map(|(k, j)| j.chunks(piece).map(move |p| (k, p))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<Option<Vec<(f64, f64)>>> = vec![None; tasks.len()];
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..t)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(_, rows)) = tasks.get(k) else { break mine };
+                        mine.push((k, one(rows)));
+                    }
+                })
+            })
+            .collect();
+        for hdl in hs {
+            for (k, hist) in hdl.join().expect("histogram thread panicked") {
+                done[k] = Some(hist);
+            }
+        }
+    });
+    let mut out: Vec<Option<Vec<(f64, f64)>>> = vec![None; jobs.len()];
+    for ((job, _), hist) in tasks.iter().zip(done) {
+        let hist = hist.expect("every piece is computed");
+        match &mut out[*job] {
+            None => out[*job] = Some(hist),
+            Some(o) => o.iter_mut().zip(&hist).for_each(|(o, v)| {
+                o.0 += v.0;
+                o.1 += v.1;
+            }),
+        }
+    }
+    // узел без строк (не бывает у разбиения, но на всякий случай) — нулевая гистограмма
+    out.into_iter().map(|o| o.unwrap_or_else(|| vec![(0.0, 0.0); c.bins.total])).collect()
+}
+
+/// Корзины примеров по строкам (для гистограмм) и по столбцам (для разбиения узла).
+struct Columns<'a> {
+    x_bin: &'a [u8],
+    x_col: &'a [u8],
+    d: usize,
+    bins: &'a Bins,
+    edges: &'a [Vec<f32>],
+}
+
+/// Одно дерево по уровням: у каждого узла — свой отрезок общего списка строк и гистограмма
+/// (g, h) по корзинам. Гистограмму строим только меньшему ребёнку, у большего она — родитель
+/// минус меньший. Значение листа сразу прибавляется к `pred` его строк.
 #[allow(clippy::too_many_arguments)]
 fn grow(
-    x_bin: &[u8],
-    d: usize,
-    bins: &Bins,
-    edges: &[Vec<f32>],
+    c: &Columns,
     g: &[f32],
     h: &[f32],
     p: &Params,
+    mut rows: Vec<u32>,
+    features: &[bool],
     gain_by_feature: &mut [f64],
+    pred: &mut [f32],
 ) -> Tree {
+    let (bins, n, len) = (c.bins, g.len(), rows.len());
     let leaf = |gs: f64, hs: f64| (-gs / (hs + p.lambda as f64)) as f32 * p.learning_rate;
     let mut nodes = vec![Node::Leaf(0.0)];
-    let all: Vec<usize> = (0..g.len()).collect();
-    let root = histogram(x_bin, d, bins, g, h, &all);
-    // (номер узла, его примеры, его гистограмма)
-    let mut frontier: Vec<(usize, Vec<usize>, Vec<(f64, f64)>)> = vec![(0, all, root)];
+    let mut spare = vec![0u32; len];
+    let root = histograms(c, g, h, &[&rows]).pop().expect("one job");
+    let add = |pred: &mut [f32], rows: &[u32], v: f32| rows.iter().for_each(|&i| pred[i as usize] += v);
+    // (номер узла, отрезок rows, гистограмма)
+    let mut frontier: Vec<(usize, usize, usize, Vec<(f64, f64)>)> = vec![(0, 0, len, root)];
     for level in 0..p.depth {
         let last = level + 1 == p.depth;
-        let mut next = Vec::new();
-        for (node, idx, hist) in frontier {
+        // (левый, правый, a, m, b, гистограмма родителя, меньший ли левый)
+        let mut split = Vec::new();
+        for (node, a, b, hist) in frontier {
             let (gt, ht) = totals(bins, &hist);
-            match best_split(bins, &hist, gt, ht, p) {
-                Some((f, bin, gain)) => {
-                    gain_by_feature[f] += gain;
-                    let (l, r): (Vec<usize>, Vec<usize>) = idx.iter().partition(|&&i| x_bin[i * d + f] as usize <= bin);
-                    // суммы детей — из гистограммы родителя по признаку разбиения
-                    let row = &hist[bins.offset[f]..bins.offset[f] + bins.n_bins[f]];
-                    let (gl, hl) = row[..=bin].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1));
-                    let (li, ri) = (nodes.len(), nodes.len() + 1);
-                    nodes.push(Node::Leaf(leaf(gl, hl)));
-                    nodes.push(Node::Leaf(leaf(gt - gl, ht - hl)));
-                    nodes[node] = Node::Split { feature: f, threshold: edges[f][bin], left: li, right: ri };
-                    if !last {
-                        let (small, small_is_left) = if l.len() <= r.len() { (&l, true) } else { (&r, false) };
-                        let hs = histogram(x_bin, d, bins, g, h, small);
-                        let hb: Vec<(f64, f64)> = hist.iter().zip(&hs).map(|(a, b)| (a.0 - b.0, a.1 - b.1)).collect();
-                        let (hl_, hr_) = if small_is_left { (hs, hb) } else { (hb, hs) };
-                        next.push((li, l, hl_));
-                        next.push((ri, r, hr_));
-                    }
+            let Some((f, bin, gain)) = best_split(bins, &hist, gt, ht, p, features) else {
+                let v = leaf(gt, ht);
+                nodes[node] = Node::Leaf(v);
+                add(pred, &rows[a..b], v);
+                continue;
+            };
+            gain_by_feature[f] += gain;
+            // устойчивое разбиение отрезка: левые — в начало rows, правые — через spare
+            let col = &c.x_col[f * n..(f + 1) * n];
+            let (mut m, mut k) = (a, 0);
+            for t in a..b {
+                let i = rows[t];
+                if col[i as usize] as usize <= bin {
+                    rows[m] = i;
+                    m += 1;
+                } else {
+                    spare[k] = i;
+                    k += 1;
                 }
-                None => nodes[node] = Node::Leaf(leaf(gt, ht)),
             }
+            rows[m..b].copy_from_slice(&spare[..k]);
+            // суммы детей — из гистограммы родителя по признаку разбиения
+            let row = &hist[bins.offset[f]..bins.offset[f] + bins.n_bins[f]];
+            let (gl, hl) = row[..=bin].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1));
+            let (li, ri) = (nodes.len(), nodes.len() + 1);
+            let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
+            nodes.push(Node::Leaf(vl));
+            nodes.push(Node::Leaf(vr));
+            nodes[node] = Node::Split { feature: f, threshold: c.edges[f][bin], left: li, right: ri };
+            if last {
+                add(pred, &rows[a..m], vl);
+                add(pred, &rows[m..b], vr);
+                continue;
+            }
+            split.push((li, ri, a, m, b, hist, m - a <= b - m));
         }
-        frontier = next;
+        let small: Vec<&[u32]> =
+            split.iter().map(|&(_, _, a, m, b, _, left)| if left { &rows[a..m] } else { &rows[m..b] }).collect();
+        let small = histograms(c, g, h, &small);
+        frontier = Vec::new();
+        for ((li, ri, a, m, b, hist, left), hs) in split.into_iter().zip(small) {
+            let hb: Vec<(f64, f64)> = hist.iter().zip(&hs).map(|(a, b)| (a.0 - b.0, a.1 - b.1)).collect();
+            let (hl_, hr_) = if left { (hs, hb) } else { (hb, hs) };
+            frontier.push((li, a, m, hl_));
+            frontier.push((ri, m, b, hr_));
+        }
+    }
+    // глубина 0: один лист без разбиений
+    for (node, a, b, hist) in frontier {
+        let (gt, ht) = totals(bins, &hist);
+        let v = leaf(gt, ht);
+        nodes[node] = Node::Leaf(v);
+        add(pred, &rows[a..b], v);
     }
     Tree { nodes }
 }
@@ -467,13 +594,13 @@ fn totals(bins: &Bins, hist: &[(f64, f64)]) -> (f64, f64) {
 }
 
 /// Лучшее разбиение узла по его гистограмме: (признак, последняя корзина левой части, выигрыш).
-fn best_split(bins: &Bins, hist: &[(f64, f64)], gt: f64, ht: f64, p: &Params) -> Option<(usize, usize, f64)> {
+fn best_split(bins: &Bins, hist: &[(f64, f64)], gt: f64, ht: f64, p: &Params, features: &[bool]) -> Option<(usize, usize, f64)> {
     let lambda = p.lambda as f64;
     let parent = gt * gt / (ht + lambda);
     let mut best: Option<(usize, usize, f64)> = None;
     for f in 0..bins.n_bins.len() {
         let nb = bins.n_bins[f];
-        if nb < 2 {
+        if nb < 2 || !features[f] {
             continue;
         }
         let row = &hist[bins.offset[f]..bins.offset[f] + nb];

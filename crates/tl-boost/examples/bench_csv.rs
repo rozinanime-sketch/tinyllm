@@ -75,15 +75,34 @@ fn clf_score(m: &tl_boost::Model, te: &Dataset) -> (f64, f64) {
 }
 
 fn tune(dir: &str) {
-    let grid: Vec<Params> = [5usize, 6, 7]
-        .iter()
-        .flat_map(|&depth| {
-            [(300usize, 0.1f32), (600, 0.05), (1000, 0.05)].into_iter().flat_map(move |(trees, lr)| {
-                [64usize, 255].into_iter().map(move |bins| Params { trees, depth, learning_rate: lr, bins, ..Default::default() })
-            })
-        })
-        .collect();
-    let show = |p: &Params| format!("depth {} trees {} lr {} bins {}", p.depth, p.trees, p.learning_rate, p.bins);
+    // число деревьев — по срезам одной модели (Model::truncated), остальное — сеткой
+    let mut grid = Vec::new();
+    for depth in [6usize, 7, 8] {
+        for (max_trees, lr) in [(800usize, 0.1f32), (1500, 0.05)] {
+            for subsample in [1.0f32, 0.8, 0.6] {
+                for colsample in [1.0f32, 0.7] {
+                    for min_child_hessian in [1.0f32, 5.0] {
+                        grid.push(Params {
+                            trees: max_trees,
+                            depth,
+                            learning_rate: lr,
+                            bins: 255,
+                            subsample,
+                            colsample,
+                            min_child_hessian,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let show = |p: &Params| {
+        format!(
+            "depth {} trees {} lr {} sub {} col {} mch {}",
+            p.depth, p.trees, p.learning_rate, p.subsample, p.colsample, p.min_child_hessian
+        )
+    };
     for (name, obj) in [("rerank", Objective::LambdaRank), ("gate", Objective::Logistic)] {
         let (all, _) = load(&format!("{dir}/{name}-train.csv"), false);
         let (te, _) = load(&format!("{dir}/{name}-test.csv"), true);
@@ -91,32 +110,44 @@ fn tune(dir: &str) {
         let names: Vec<String> = (0..all.d).map(|i| format!("f{i}")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         // выбор: у ранжировщика — top-1 (при равенстве top-3), у классификатора — logloss
+        let key = |m: &tl_boost::Model, set: &Dataset| match obj {
+            Objective::LambdaRank => {
+                let (a, b) = rank_score(m, set);
+                a + b / 1000.0
+            }
+            Objective::Logistic => -clf_score(m, set).1,
+        };
         let mut best: Option<(f64, Params)> = None;
         for p in &grid {
+            let t0 = Instant::now();
             let m = train(&tr, obj, p, &refs);
-            let key = match obj {
-                Objective::LambdaRank => {
-                    let (a, b) = rank_score(&m, &val);
-                    a + b / 1000.0
+            let secs = t0.elapsed().as_secs_f64();
+            let (mut bk, mut bt) = (f64::MIN, 0);
+            for k in (100..=p.trees).step_by(100) {
+                let v = key(&m.truncated(k), &val);
+                if v > bk {
+                    (bk, bt) = (v, k);
                 }
-                Objective::Logistic => -clf_score(&m, &val).1,
-            };
-            println!("  {name} {:<40} val {key:.4}", show(p));
-            if best.as_ref().is_none_or(|(k, _)| key > *k) {
-                best = Some((key, p.clone()));
+            }
+            let p = Params { trees: bt, ..p.clone() };
+            println!("  {name} {:<58} val {bk:.4}  ({secs:.1}s)", show(&p));
+            if best.as_ref().is_none_or(|(k, _)| bk > *k) {
+                best = Some((bk, p));
             }
         }
         let p = best.unwrap().1;
         // итог: лучшие настройки, обучение на всей обучающей выгрузке, проверка на отложенной
+        let t0 = Instant::now();
         let m = train(&all, obj, &p, &refs);
+        let secs = t0.elapsed().as_secs_f64();
         match obj {
             Objective::LambdaRank => {
                 let (a, b) = rank_score(&m, &te);
-                println!("{name}: best {} -> held out top-1 {a:.1}%, top-3 {b:.1}%", show(&p));
+                println!("{name}: best {} -> held out top-1 {a:.1}%, top-3 {b:.1}%, train {secs:.1}s", show(&p));
             }
             Objective::Logistic => {
                 let (a, b) = clf_score(&m, &te);
-                println!("{name}: best {} -> held out accuracy {a:.2}%, logloss {b:.4}", show(&p));
+                println!("{name}: best {} -> held out accuracy {a:.2}%, logloss {b:.4}, train {secs:.1}s", show(&p));
             }
         }
     }

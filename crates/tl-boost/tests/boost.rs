@@ -71,3 +71,21 @@ fn saved_model_predicts_the_same() {
         assert_eq!(back.predict(tr.row(i)), m.predict(tr.row(i)));
     }
 }
+
+#[test]
+fn subsampling_still_learns_and_repeats_with_the_seed() {
+    let (tr, te) = (ranking(400, 6), ranking(200, 7));
+    let p = Params { trees: 100, depth: 4, subsample: 0.6, colsample: 0.7, seed: 3, ..Params::default() };
+    let m = train(&tr, Objective::LambdaRank, &p, &["a", "b", "noise"]);
+    let scores: Vec<f32> = (0..te.n()).map(|i| m.predict(te.row(i))).collect();
+    let ndcg = ndcg_at(&scores, &te.y, &te.groups, 1);
+    assert!(ndcg > 0.8, "top-1 hit rate {ndcg}");
+    // та же затравка — та же модель; первые 40 деревьев — та же модель, что обученная на 40
+    // (так проверяется и пересчёт предсказаний у строк вне подвыборки: от них зависят градиенты)
+    let again = train(&tr, Objective::LambdaRank, &p, &["a", "b", "noise"]);
+    let short = train(&tr, Objective::LambdaRank, &Params { trees: 40, ..p.clone() }, &["a", "b", "noise"]);
+    for i in 0..te.n() {
+        assert_eq!(again.predict(te.row(i)), m.predict(te.row(i)));
+        assert_eq!(short.predict(te.row(i)), m.truncated(40).predict(te.row(i)));
+    }
+}
