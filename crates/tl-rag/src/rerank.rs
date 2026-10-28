@@ -111,8 +111,8 @@ pub fn features(query: &str, names: &[String], hit: &Hit, rank: usize, best: f32
         hit.score,
         if best > 0.0 { hit.score / best } else { 0.0 },
         rank as f32,
-        hit.title.starts_with("Operator file: ") as u8 as f32,
-        names.iter().any(|n| hit.title == format!("Operator file: {n}")) as u8 as f32,
+        crate::qa::is_dossier(&hit.title) as u8 as f32,
+        names.iter().any(|n| hit.title == format!("Operator file: {n}") || hit.title == format!("Character: {n}")) as u8 as f32,
         names.iter().any(|n| hit.title.contains(n.as_str())) as u8 as f32,
         names.iter().map(|n| text.matches(&n.to_lowercase()).count()).sum::<usize>() as f32,
         quote as f32,
@@ -133,7 +133,7 @@ fn starts_with_summary(text: &str) -> bool {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let (Some(title), Some(second)) = (lines.next(), lines.next()) else { return false };
     let dialogue = second.split_once(": ").is_some_and(|(who, _)| who.split_whitespace().count() <= 3);
-    !title.starts_with("Operator file: ") && !dialogue && second.split_whitespace().count() >= 8
+    !crate::qa::is_dossier(title) && !dialogue && second.split_whitespace().count() >= 8
 }
 
 /// Где лежит обученный ранжировщик по умолчанию.

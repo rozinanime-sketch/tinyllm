@@ -126,7 +126,7 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
     let mut budget = max_words;
     // вопрос о сцене: краткое содержание (первая строка первого куска) остаётся всегда —
     // слов вопроса в нём обычно нет, и раньше оно выбрасывалось, а ответа без него нет
-    let summary_first = !heading.starts_with("Operator file")
+    let summary_first = !is_dossier(&heading)
         && lines.first().is_some_and(|l| !is_dialogue(l) && l.split_whitespace().count() >= 8)
         && words(query).any(|w| SCENE_WORDS.contains(&w.as_str()));
     // у модуля и врага первая строка — описание: ответ на вопрос о них только в ней
@@ -136,11 +136,13 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
         budget = budget.saturating_sub(lines[0].split_whitespace().count());
     }
     // вопрос «кто такой»: описание из [Profile] досье (строка после заголовка раздела) остаётся
-    // всегда — слов вопроса в нём тоже нет
-    if heading.starts_with("Operator file") && asks_who_is(query) {
-        if let Some(p) = lines.iter().position(|l| l.trim() == "[Profile]").map(|p| p + 1).filter(|&p| p < lines.len()) {
-            keep[p] = true;
-            budget = budget.saturating_sub(lines[p].split_whitespace().count());
+    // всегда — слов вопроса в нём тоже нет; у карточки персонажа — ещё и начало [Background]
+    if is_dossier(&heading) && asks_who_is(query) {
+        for section in ["[Profile]", "[Background]"] {
+            if let Some(p) = lines.iter().position(|l| l.trim() == section).map(|p| p + 1).filter(|&p| p < lines.len()) {
+                keep[p] = true;
+                budget = budget.saturating_sub(lines[p].split_whitespace().count());
+            }
         }
     }
     for &i in &order {
@@ -171,8 +173,14 @@ pub struct Operator {
     pub profile: Option<(String, String)>,
 }
 
+/// Досье: оператора (из игры) или карточка персонажа (биография с вики).
+pub fn is_dossier(title: &str) -> bool {
+    title.starts_with("Operator file") || title.starts_with("Character: ")
+}
+
 pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
-    let name = doc.title.strip_prefix("Operator file: ")?.to_string();
+    let character = doc.title.starts_with("Character: ");
+    let name = doc.title.strip_prefix("Operator file: ").or_else(|| doc.title.strip_prefix("Character: "))?.to_string();
     let lines: Vec<&str> = doc.body.lines().map(str::trim).collect();
     let class = lines
         .first()
@@ -210,11 +218,13 @@ pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
     }
     let chunks = chunk_document(&doc.title, &doc.body, chunk_cfg);
     let chunk = chunks.first()?.clone();
-    // описание: строка после [Profile], первое предложение (не длиннее 40 слов)
-    let profile = lines.iter().position(|l| *l == "[Profile]").and_then(|p| lines.get(p + 1)).and_then(|line| {
+    // описание: строка после [Profile], первое предложение (не длиннее 40 слов). У карточки
+    // персонажа вступление вики пустое («X is an NPC in Arknights.») — там начало [Background]
+    let section = if character { "[Background]" } else { "[Profile]" };
+    let profile = lines.iter().position(|l| *l == section).and_then(|p| lines.get(p + 1)).and_then(|line| {
         let first = line.split_inclusive(". ").next().unwrap_or(line).trim();
         let sentence = if first.split_whitespace().count() > 40 { return None } else { first.to_string() };
-        let chunk = chunks.iter().find(|c| c.lines().any(|l| l.trim() == "[Profile]") && c.contains(&sentence))?.clone();
+        let chunk = chunks.iter().find(|c| c.lines().any(|l| l.trim() == section) && c.contains(&sentence))?.clone();
         (sentence.split_whitespace().count() >= 5).then_some((sentence, chunk))
     });
     Some(Operator { name, class, fields, chunk, synthetic: false, profile })
@@ -472,7 +482,7 @@ pub fn generate_mixed(
     retrieve: &mut dyn FnMut(&Draft, &mut Rng) -> Option<Option<QaExample>>,
 ) -> Vec<QaExample> {
     let mut operators: Vec<Operator> =
-        docs.iter().filter(|d| d.kind == "operator_file").filter_map(|d| parse_operator(d, &cfg.chunk)).collect();
+        docs.iter().filter(|d| d.kind == "operator_file" || d.kind == "character").filter_map(|d| parse_operator(d, &cfg.chunk)).collect();
     let real = operators.len();
     for _ in 0..if real > 1 { cfg.synthetic } else { 0 } {
         let fake = synthetic_operator(&operators[rng.gen_range(real)], &operators[..real], rng);

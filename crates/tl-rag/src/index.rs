@@ -124,8 +124,12 @@ impl Collection {
             .collect();
         let avg_words = if chunks.is_empty() { 1.0 } else { chunks.iter().map(|c| c.n_words as f64).sum::<f64>() / n };
 
-        let mut operators: Vec<String> =
-            infos.iter().filter_map(|d| d.title.strip_prefix(OPERATOR_FILE)).map(str::to_string).collect();
+        // имена, у кого есть досье: операторы и персонажи с карточкой (биография с вики)
+        let mut operators: Vec<String> = infos
+            .iter()
+            .filter_map(|d| d.title.strip_prefix(OPERATOR_FILE).or_else(|| d.title.strip_prefix(CHARACTER)))
+            .map(str::to_string)
+            .collect();
         operators.sort();
         operators.dedup();
         operators.sort_by_key(|n| std::cmp::Reverse(n.len()));
@@ -219,14 +223,19 @@ impl Collection {
         for d in scenes {
             push(&mut hits, self.hit(self.docs[d].first_chunk, 0.0));
         }
-        // имя оператора — лучшие фрагменты его досье: иначе имя тонет в десятках сцен,
-        // где персонаж просто говорит, и досье не попадает даже в первую шестёрку
+        // имя оператора или персонажа — лучшие фрагменты его досье, потом карточки: иначе имя
+        // тонет в десятках сцен, где персонаж просто говорит, и досье не попадает даже в первую
+        // шестёрку. Досье и карточка — по отдельности: длинная карточка с вики, где имя на каждой
+        // строке, иначе вытеснила бы досье из игры (а класс, рост, раса — только в нём)
         let names = find_names(query, &self.operators);
-        if !names.is_empty() {
+        for prefix in [OPERATOR_FILE, CHARACTER] {
             let docs: HashSet<usize> = names
                 .iter()
-                .flat_map(|n| self.by_title.get(&format!("{OPERATOR_FILE}{n}")).into_iter().flatten().copied())
+                .flat_map(|n| self.by_title.get(&format!("{prefix}{n}")).into_iter().flatten().copied())
                 .collect();
+            if docs.is_empty() {
+                continue;
+            }
             for h in self.bm25(query, (ENTITY_CHUNKS * names.len()).min(limit), Some(&docs)) {
                 push(&mut hits, h);
             }
@@ -383,6 +392,8 @@ pub fn search_many(
 }
 
 const OPERATOR_FILE: &str = "Operator file: ";
+/// Карточка персонажа (биография с вики, `tl-data wiki-characters`) — тоже досье.
+const CHARACTER: &str = "Character: ";
 /// Сколько сцен брать по одному названию («0-1» — это и Before, и After Operation).
 const SCENE_DOCS: usize = 2;
 
