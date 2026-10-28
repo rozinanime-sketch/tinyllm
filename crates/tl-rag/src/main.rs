@@ -35,7 +35,8 @@ const USAGE: &str = "usage:
       ask/eval/make-qa use data/models/rerank.tlb if it exists; --rerank PATH|off to choose
   tl-rag dump-search <out.tsv> [--k N] [--from old.tsv]   search results for the eval questions and every 4th
       generator draft, or for the queries of an earlier dump (to compare search implementations)
-  tl-rag train-gate [out=data/models/gate.tlb] [--threads N (10)]   classifier «is the answer in the sources»
+  tl-rag train-gate [out=data/models/gate.tlb] [--threads N (10)] [--dump DIR] (also train-rerank: --dump DIR
+      writes the boosting data as CSV, to compare with other libraries)   classifier «is the answer in the sources»
       (gradient boosting); eval/ask/tl-web use data/models/gate.tlb if it exists (TL_GATE=off to disable)
   tl-rag leaks <pairs.jsonl>   prompt features that give away the answer without reading the question (shortcuts)
   tl-rag make-qa [out_dir=data/sft] [--sources N (3)] [--synthetic N (0)]   training pairs for the own model (train.jsonl, eval.jsonl)
@@ -77,6 +78,29 @@ fn write_dump(path: &str, found: &std::collections::HashMap<String, Vec<tl_rag::
     Ok(())
 }
 
+/// Данные бустинга в CSV (для сравнения с другими библиотеками): группа, метка, признаки и,
+/// если дана модель, её оценка. Группа — вопрос (у ранжировщика) или номер строки.
+fn dump_dataset(dir: &str, name: &str, d: &tl_boost::Dataset, model: Option<&tl_boost::Model>) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut out = BufWriter::new(File::create(format!("{dir}/{name}.csv"))?);
+    let mut group = Vec::with_capacity(d.n());
+    if d.groups.is_empty() {
+        group.extend(0..d.n());
+    } else {
+        for (g, &len) in d.groups.iter().enumerate() {
+            group.extend(std::iter::repeat_n(g, len));
+        }
+    }
+    for i in 0..d.n() {
+        let row = d.row(i);
+        let feats: Vec<String> = row.iter().map(|x| x.to_string()).collect();
+        let score = model.map(|m| format!(",{}", m.predict(row))).unwrap_or_default();
+        writeln!(out, "{},{},{}{score}", group[i], d.y[i], feats.join(","))?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
@@ -99,6 +123,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut threads = 10usize;
     let mut rerank_path: Option<String> = None;
     let mut from_file: Option<String> = None;
+    let mut dump_dir: Option<String> = None;
     let mut gpu = false;
     let mut llm_url = env_or("TL_LLM_URL", "http://localhost:11434/v1");
     let mut llm_model = env_or("TL_LLM_MODEL", "qwen2.5:3b");
@@ -121,6 +146,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--ctx" => ctx = value("--ctx")?.parse().map_err(|_| "bad --ctx")?,
             "--rerank" => rerank_path = Some(value("--rerank")?),
             "--from" => from_file = Some(value("--from")?),
+            "--dump" => dump_dir = Some(value("--dump")?),
             "--gpu" => gpu = value("--gpu")?.parse().map_err(|_| "bad --gpu (true or false)")?,
             "--threads" => threads = value("--threads")?.parse().map_err(|_| "bad --threads")?,
             "--llm-url" => llm_url = value("--llm-url")?,
@@ -369,6 +395,10 @@ fn run(args: Vec<String>) -> Result<()> {
             let t0 = Instant::now();
             let model = tl_boost::train(&train, tl_boost::Objective::Logistic, &params, &refs);
             println!("trained {} trees in {:.1}s\n", model.n_trees(), t0.elapsed().as_secs_f32());
+            if let Some(dir) = &dump_dir {
+                dump_dataset(dir, "gate-train", &train, None)?;
+                dump_dataset(dir, "gate-test", &test, Some(&model))?;
+            }
             println!("held out (unseen entities): threshold | accuracy | answers kept (of with answer) | refusals right (of without)");
             let probs: Vec<f32> = (0..test.n()).map(|i| model.probability(test.row(i))).collect();
             for th in [0.2f32, 0.3, 0.4, 0.5, 0.6, 0.7] {
@@ -457,6 +487,10 @@ fn run(args: Vec<String>) -> Result<()> {
             let t0 = Instant::now();
             let model = tl_boost::train(&train.data, tl_boost::Objective::LambdaRank, &params, FEATURES);
             println!("trained {} trees in {:.1}s\n", model.n_trees(), t0.elapsed().as_secs_f32());
+            if let Some(dir) = &dump_dir {
+                dump_dataset(dir, "rerank-train", &train.data, None)?;
+                dump_dataset(dir, "rerank-test", &test.data, Some(&model))?;
+            }
 
             // доля вопросов, где нужный фрагмент в первых n: по BM25 и после переранжирования
             let d = &test.data;
