@@ -39,11 +39,17 @@ fi
 vk_ok() { vulkaninfo --summary 2>&1 | grep -q "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"; }
 if ! vk_ok; then
     vulkaninfo --summary 2>&1 | grep -E "ERROR" | head -3
-    say "Vulkan does not see the GPU: taking the graphics part of the same driver version"
-    bash scripts/cloud_vulkan_fix.sh || exit 1
+    say "Vulkan does not see the GPU: trying the graphics part of the same driver version"
+    bash scripts/cloud_vulkan_fix.sh || true
 fi
-vulkaninfo --summary 2>&1 | grep -E "deviceName|deviceType|apiVersion|driverName|ERROR" | head -10
-vk_ok || { echo "FAIL: Vulkan sees no NVIDIA GPU"; ls /usr/local/nvidia/lib64 2>/dev/null | head -30; exit 1; }
+vulkaninfo --summary 2>&1 | grep -E "deviceName|deviceType|apiVersion|driverName" | head -10
+if ! vk_ok; then
+    # контейнер без графической части драйвера (Kaggle, Colab): работаем через CUDA
+    echo "Vulkan is not available here — using the CUDA backend"
+    export TL_GPU_BACKEND=cuda
+    export PATH="$PATH:/usr/local/cuda/bin"
+    command -v nvcc >/dev/null && nvcc --version | tail -1 || { echo "FAIL: no nvcc for the CUDA kernels"; exit 1; }
+fi
 
 say "Rust"
 if ! command -v cargo >/dev/null; then
@@ -52,7 +58,7 @@ if ! command -v cargo >/dev/null; then
 fi
 cargo --version
 
-say "build and GPU tests"
+say "build and GPU tests (backend: ${TL_GPU_BACKEND:-vulkan})"
 cargo test --release -q -p tl-gpu 2>&1 | grep -E "test result|FAILED|panicked|error" | head -20
 cargo test --release -q -p tl-model --test gpu 2>&1 | grep -E "test result|FAILED|panicked|error" | head -20
 
