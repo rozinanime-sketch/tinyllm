@@ -231,9 +231,11 @@ pub fn answer_batch(model: &Model, tok: &Tokenizer, prompts: &[&str], max_new: u
 /// Прогоняет первые `n` примеров и считает метрики. Примеры, не влезающие в контекст, пропускаются.
 pub fn eval_qa(model: &Model, tok: &Tokenizer, examples: &[SftExample], n: usize, keep_mistakes: usize) -> QaMetrics {
     let mut m = QaMetrics::default();
-    // промпт плюс запас на ответ должен влезть в окно, иначе начало источников обрежется
+    // промпт плюс запас на ответ (с цитатой) должен влезть в окно, иначе начало источников
+    // обрежется; у крошечных моделей запас — не больше трети окна
+    let reserve = 96.min(model.cfg.max_seq_len / 3);
     let picked: Vec<&SftExample> =
-        examples.iter().filter(|ex| tok.encode(&ex.prompt).len() + 64 <= model.cfg.max_seq_len).take(n).collect();
+        examples.iter().filter(|ex| tok.encode(&ex.prompt).len() + reserve <= model.cfg.max_seq_len).take(n).collect();
     let prompts: Vec<&str> = picked.iter().map(|ex| ex.prompt.as_str()).collect();
     let answers = answer_batch(model, tok, &prompts, 120);
     for (ex, got) in picked.into_iter().zip(answers) {

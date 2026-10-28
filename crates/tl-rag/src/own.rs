@@ -8,8 +8,8 @@ use crate::index::Hit;
 use crate::qa::{compress, format_prompt, QaConfig};
 use crate::{Answerer, Result};
 
-/// Сколько токенов контекста оставить под ответ (как в `tl_train::sft::eval_qa`).
-const ANSWER_RESERVE: usize = 64;
+/// Сколько токенов контекста оставить под ответ с цитатой (как в `tl_train::sft::eval_qa`).
+const ANSWER_RESERVE: usize = 96;
 
 pub struct OwnModel {
     pub model: Model,

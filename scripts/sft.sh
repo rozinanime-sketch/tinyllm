@@ -2,6 +2,7 @@
 # Очередь SFT для набора версии V: пары из поиска (если data/sft-V ещё нет), SFT small и medium
 # на видеокарте в fp16 и проверка на 180 вопросах.
 #   scripts/sft.sh V [PID...]   — PID, которых надо дождаться (например, идущее обучение)
+#   NEG=F — доля принудительных отказов в парах из поиска (make-qa --negatives, по умолчанию 0.1)
 # Обе модели — батч 8 × 1: при том же эффективном батче быстрее, чем 4 × 2 (small на 15%,
 # medium — 2:37 против 3:03 на 200 шагах).
 set -euo pipefail
@@ -18,7 +19,8 @@ RR=data/models/rerank-v3.tlb
 DATA=data/sft-$V
 
 if [ ! -s "$DATA/train.jsonl" ]; then
-    $E make-qa "$DATA" --retrieved 0.7 --ctx 512 --threads 10 --tokenizer $TOK --rerank $RR > "data/sft-$V.log" 2>&1
+    $E make-qa "$DATA" --retrieved 0.7 --ctx 512 --threads 10 --tokenizer $TOK --rerank $RR \
+        --negatives "${NEG:-0.1}" > "data/sft-$V.log" 2>&1
 fi
 test -s "$DATA/train.jsonl"
 

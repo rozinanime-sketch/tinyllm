@@ -129,11 +129,13 @@ pub fn run_all(
     for (q, a) in questions.iter().zip(asked) {
         let refusal = if crate::is_cyrillic_text(&q.q) { crate::qa::NO_ANSWER_RU } else { crate::qa::NO_ANSWER_EN };
         let answer = if a.ask { answers.next().unwrap_or_default() } else { refusal.to_string() };
-        let lower = answer.to_lowercase();
+        // строка-цитата («Цитата [n]: «…»») — не ответ: верность и ссылка — по самому ответу
+        let answer_only = crate::qa::final_answer(&answer).to_string();
+        let lower = answer_only.to_lowercase();
         let correct = if q.no_answer {
-            is_no_answer(&answer)
+            is_no_answer(&answer_only)
         } else {
-            !is_no_answer(&answer) && q.any.iter().any(|w| lower.contains(&w.to_lowercase()))
+            !is_no_answer(&answer_only) && q.any.iter().any(|w| lower.contains(&w.to_lowercase()))
         };
         let shown = crate::leaks::sources(&a.prompt);
         let has_answer = |n: usize| {
@@ -142,7 +144,7 @@ pub fn run_all(
                 q.any.iter().any(|w| src.contains(&w.to_lowercase()))
             })
         };
-        let cited = !q.no_answer && tl_train::sft::citations(&answer).into_iter().any(has_answer);
+        let cited = !q.no_answer && tl_train::sft::citations(&answer_only).into_iter().any(has_answer);
         out.push(Outcome { normalized: a.normalized, rank: a.rank, in_prompt: a.in_prompt, answer, correct, cited });
     }
     Ok(out)

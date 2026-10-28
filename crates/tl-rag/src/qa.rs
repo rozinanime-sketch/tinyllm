@@ -51,6 +51,12 @@ pub fn format_prompt(sources: &[String], question: &str) -> String {
 }
 
 pub const NO_ANSWER_EN: &str = "The sources do not contain the answer to this question.";
+/// Начало строки-цитаты перед ответом («цитата → ответ», как в RAFT, Zhang и др., 2024):
+/// маленькой модели легче сначала скопировать нужную строку источника, а потом ответить.
+pub const QUOTE_RU: &str = "Цитата";
+pub const QUOTE_EN: &str = "Quote";
+/// Длина цитаты в словах: строка источника вокруг ответа.
+const QUOTE_WORDS: usize = 20;
 pub const NO_ANSWER_RU: &str = "В источниках нет ответа на этот вопрос.";
 
 // ---------------------------------------------------------------------------
@@ -573,6 +579,45 @@ fn russian_value(v: &str) -> String {
 
 /// Собирает пример. `None`, если после сжатия в нужном источнике не осталось ответа:
 /// такой пример учил бы модель выдумывать.
+/// Строка источника `src`, где есть `must`, — не длиннее [`QUOTE_WORDS`] слов вокруг него.
+fn quote_line(src: &str, must: &str) -> Option<String> {
+    let line = src.lines().map(str::trim).find(|l| l.contains(must))?;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.len() <= QUOTE_WORDS {
+        return Some(line.to_string());
+    }
+    // окно вокруг первого слова ответа
+    let first = must.split_whitespace().next().unwrap_or(must);
+    let at = words.iter().position(|w| w.contains(first)).unwrap_or(0);
+    let start = at.saturating_sub(QUOTE_WORDS / 3).min(words.len() - QUOTE_WORDS);
+    Some(words[start..start + QUOTE_WORDS].join(" "))
+}
+
+/// Ответ с цитатой: «Цитата [n]: «строка источника»» и с новой строки сам ответ. Без цитаты —
+/// отказ и пересказ сцены (он сам почти копия источника).
+pub fn with_quote(kind: &str, lang: &str, answer: String, gold: usize, source: &str, must: &str) -> String {
+    if gold == 0 || kind == "summary" {
+        return answer;
+    }
+    match quote_line(source, must) {
+        Some(q) => {
+            let prefix = if lang == "ru" { QUOTE_RU } else { QUOTE_EN };
+            format!("{prefix} [{gold}]: «{q}»\n{answer}")
+        }
+        None => answer,
+    }
+}
+
+/// Сам ответ без строки-цитаты (по нему проверяется верность и ссылка).
+pub fn final_answer(text: &str) -> &str {
+    let t = text.trim();
+    if t.starts_with(QUOTE_RU) || t.starts_with(QUOTE_EN) {
+        t.split_once('\n').map_or(t, |(_, rest)| rest.trim())
+    } else {
+        t
+    }
+}
+
 fn assemble(d: Draft, pool: &[(&str, &str)], cfg: &QaConfig, rng: &mut Rng) -> Option<QaExample> {
     let negative = rng.next_f32() < cfg.negative_rate;
     let n_distract = if negative { cfg.n_sources } else { cfg.n_sources - 1 };
@@ -598,8 +643,10 @@ fn assemble(d: Draft, pool: &[(&str, &str)], cfg: &QaConfig, rng: &mut Rng) -> O
             return None;
         }
         let pos = rng.gen_range(sources.len() + 1);
+        let answer = d.answer.replace("{i}", &(pos + 1).to_string());
+        let answer = with_quote(&d.kind, d.lang, answer, pos + 1, &gold_src, &d.must_contain);
         sources.insert(pos, gold_src);
-        (pos + 1, d.answer.replace("{i}", &(pos + 1).to_string()))
+        (pos + 1, answer)
     };
     Some(QaExample { kind: d.kind, lang: d.lang, entity: d.entity, sources, question: d.question, answer, gold })
 }
@@ -619,7 +666,7 @@ pub fn assemble_retrieved(d: &Draft, question: &str, mut sources: Vec<String>, s
     let answer = match gold {
         0 if d.lang == "ru" => NO_ANSWER_RU.to_string(),
         0 => NO_ANSWER_EN.to_string(),
-        g => d.answer.replace("{i}", &g.to_string()),
+        g => with_quote(&d.kind, d.lang, d.answer.replace("{i}", &g.to_string()), g, &sources[g - 1], &d.must_contain),
     };
     QaExample {
         kind: d.kind.clone(),
@@ -665,7 +712,9 @@ mod tests {
     fn retrieved_example_cites_the_first_source_with_the_answer() {
         let sources = vec!["Shatterpoint: Amiya runs.".to_string(), "[Race] Cautus".into(), "[Race] Cautus again".into()];
         let ex = assemble_retrieved(&draft("[Race] Cautus"), "q", sources.clone(), false, &mut Rng::new(0));
-        assert_eq!((ex.gold, ex.answer.as_str()), (2, "The race of Amiya is Cautus [2]."));
+        // сначала цитата нужной строки источника, потом ответ
+        assert_eq!((ex.gold, ex.answer.as_str()), (2, "Quote [2]: «[Race] Cautus»\nThe race of Amiya is Cautus [2]."));
+        assert_eq!(final_answer(&ex.answer), "The race of Amiya is Cautus [2].");
         let none = assemble_retrieved(&draft("[Race] Feline"), "q", sources.clone(), false, &mut Rng::new(0));
         assert_eq!((none.gold, none.answer.as_str()), (0, NO_ANSWER_EN));
         // при перемешивании номер следует за источником
@@ -674,6 +723,16 @@ mod tests {
             assert!(ex.sources[ex.gold - 1].contains("[Race] Cautus"));
             assert!(ex.sources[..ex.gold - 1].iter().all(|s| !s.contains("[Race] Cautus")));
         }
+    }
+
+    #[test]
+    fn quote_is_the_source_line_around_the_answer() {
+        let long = (0..40).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ") + " [Race] Cautus tail";
+        let q = quote_line(&format!("Title\n{long}"), "Cautus").unwrap();
+        assert!(q.split_whitespace().count() <= QUOTE_WORDS && q.contains("Cautus"), "{q}");
+        assert_eq!(with_quote("summary", "ru", "Кратко: x [1]".into(), 1, "x", "x"), "Кратко: x [1]");
+        assert_eq!(with_quote("field:race", "ru", "ответ [1]".into(), 0, "x", "x"), "ответ [1]");
+        assert_eq!(final_answer("В источниках нет ответа."), "В источниках нет ответа.");
     }
 
     fn op_doc(name: &str, race: &str) -> Doc {
