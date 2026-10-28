@@ -66,7 +66,9 @@ while [ $# -gt 0 ]; do
             shift 2 ;;
         --init|--tokenizer)
             [ "$1" = --tokenizer ] && has_tok=1
-            args+=("$1" "$DATA/$2"); shift 2 ;;
+            # полный путь (модель прошлого этапа в /kaggle/working) — как есть, иначе — из датасета
+            case "$2" in /*) args+=("$1" "$2") ;; *) args+=("$1" "$DATA/$2") ;; esac
+            shift 2 ;;
         *) args+=("$1"); shift ;;
     esac
 done
