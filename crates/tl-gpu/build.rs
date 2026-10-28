@@ -1,5 +1,7 @@
-//! Компилирует шейдеры из `shaders/*.comp` в SPIR-V системным `glslc` (пакет shaderc).
-//! В готовую программу попадают только байты SPIR-V; сам glslc при работе не нужен.
+//! Компилирует шейдеры из `shaders/*.comp` в SPIR-V системным `glslc` (пакет shaderc),
+//! а ядра CUDA (`cuda/kernels.cu`) — в PTX `nvcc`, если он есть (иначе бэкенда CUDA нет).
+//! В готовую программу попадают только байты SPIR-V и текст PTX; сами компиляторы при работе
+//! не нужны (PTX под конкретную видеокарту доводит драйвер).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,8 +29,36 @@ fn compile(src: &Path, spv: &Path, defines: &[&str]) {
     assert!(status.success(), "glslc failed on {}", src.display());
 }
 
+/// `nvcc`: из `NVCC`, `PATH`, `/opt/cuda` (Arch) или `/usr/local/cuda` (Ubuntu, Kaggle).
+fn nvcc() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("NVCC") {
+        return Some(p.into());
+    }
+    let found = |p: &Path| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success());
+    ["nvcc", "/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"].iter().map(PathBuf::from).find(|p| found(p))
+}
+
+/// PTX для compute_60 (Pascal: P100) и новее — драйвер доводит его под свою видеокарту.
+fn compile_cuda(out: &Path) {
+    println!("cargo:rerun-if-changed=cuda");
+    println!("cargo:rerun-if-env-changed=NVCC");
+    let ptx = out.join("kernels.ptx");
+    let Some(nvcc) = nvcc() else {
+        std::fs::write(&ptx, "").unwrap();
+        return;
+    };
+    let status = Command::new(&nvcc)
+        .args(["-ptx", "-O3", "-arch=compute_60", "-o"])
+        .arg(&ptx)
+        .arg("cuda/kernels.cu")
+        .status()
+        .unwrap_or_else(|e| panic!("{}: {e}", nvcc.display()));
+    assert!(status.success(), "nvcc failed on cuda/kernels.cu");
+}
+
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    compile_cuda(&out);
     println!("cargo:rerun-if-changed=shaders");
     for entry in std::fs::read_dir("shaders").unwrap() {
         let path = entry.unwrap().path();
