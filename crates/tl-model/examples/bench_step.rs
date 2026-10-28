@@ -1,5 +1,5 @@
 //! Сколько времени занимает один шаг обучения (forward + backward + AdamW).
-//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small|medium] [batch] [seq] [copy] [gpu] [clip|clip-old]
+//! Запуск: cargo run --release -p tl-model --example bench_step [debug|small|medium|base] [batch] [seq] [copy] [gpu] [clip|clip-old]
 //! vary — длина каждого шага случайная от seq·0.8 до seq (как батчи SFT, дополненные до самого длинного)
 //! clip — с отсечением нормы градиентов (одна синхронизация), clip-old — норма по одному параметру
 
@@ -18,6 +18,7 @@ fn main() {
     let cfg = match args.first().map(String::as_str) {
         Some("debug") => Config::debug(4096),
         Some("medium") => Config::medium(4096),
+        Some("base") => Config::base(8192),
         _ => Config::small(4096),
     };
     let batch: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);

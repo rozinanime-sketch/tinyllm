@@ -90,6 +90,22 @@ impl Config {
         }
     }
 
+    /// ~88M параметров при словаре 4096 (~91M при 8192): для облачной видеокарты (Kaggle T4).
+    /// Глубже и шире medium; голова — те же 64 числа.
+    pub fn base(vocab_size: usize) -> Config {
+        Config {
+            vocab_size,
+            d_model: 768,
+            n_layers: 12,
+            n_heads: 12,
+            d_ff: 2048, // ≈ 8/3 · D, кратно 32
+            max_seq_len: 512,
+            rope_base: 10000.0,
+            norm_eps: 1e-5,
+            copy_head: false,
+        }
+    }
+
     pub fn head_dim(&self) -> usize {
         self.d_model / self.n_heads
     }
