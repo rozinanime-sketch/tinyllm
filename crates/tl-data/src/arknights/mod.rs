@@ -36,7 +36,9 @@ impl GameData {
         Ok(serde_json::from_str(&text)?)
     }
 
-    fn doc(&self, external_id: String, title: String, metadata: Value, body: String) -> Document {
+    fn doc(&self, external_id: String, title: String, mut metadata: Value, body: String) -> Document {
+        // всё из выгрузки игры — высший уровень доверия
+        metadata["trust"] = json!(crate::trust::GAME);
         Document {
             collection: COLLECTION.into(),
             source: "gamedata".into(),
