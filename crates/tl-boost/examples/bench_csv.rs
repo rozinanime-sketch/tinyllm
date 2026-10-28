@@ -1,6 +1,8 @@
 //! Скорость и качество tl-boost на выгрузке `tl-rag train-rerank/train-gate --dump DIR`:
 //! ранжировщик (LambdaRank) и классификатор «есть ли ответ» (Logistic), 300 деревьев глубины 5.
-//! Запуск: cargo run --release -p tl-boost --example bench_csv [DIR=data/bench-boost]
+//! Запуск: cargo run --release -p tl-boost --example bench_csv [DIR=data/bench-boost] [tune]
+//! С `tune` — подбор настроек: выбор по каждой десятой группе обучающей выгрузки (отложенная
+//! выборка в выборе не участвует), итог — на отложенной.
 
 use std::time::Instant;
 
@@ -29,8 +31,102 @@ fn load(path: &str, with_score: bool) -> (Dataset, Vec<usize>) {
     (Dataset { x, d, y, groups: groups.clone() }, groups)
 }
 
+/// Каждая десятая группа — для выбора настроек, остальные — для обучения (выгрузка упорядочена
+/// по видам вопросов: хвост подряд был бы непохож на отложенную выборку).
+fn split_groups(d: &Dataset) -> (Dataset, Dataset) {
+    let empty = || Dataset { x: Vec::new(), d: d.d, y: Vec::new(), groups: Vec::new() };
+    let (mut a, mut b) = (empty(), empty());
+    let mut start = 0;
+    for (k, &len) in d.groups.iter().enumerate() {
+        let part = if k % 10 == 9 { &mut b } else { &mut a };
+        part.x.extend_from_slice(&d.x[start * d.d..(start + len) * d.d]);
+        part.y.extend_from_slice(&d.y[start..start + len]);
+        part.groups.push(len);
+        start += len;
+    }
+    (a, b)
+}
+
+/// Доля групп, где лучший по модели кандидат — с меткой 2 (top-1), и top-3.
+fn rank_score(m: &tl_boost::Model, te: &Dataset) -> (f64, f64) {
+    let (mut top1, mut top3, mut start) = (0, 0, 0);
+    for &len in &te.groups {
+        let s: Vec<f32> = (start..start + len).map(|i| m.predict(te.row(i))).collect();
+        let mut order: Vec<usize> = (0..len).collect();
+        order.sort_by(|&a, &b| s[b].total_cmp(&s[a]).then(a.cmp(&b)));
+        top1 += (te.y[start + order[0]] >= 2.0) as usize;
+        top3 += order.iter().take(3).any(|&i| te.y[start + i] >= 2.0) as usize;
+        start += len;
+    }
+    let n = te.groups.len() as f64;
+    (100.0 * top1 as f64 / n, 100.0 * top3 as f64 / n)
+}
+
+/// Точность и logloss классификатора.
+fn clf_score(m: &tl_boost::Model, te: &Dataset) -> (f64, f64) {
+    let (mut ok, mut ll) = (0, 0.0f64);
+    for i in 0..te.n() {
+        let p = m.probability(te.row(i)) as f64;
+        ok += ((p >= 0.5) == (te.y[i] > 0.5)) as usize;
+        let y = te.y[i] as f64;
+        ll -= y * (p + 1e-7).ln() + (1.0 - y) * (1.0 - p + 1e-7).ln();
+    }
+    (100.0 * ok as f64 / te.n() as f64, ll / te.n() as f64)
+}
+
+fn tune(dir: &str) {
+    let grid: Vec<Params> = [5usize, 6, 7]
+        .iter()
+        .flat_map(|&depth| {
+            [(300usize, 0.1f32), (600, 0.05), (1000, 0.05)].into_iter().flat_map(move |(trees, lr)| {
+                [64usize, 255].into_iter().map(move |bins| Params { trees, depth, learning_rate: lr, bins, ..Default::default() })
+            })
+        })
+        .collect();
+    let show = |p: &Params| format!("depth {} trees {} lr {} bins {}", p.depth, p.trees, p.learning_rate, p.bins);
+    for (name, obj) in [("rerank", Objective::LambdaRank), ("gate", Objective::Logistic)] {
+        let (all, _) = load(&format!("{dir}/{name}-train.csv"), false);
+        let (te, _) = load(&format!("{dir}/{name}-test.csv"), true);
+        let (tr, val) = split_groups(&all);
+        let names: Vec<String> = (0..all.d).map(|i| format!("f{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        // выбор: у ранжировщика — top-1 (при равенстве top-3), у классификатора — logloss
+        let mut best: Option<(f64, Params)> = None;
+        for p in &grid {
+            let m = train(&tr, obj, p, &refs);
+            let key = match obj {
+                Objective::LambdaRank => {
+                    let (a, b) = rank_score(&m, &val);
+                    a + b / 1000.0
+                }
+                Objective::Logistic => -clf_score(&m, &val).1,
+            };
+            println!("  {name} {:<40} val {key:.4}", show(p));
+            if best.as_ref().is_none_or(|(k, _)| key > *k) {
+                best = Some((key, p.clone()));
+            }
+        }
+        let p = best.unwrap().1;
+        // итог: лучшие настройки, обучение на всей обучающей выгрузке, проверка на отложенной
+        let m = train(&all, obj, &p, &refs);
+        match obj {
+            Objective::LambdaRank => {
+                let (a, b) = rank_score(&m, &te);
+                println!("{name}: best {} -> held out top-1 {a:.1}%, top-3 {b:.1}%", show(&p));
+            }
+            Objective::Logistic => {
+                let (a, b) = clf_score(&m, &te);
+                println!("{name}: best {} -> held out accuracy {a:.2}%, logloss {b:.4}", show(&p));
+            }
+        }
+    }
+}
+
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "data/bench-boost".into());
+    if std::env::args().any(|a| a == "tune") {
+        return tune(&dir);
+    }
     let params = Params { trees: 300, depth: 5, learning_rate: 0.1, ..Default::default() };
 
     let (tr, _) = load(&format!("{dir}/rerank-train.csv"), false);

@@ -390,7 +390,9 @@ fn run(args: Vec<String>) -> Result<()> {
                 test.n(),
                 pos(&test)
             );
-            let params = tl_boost::Params { trees: 300, depth: 5, learning_rate: 0.1, ..Default::default() };
+            // подобраны на каждой десятой группе обучающих данных (tl-boost example bench_csv tune):
+            // отложенная точность 96.33 -> 96.53%, logloss 0.0925 -> 0.0896
+            let params = tl_boost::Params { trees: 600, depth: 7, learning_rate: 0.05, bins: 255, ..Default::default() };
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             let t0 = Instant::now();
             let model = tl_boost::train(&train, tl_boost::Objective::Logistic, &params, &refs);
@@ -483,7 +485,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 train.kinds.len(),
                 test.kinds.len()
             );
-            let params = tl_boost::Params { trees: 300, depth: 5, learning_rate: 0.1, ..Default::default() };
+            // подобраны так же: нужный кусок первым на отложенных 96.9 -> 97.2%
+            let params = tl_boost::Params { trees: 300, depth: 7, learning_rate: 0.1, bins: 255, ..Default::default() };
             let t0 = Instant::now();
             let model = tl_boost::train(&train.data, tl_boost::Objective::LambdaRank, &params, FEATURES);
             println!("trained {} trees in {:.1}s\n", model.n_trees(), t0.elapsed().as_secs_f32());
