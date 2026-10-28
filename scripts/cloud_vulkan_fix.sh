@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Vulkan в контейнере, где драйвер NVIDIA смонтирован только для вычислений (Kaggle, Colab):
-# файл ICD есть, но графической части драйвера (libnvidia-glcore, -glvkspirv…) нет, и
-# vkCreateInstance падает с ERROR_INCOMPATIBLE_DRIVER. Берём официальный драйвер той же
+# vkCreateInstance падает с ERROR_INCOMPATIBLE_DRIVER. Сначала — устройство /dev/nvidia-modeset
+# (на Kaggle дело в нём), потом — если графической части драйвера нет (libnvidia-glcore…). Берём официальный драйвер той же
 # версии, распаковываем без установки (модуль ядра уже работает) и показываем Vulkan его
 # библиотеки. Только для своей арендованной/облачной машины; запускает scripts/cloud_check.sh.
 set -euo pipefail
 SUDO=$([ "$(id -u)" = 0 ] && echo "" || echo sudo)
+# без /dev/nvidia-modeset драйвер не открывает Vulkan (vkCreateInstance -> INCOMPATIBLE_DRIVER),
+# а контейнер «только для вычислений» его не пробрасывает: создаём (195:254 — тот же драйвер)
+if [ ! -e /dev/nvidia-modeset ]; then
+    $SUDO mknod -m 666 /dev/nvidia-modeset c 195 254 && echo "created /dev/nvidia-modeset" || echo "cannot create /dev/nvidia-modeset"
+fi
+if vulkaninfo --summary 2>&1 | grep -q "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"; then
+    echo "Vulkan works with /dev/nvidia-modeset"
+    exit 0
+fi
 VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | tr -d ' ')
 DIR=/opt/nvidia-vulkan-$VER
 echo "driver $VER -> $DIR"
