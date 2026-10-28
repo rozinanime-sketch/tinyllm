@@ -38,8 +38,8 @@ fn nvcc() -> Option<PathBuf> {
     ["nvcc", "/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"].iter().map(PathBuf::from).find(|p| found(p))
 }
 
-/// PTX для compute_60 (Pascal: P100) и новее — драйвер доводит его под свою видеокарту.
-/// CUDA 13 убрала карты старше Turing: тогда compute_75 (GTX 1650, T4 и новее).
+/// PTX для compute_75 (Turing: GTX 1650, T4) и новее — драйвер доводит его под свою видеокарту.
+/// Не ниже: умножению нужны тензорные ядра (WMMA, sm_70+), а CUDA 13 и не умеет старше Turing.
 fn compile_cuda(out: &Path) {
     println!("cargo:rerun-if-changed=cuda");
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -48,21 +48,13 @@ fn compile_cuda(out: &Path) {
         std::fs::write(&ptx, "").unwrap();
         return;
     };
-    let built = ["compute_60", "compute_75"].iter().any(|arch| {
-        Command::new(&nvcc)
-            .args(["-ptx", "-O3", &format!("-arch={arch}"), "-o"])
-            .arg(&ptx)
-            .arg("cuda/kernels.cu")
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap_or_else(|e| panic!("{}: {e}", nvcc.display()))
-            .success()
-    });
-    if !built {
-        // ещё раз, с выводом ошибок компилятора
-        Command::new(&nvcc).args(["-ptx", "-arch=compute_75", "-o"]).arg(&ptx).arg("cuda/kernels.cu").status().ok();
-        panic!("nvcc failed on cuda/kernels.cu");
-    }
+    let status = Command::new(&nvcc)
+        .args(["-ptx", "-O3", "-arch=compute_75", "-o"])
+        .arg(&ptx)
+        .arg("cuda/kernels.cu")
+        .status()
+        .unwrap_or_else(|e| panic!("{}: {e}", nvcc.display()));
+    assert!(status.success(), "nvcc failed on cuda/kernels.cu");
 }
 
 fn main() {

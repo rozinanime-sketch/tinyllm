@@ -724,7 +724,10 @@ impl Gpu {
                 busy: Cell::new(false),
             });
             let kernels = Kernels::new(&ctx)?;
-            Ok(Gpu { kernels, gemm_f16: None, gemm_f16_n64: None, gemm_f16_m64: None, ctx, name })
+            // fp16-умножение — на тензорных ядрах (gemm_tc, плитка 128×128); TL_FP16=0 — без него
+            let fp16 = std::env::var("TL_FP16").map_or(true, |v| v != "0");
+            let gemm_f16 = if fp16 { Some(Kernel::cuda(&ctx, "gemm_tc", [256, 1, 1], 3, 7, "gemm_tc")?) } else { None };
+            Ok(Gpu { kernels, gemm_f16, gemm_f16_n64: None, gemm_f16_m64: None, ctx, name })
         }
     }
 
@@ -1365,8 +1368,8 @@ impl Batch<'_> {
                 }
             }
         };
-        // у CUDA одно ядро умножения на все варианты — со своей плиткой
-        let (bm, bn) = if matches!(self.gpu.ctx.dev, Dev::Cu(_)) { (CUDA_GEMM_TILE, CUDA_GEMM_TILE) } else { (bm, bn) };
+        // у CUDA fp32 — одно ядро умножения на все варианты, со своей плиткой (fp16 — gemm_tc, 128×128)
+        let (bm, bn) = if matches!(self.gpu.ctx.dev, Dev::Cu(_)) && tile != Tile::T128H { (CUDA_GEMM_TILE, CUDA_GEMM_TILE) } else { (bm, bn) };
         // TL_GPU_PROFILE=shapes — профиль умножений по формам (имя с размерами; строки утекают,
         // но форм за программу — десятки)
         if self.gpu.ctx.profile.is_some() && std::env::var("TL_GPU_PROFILE").is_ok_and(|v| v == "shapes") {

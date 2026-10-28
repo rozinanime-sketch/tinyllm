@@ -1,11 +1,16 @@
 // Ядра CUDA — те же, что шейдеры Vulkan в ../shaders (один в один по смыслу и параметрам):
 // бэкенд для машин, где Vulkan в контейнере недоступен (Kaggle, Colab). Собирается в PTX
-// (build.rs, nvcc -ptx), под конкретную видеокарту его доводит драйвер.
+// (build.rs, nvcc -ptx, compute_75: Turing и новее — GTX 1650, T4, L4, A100), под конкретную
+// видеокарту его доводит драйвер.
 //
 // Параметры — одной структурой Args: адреса буферов (binding 0…) и слова push-констант,
 // как у шейдера. Блок — 256 потоков (local_size шейдеров), у умножения — 16×16.
 // Слой совместимости ниже позволяет переносить тела шейдеров почти дословно; числа — с f,
 // иначе C++ считает в double (на обычных видеокартах в десятки раз медленнее).
+
+#include <mma.h>
+#include <cuda_fp16.h>
+using namespace nvcuda;
 
 typedef unsigned int uint;
 
@@ -729,6 +734,84 @@ __global__ void gemm(Args args) {
             if (gc >= n) continue;
             size_t o = (size_t)gr * n + gc;
             c[o] = add ? c[o] + acc[r][q] : acc[r][q];
+        }
+    }
+}
+
+// То же умножение на тензорных ядрах (WMMA, sm_70+): в памяти fp32, в общей памяти блока —
+// fp16, сумма — fp32 (как fp16-путь шейдеров). Блок 256 потоков = 8 варпов считает плитку
+// 128×128: варпы 2×4, у каждого 64×32 = 4×2 фрагмента 16×16. По k — шагами по 32.
+// Загрузка подряд по памяти при любом транспонировании: у A без транспонирования соседние
+// потоки читают соседние k, с транспонированием — соседние строки.
+#define TC_BM 128
+#define TC_BN 128
+#define TC_BK 32
+#define TC_PAD 8
+__global__ void gemm_tc(Args args) {
+    BUF(const float, A, 0); BUF(const float, B, 1); BUF(float, C, 2);
+    struct Pc { uint m, k, n, flags, sa, sb, sc; }; PUSH(Pc);
+    uint m = P.m, k = P.k, n = P.n;
+    bool at = (P.flags & 1u) != 0u, bt = (P.flags & 2u) != 0u, add = (P.flags & 4u) != 0u;
+    const float* a = A + (size_t)blockIdx.z * P.sa;
+    const float* b = B + (size_t)blockIdx.z * P.sb;
+    float* c = C + (size_t)blockIdx.z * P.sc;
+    // As — op(A) по строкам [128][32], Bs — op(B) по строкам [32][128]; отступ против конфликтов банков
+    __shared__ __align__(32) half As[TC_BM][TC_BK + TC_PAD];
+    __shared__ __align__(32) half Bs[TC_BK][TC_BN + TC_PAD];
+    __shared__ __align__(32) float stage[8][16 * 16];
+    uint tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
+    uint wm = warp / 4u, wn = warp % 4u;  // варп: строки wm·64, столбцы wn·32
+    uint m0 = blockIdx.y * TC_BM, n0 = blockIdx.x * TC_BN;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][2];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) wmma::fill_fragment(acc[i][j], 0.0f);
+    for (uint k0 = 0; k0 < k; k0 += TC_BK) {
+        for (uint e = tid; e < TC_BM * TC_BK; e += 256u) {
+            uint r, kk;
+            if (at) { kk = e / TC_BM; r = e % TC_BM; } else { r = e / TC_BK; kk = e % TC_BK; }
+            uint gr = m0 + r, gk = k0 + kk;
+            float v = 0.0f;
+            if (gr < m && gk < k) v = at ? a[(size_t)gk * m + gr] : a[(size_t)gr * k + gk];
+            As[r][kk] = __float2half(v);
+        }
+        for (uint e = tid; e < TC_BK * TC_BN; e += 256u) {
+            uint cc, kk;
+            if (bt) { cc = e / TC_BK; kk = e % TC_BK; } else { kk = e / TC_BN; cc = e % TC_BN; }
+            uint gc = n0 + cc, gk = k0 + kk;
+            float v = 0.0f;
+            if (gc < n && gk < k) v = bt ? b[(size_t)gc * k + gk] : b[(size_t)gk * n + gc];
+            Bs[kk][cc] = __float2half(v);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint kk = 0; kk < TC_BK; kk += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[4];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb[2];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) wmma::load_matrix_sync(fa[i], &As[wm * 64u + i * 16][kk], TC_BK + TC_PAD);
+            #pragma unroll
+            for (int j = 0; j < 2; j++) wmma::load_matrix_sync(fb[j], &Bs[kk][wn * 32u + j * 16], TC_BN + TC_PAD);
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                #pragma unroll
+                for (int j = 0; j < 2; j++) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    // фрагмент — в буфер варпа, оттуда в C с проверкой границ (и прибавлением, если нужно)
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 2; j++) {
+            wmma::store_matrix_sync(stage[warp], acc[i][j], 16, wmma::mem_row_major);
+            __syncwarp();
+            uint r0 = m0 + wm * 64u + i * 16, c0 = n0 + wn * 32u + j * 16;
+            for (uint e = lane; e < 256u; e += 32u) {
+                uint gr = r0 + e / 16u, gc = c0 + e % 16u;
+                if (gr < m && gc < n) {
+                    size_t o = (size_t)gr * n + gc;
+                    float v = stage[warp][e];
+                    c[o] = add ? c[o] + v : v;
+                }
+            }
+            __syncwarp();
         }
     }
 }
