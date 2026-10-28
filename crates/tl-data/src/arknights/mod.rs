@@ -3,7 +3,8 @@
 //! Берём сюжет (основная линия, ивенты, Operator Records) по `story_review_table.json`,
 //! досье оперативников из `handbook_info_table.json`, а если таблицы есть — ещё реплики
 //! операторов (`charword_table.json`), модули (`uniequip_table.json`), врагов
-//! (`enemy_handbook_table.json`), предметы, наряды, медали, этапы, фракции, подсказки о мире,
+//! (`enemy_handbook_table.json`), навыки и таланты (`skill_table.json`), предметы, наряды,
+//! медали, этапы, фракции, подсказки о мире,
 //! тексты Integrated Strategies и сюжет вне списка сцен (режимы, сайд-истории ивентов).
 
 mod script;
@@ -259,6 +260,49 @@ impl GameData {
     }
 }
 
+/// Подставляет числа навыка в описание: `{attack_speed}`, `{atk:0%}`, `{-def:0.0%}` — значения
+/// из blackboard (ключи без учёта регистра); проценты ×100. Неизвестные ключи остаются как есть.
+pub fn fill_blackboard(desc: &str, board: &[Value]) -> String {
+    let lookup = |key: &str| {
+        board.iter().find(|b| s(b, "key").eq_ignore_ascii_case(key)).and_then(|b| b["value"].as_f64())
+    };
+    let num = |v: f64| {
+        let r = (v * 100.0).round() / 100.0;
+        if r.fract() == 0.0 { format!("{}", r as i64) } else { format!("{r}").trim_end_matches('0').to_string() }
+    };
+    let mut out = String::with_capacity(desc.len());
+    let mut rest = desc;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        let Some(j) = tail.find('}') else {
+            out.push_str(&rest[i..]);
+            return out;
+        };
+        let inner = &tail[..j];
+        let (neg, inner2) = inner.strip_prefix('-').map_or((false, inner), |x| (true, x));
+        let (key, fmt) = inner2.split_once(':').unwrap_or((inner2, ""));
+        match lookup(key) {
+            Some(v) => {
+                let v = if neg { -v } else { v };
+                if fmt.contains('%') {
+                    out.push_str(&format!("{}%", num(v * 100.0)));
+                } else {
+                    out.push_str(&num(v));
+                }
+            }
+            None => {
+                out.push('{');
+                out.push_str(inner);
+                out.push('}');
+            }
+        }
+        rest = &tail[j + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Каталоги сюжета, которые не берём, если файла нет в списке сцен: обучение и подсказки
 /// по игре, а `[uc]info` — краткие содержания (они уже в начале сцен).
 const STORY_SKIP: &[&str] = &["[uc]info", "obt/tutorial", "obt/guide"];
@@ -303,6 +347,69 @@ impl GameData {
             let title = format!("{mode} — {stem}");
             let meta = json!({ "kind": "story_extra", "mode": mode, "file": id });
             docs.push(self.doc(format!("story:{id}"), title.clone(), meta, format!("{title}\n\n{lines}")));
+        }
+        Ok(docs)
+    }
+
+    /// Навыки и таланты оператора: класс и подкласс, фракция, черта класса, таланты и навыки
+    /// на последнем уровне (с подставленными числами, SP и длительностью).
+    fn operator_skills(&self) -> Result<Vec<Document>> {
+        let Some(skills) = self.table_opt("skill_table.json")? else { return Ok(Vec::new()) };
+        let chars = self.table("character_table.json")?;
+        let teams = self.table_opt("handbook_team_table.json")?.unwrap_or(Value::Null);
+        let subprof = self.table_opt("uniequip_table.json")?.map(|t| t["subProfDict"].clone()).unwrap_or(Value::Null);
+        let team_name = |id: &str| -> String {
+            match s(&teams[id], "powerName") {
+                "" => String::new(),
+                n => clean(n),
+            }
+        };
+        let mut docs = Vec::new();
+        for (char_id, ch) in obj(&chars) {
+            let name = clean(s(ch, "name"));
+            let prof = s(ch, "profession");
+            if !char_id.starts_with("char_") || name.is_empty() || matches!(prof, "TOKEN" | "TRAP" | "") {
+                continue;
+            }
+            let mut lines = vec![format!("Skills and talents: {name}")];
+            let sub = clean(s(&subprof[s(ch, "subProfessionId")], "subProfessionName"));
+            let class = profession_name(prof);
+            lines.push(if sub.is_empty() { format!("[Class] {class}") } else { format!("[Class] {class} ({sub})") });
+            let factions: Vec<String> = ["nationId", "groupId", "teamId"].iter().map(|k| team_name(s(ch, k))).filter(|n| !n.is_empty()).collect();
+            if !factions.is_empty() {
+                lines.push(format!("[Faction] {}", factions.join(", ")));
+            }
+            let trait_desc = clean(s(ch, "description"));
+            if !trait_desc.is_empty() {
+                lines.push(format!("[Trait] {trait_desc}"));
+            }
+            for t in arr(&ch["talents"]) {
+                let Some(c) = arr(&t["candidates"]).last() else { continue };
+                let (tn, td) = (clean(s(c, "name")), clean(&fill_blackboard(s(c, "description"), arr(&c["blackboard"]))));
+                if !tn.is_empty() && !td.is_empty() && !tn.contains('？') {
+                    lines.push(format!("[Talent] {tn}: {td}"));
+                }
+            }
+            for sk in arr(&ch["skills"]) {
+                let id = s(sk, "skillId");
+                let Some(lv) = arr(&skills[id]["levels"]).last() else { continue };
+                let sn = clean(s(lv, "name"));
+                let sd = clean(&fill_blackboard(s(lv, "description"), arr(&lv["blackboard"])));
+                if sn.is_empty() || sd.is_empty() {
+                    continue;
+                }
+                let mut extra = Vec::new();
+                if let Some(sp) = lv["spData"]["spCost"].as_f64() {
+                    extra.push(format!("SP {}", sp as i64));
+                }
+                if let Some(d) = lv["duration"].as_f64().filter(|d| *d > 0.0) {
+                    extra.push(format!("duration {d}s"));
+                }
+                let tail = if extra.is_empty() { String::new() } else { format!(" ({})", extra.join(", ")) };
+                lines.push(format!("[Skill] {sn}: {sd}{tail}"));
+            }
+            let meta = json!({ "kind": "operator_skills", "char_id": char_id, "name": name, "factions": factions });
+            docs.push(self.doc(format!("skills:{char_id}"), format!("Skills and talents: {name}"), meta, lines.join("\n")));
         }
         Ok(docs)
     }
@@ -490,6 +597,7 @@ impl Source for GameData {
         docs.extend(self.voice_lines()?);
         docs.extend(self.modules()?);
         docs.extend(self.enemies()?);
+        docs.extend(self.operator_skills()?);
         docs.extend(self.extra_stories()?);
         docs.extend(self.items()?);
         docs.extend(self.outfits()?);
@@ -546,5 +654,18 @@ fn title_case(s: &str) -> String {
     match chars.next() {
         Some(c) => c.to_uppercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_numbers_are_filled_in() {
+        let board = vec![json!({"key": "attack_speed", "value": 90.0}), json!({"key": "atk", "value": 0.35}), json!({"key": "def", "value": 0.2})];
+        assert_eq!(fill_blackboard("ASPD +{attack_speed}", &board), "ASPD +90");
+        assert_eq!(fill_blackboard("ATK +{atk:0%}, DEF {-def:0.0%}", &board), "ATK +35%, DEF -20%");
+        assert_eq!(fill_blackboard("{unknown} stays", &board), "{unknown} stays");
     }
 }

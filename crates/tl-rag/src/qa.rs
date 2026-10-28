@@ -600,6 +600,57 @@ pub fn generate_mixed(
         }
     }
 
+    // навыки и фракция: «Что делает навык S оператора X?» — описание навыка; «К какой фракции
+    // относится X?» — строка [Faction] (как поле досье, с цитатой)
+    for d in docs.iter().filter(|d| d.kind == "operator_skills") {
+        let n = d.title.strip_prefix("Skills and talents: ").unwrap_or(&d.title).to_string();
+        let Some(chunk) = chunk_document(&d.title, &d.body, &cfg.chunk).into_iter().next() else { continue };
+        let mut facts: Vec<(String, [String; 2], [String; 2], String, String, String)> = Vec::new(); // (вид, EN, RU, ответ EN, RU, must)
+        for line in d.body.lines() {
+            if let Some(f) = line.strip_prefix("[Faction] ") {
+                facts.push((
+                    "field:faction".into(),
+                    [format!("What faction does {n} belong to?"), format!("Which faction is {n} from?")],
+                    [format!("К какой фракции относится {n}?"), format!("Из какой фракции {n}?")],
+                    format!("{n} belongs to {f} [{{i}}]."),
+                    format!("Фракция {n}: {f} [{{i}}]."),
+                    line.to_string(),
+                ));
+            } else if let Some((sn, sd)) = line.strip_prefix("[Skill] ").and_then(|r| r.split_once(": ")) {
+                if !(4..=45).contains(&sd.split_whitespace().count()) {
+                    continue;
+                }
+                facts.push((
+                    "skill".into(),
+                    [format!("What does {n}'s skill {sn} do?"), format!("Describe the skill {sn} of {n}.")],
+                    [format!("Что делает навык {sn} оператора {n}?"), format!("Как работает навык {sn} у {n}?")],
+                    format!("{sd} [{{i}}]"),
+                    format!("Кратко: {sd} [{{i}}]"),
+                    sd.to_string(),
+                ));
+            }
+        }
+        for (kind, en_q, ru_q, en_a, ru_a, must) in facts {
+            for &lang in &cfg.langs {
+                let (question, answer) = match lang {
+                    "ru" => (ru_q[rng.gen_range(2)].clone(), ru_a.clone()),
+                    _ => (en_q[rng.gen_range(2)].clone(), en_a.clone()),
+                };
+                drafts.push(Draft {
+                    kind: kind.clone(),
+                    lang,
+                    entity: n.clone(),
+                    query_en: en_q[0].clone(),
+                    question,
+                    answer,
+                    gold_chunk: chunk.clone(),
+                    must_contain: must.clone(),
+                    pool: Pool::Operators,
+                });
+            }
+        }
+    }
+
     // модули и враги: «О чём модуль M оператора X?», «Что известно о враге E?» — ответ: первое
     // предложение описания (первая строка документа после заголовка)
     let mut seen_enemies: HashSet<String> = HashSet::new();
