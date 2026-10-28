@@ -7,6 +7,7 @@
 //! медали, этапы, фракции, подсказки о мире,
 //! тексты Integrated Strategies и сюжет вне списка сцен (режимы, сайд-истории ивентов).
 
+mod archive;
 pub mod names_cn;
 mod script;
 
@@ -608,6 +609,7 @@ impl Source for GameData {
         docs.extend(self.stages()?);
         docs.extend(self.world()?);
         docs.extend(self.roguelike()?);
+        docs.extend(self.archive()?);
         Ok(docs)
     }
 }
