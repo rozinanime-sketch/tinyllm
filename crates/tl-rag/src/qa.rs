@@ -129,6 +129,8 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
     let summary_first = !heading.starts_with("Operator file")
         && lines.first().is_some_and(|l| !is_dialogue(l) && l.split_whitespace().count() >= 8)
         && words(query).any(|w| SCENE_WORDS.contains(&w.as_str()));
+    // у модуля и врага первая строка — описание: ответ на вопрос о них только в ней
+    let summary_first = summary_first || ((heading.starts_with("Module: ") || heading.starts_with("Enemy: ")) && !lines.is_empty());
     if summary_first {
         keep[0] = true;
         budget = budget.saturating_sub(lines[0].split_whitespace().count());
@@ -595,6 +597,54 @@ pub fn generate_mixed(
                     pool: Pool::Lines,
                 });
             }
+        }
+    }
+
+    // модули и враги: «О чём модуль M оператора X?», «Что известно о враге E?» — ответ: первое
+    // предложение описания (первая строка документа после заголовка)
+    let mut seen_enemies: HashSet<String> = HashSet::new();
+    for d in docs.iter().filter(|d| d.kind == "module" || d.kind == "enemy") {
+        let Some(desc) = d.body.lines().skip(1).map(str::trim).find(|l| !l.is_empty()) else { continue };
+        let sentence = desc.split_inclusive(". ").next().unwrap_or(desc).trim().to_string();
+        if !(6..=45).contains(&sentence.split_whitespace().count()) {
+            continue;
+        }
+        let Some(chunk) = chunk_document(&d.title, &d.body, &cfg.chunk).into_iter().next() else { continue };
+        let (en_q, ru_q) = if d.kind == "module" {
+            // «Module: M (X)»
+            let rest = d.title.strip_prefix("Module: ").unwrap_or(&d.title);
+            let (m, op) = rest.rsplit_once(" (").map_or((rest, ""), |(m, o)| (m, o.trim_end_matches(')')));
+            (
+                [format!("What is {op}'s module {m} about?"), format!("Tell me about the module {m} of {op}.")],
+                [format!("О чём модуль {m} оператора {op}?"), format!("Что рассказывает модуль {m} оператора {op}?")],
+            )
+        } else {
+            let e = d.title.strip_prefix("Enemy: ").unwrap_or(&d.title).to_string();
+            // у врага бывает несколько вариантов с тем же именем — один вопрос
+            if !seen_enemies.insert(e.clone()) {
+                continue;
+            }
+            (
+                [format!("What is the enemy {e}?"), format!("Tell me about the enemy {e}.")],
+                [format!("Что известно о враге {e}?"), format!("Кто такой враг {e}?")],
+            )
+        };
+        for &lang in &cfg.langs {
+            let (question, answer) = match lang {
+                "ru" => (ru_q[rng.gen_range(2)].clone(), format!("Кратко: {sentence} [{{i}}]")),
+                _ => (en_q[rng.gen_range(2)].clone(), format!("{sentence} [{{i}}]")),
+            };
+            drafts.push(Draft {
+                kind: d.kind.clone(),
+                lang,
+                entity: d.title.clone(),
+                query_en: en_q[0].clone(),
+                question,
+                answer,
+                gold_chunk: chunk.clone(),
+                must_contain: sentence.clone(),
+                pool: Pool::Summaries,
+            });
         }
     }
 
