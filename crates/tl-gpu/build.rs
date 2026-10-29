@@ -50,6 +50,7 @@ fn compile_cuda(out: &Path) {
     println!("cargo:rerun-if-changed=cuda");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=TL_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=NVCC_PREPEND_FLAGS");
     let fatbin = out.join("kernels.fatbin");
     let Some(nvcc) = nvcc() else {
         std::fs::write(&fatbin, "").unwrap();
@@ -58,6 +59,33 @@ fn compile_cuda(out: &Path) {
     let known = Command::new(&nvcc).arg("--list-gpu-code").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let archs = std::env::var("TL_CUDA_ARCHS").unwrap_or_else(|_| CUDA_ARCHS.to_string());
     let mut args: Vec<String> = vec!["-fatbin".into(), "-O3".into()];
+
+    // Поддержка NVCC_PREPEND_FLAGS (пути к CCCL / nv/target для CUDA 13)
+    if let Ok(flags) = std::env::var("NVCC_PREPEND_FLAGS") {
+        for flag in flags.split_whitespace() {
+            args.push(flag.to_string());
+        }
+    }
+
+    // Автопоиск include/cccl рядом с nvcc (CUDA 13 pip пакеты nvidia)
+    if let Some(parent) = nvcc.parent().and_then(|p| p.parent()) {
+        let cccl = parent.join("include").join("cccl");
+        if cccl.exists() && !args.iter().any(|a| a.contains("cccl")) {
+            args.push(format!("-I{}", cccl.display()));
+        }
+        let inc = parent.join("include");
+        if inc.exists() && !args.iter().any(|a| a == &format!("-I{}", inc.display())) {
+            args.push(format!("-I{}", inc.display()));
+        }
+        // Проверка sibling пакетов (cuda_cccl/include, etc.)
+        if let Some(nvidia_dir) = parent.parent() {
+            let cccl_sibling = nvidia_dir.join("cuda_cccl").join("include");
+            if cccl_sibling.exists() && !args.iter().any(|a| a.contains("cuda_cccl")) {
+                args.push(format!("-I{}", cccl_sibling.display()));
+            }
+        }
+    }
+
     for a in archs.split(',').map(str::trim).filter(|a| known.split_whitespace().any(|k| k == format!("sm_{a}"))) {
         args.push(format!("-gencode=arch=compute_{a},code=sm_{a}"));
     }
