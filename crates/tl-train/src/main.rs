@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use tl_model::{Config, Model};
+use tl_model::{Config, Model, Session};
 use tl_nn::Module;
 use tl_tensor::Rng;
 use tl_tokenizer::Tokenizer;
@@ -18,7 +18,7 @@ use tl_train::{
 const USAGE: &str = "usage:
   tl-train prepare <corpus.txt> <tokenizer.bpe> <data_dir>
   tl-train train --data <data_dir> --tokenizer <tok.bpe> [options]
-      --config debug|small|medium (debug)  --ctx N (context of the config)  --init <model.tlm> continue from weights
+      --config debug|small|medium|base|large|xl (debug)  --ctx N (context of the config)  --init <model.tlm> continue from weights
       --gpu true  train on the GPU (Vulkan): parameters, forward, backward and AdamW live there
       --steps N (2000)  --batch N (16)  --seq N (context of the model)  --accum N (1)
       --lr F (1e-3)  --min-lr F (lr/10)  --warmup N (100)  --wd F (0.1)  --clip F (1.0)
@@ -32,7 +32,8 @@ const USAGE: &str = "usage:
       --pad fixed|longest (fixed on GPU): pad every batch to the longest example of the data, or of the batch
   tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)] [--gpu true]
   tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
-      [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N]";
+      [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N] [--speculative]
+  tl-train quantize <model.tlm> <out-q8.tlm>   quantize FP32 weights into Q8_0 blocks (~3.5x compression)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,11 +56,14 @@ impl Args {
     fn parse(args: Vec<String>) -> Result<Args> {
         let mut positional = Vec::new();
         let mut flags = HashMap::new();
-        let mut it = args.into_iter();
+        let mut it = args.into_iter().peekable();
         while let Some(a) = it.next() {
             match a.strip_prefix("--") {
                 Some(key) => {
-                    let value = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
+                    let value = match it.peek() {
+                        Some(next) if !next.starts_with("--") => it.next().unwrap(),
+                        _ => "true".to_string(),
+                    };
                     flags.insert(key.to_string(), value);
                 }
                 None => positional.push(a),
@@ -73,6 +77,10 @@ impl Args {
             Some(v) => v.parse().map_err(|_| format!("bad value for --{key}: '{v}'").into()),
             None => Ok(default),
         }
+    }
+
+    fn flag(&mut self, key: &str) -> bool {
+        self.flags.remove(key).is_some_and(|v| v == "true" || v == "1")
     }
 
     fn opt(&mut self, key: &str) -> Option<String> {
@@ -224,6 +232,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 top_p: a.get("top-p", d.top_p)?,
             };
             let seed = a.get("seed", Rng::new(0).next_u64() ^ now_nanos())?;
+            let speculative = a.flag("speculative");
             a.finish()?;
             let model = Model::load(model_path)?;
             let tok = Tokenizer::load(tok_path)?;
@@ -237,11 +246,44 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
             let mut out = Utf8Stream::default();
-            generate(&model, &prompt_ids, max_new, &sampler, eot, &mut Rng::new(seed), |id| {
-                out.push(tok.token_bytes(id as u32));
-            });
-            out.flush();
-            println!();
+            if speculative {
+                let mut session = Session::new(&model);
+                session.feed(&prompt_ids);
+                let (tokens, steps) = session.generate_with_lookup_cb(max_new, eot, 3, 5, |id| {
+                    out.push(tok.token_bytes(id as u32));
+                });
+                out.flush();
+                println!();
+                eprintln!(
+                    "[speculative prompt lookup: generated {} tokens in {} passes ({:.2} tok/pass)]",
+                    tokens.len(),
+                    steps,
+                    tokens.len() as f64 / steps.max(1) as f64
+                );
+            } else {
+                generate(&model, &prompt_ids, max_new, &sampler, eot, &mut Rng::new(seed), |id| {
+                    out.push(tok.token_bytes(id as u32));
+                });
+                out.flush();
+                println!();
+            }
+        }
+        ["quantize", in_path, out_path] => {
+            a.finish()?;
+            let t0 = std::time::Instant::now();
+            println!("loading model from {in_path}...");
+            let model = Model::load(in_path)?;
+            println!("quantizing weights into Q8_0 blocks and saving to {out_path}...");
+            model.save_quantized(out_path)?;
+            let orig_size = std::fs::metadata(in_path)?.len();
+            let new_size = std::fs::metadata(out_path)?.len();
+            println!(
+                "done in {:.2}s: {:.1} MB -> {:.1} MB ({:.2}x compression)",
+                t0.elapsed().as_secs_f32(),
+                orig_size as f64 / (1024.0 * 1024.0),
+                new_size as f64 / (1024.0 * 1024.0),
+                orig_size as f64 / new_size.max(1) as f64
+            );
         }
         _ => return Err(USAGE.into()),
     }
@@ -263,7 +305,9 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
                 "small" => Config::small(tok.vocab_size()),
                 "medium" => Config::medium(tok.vocab_size()),
                 "base" => Config::base(tok.vocab_size()),
-                other => return Err(format!("unknown --config '{other}' (debug, small, medium or base)").into()),
+                "large" | "500m" => Config::large(tok.vocab_size()),
+                "xl" | "1b" => Config::xl(tok.vocab_size()),
+                other => return Err(format!("unknown --config '{other}' (debug, small, medium, base, large/500m, xl/1b)").into()),
             };
             cfg.max_seq_len = a.get("ctx", cfg.max_seq_len)?;
             let seed = a.get("seed", 1u64)?;

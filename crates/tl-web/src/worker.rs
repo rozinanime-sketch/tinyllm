@@ -11,7 +11,7 @@ use tl_rag::{expand_query, Answerer, Index, OwnModel};
 use tl_web_api::{ChatEvent, ChatMessage, Source};
 use tokio::sync::{broadcast, oneshot};
 
-use crate::{TOKENIZER_PATH, COLLECTION};
+use crate::COLLECTION;
 
 pub enum Job {
     Ask { id: u64 },
@@ -52,7 +52,7 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initi
     let mut model: Option<OwnModel> = None;
     // с моделью — классификатор «есть ли ответ» (data/models/gate.tlb, если есть)
     let load = |path: &str| {
-        let mut m = OwnModel::load(path, TOKENIZER_PATH).map_err(|e| format!("{path}: {e}"))?;
+        let mut m = OwnModel::load_auto(path).map_err(|e| format!("{path}: {e}"))?;
         let names = index.lock().unwrap().operator_names(COLLECTION).map_err(|e| e.to_string())?;
         m.gate = tl_rag::gate::AnswerGate::load_default(names);
         Ok::<OwnModel, String>(m)
@@ -127,20 +127,14 @@ fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<In
         return Ok(());
     }
 
-    // жадная генерация с KV-кэшем; текст отдаём кусками, не разрывая UTF-8-символы
+    // жадная генерация с KV-кэшем и Prompt Lookup (спекулятивный суффиксный поиск);
+    // текст отдаём кусками, не разрывая UTF-8-символы
     let eot = own.tok.special_id("<|endoftext|>").map(|t| t as usize);
     let ids: Vec<usize> = own.tok.encode(&prompt).into_iter().map(|t| t as usize).collect();
     let mut session = Session::new(&own.model);
-    let mut logits = session.feed(&ids);
+    session.feed(&ids);
     let mut pending: Vec<u8> = Vec::new();
-    let mut out: Vec<usize> = Vec::new();
-    for _ in 0..own.max_answer_tokens {
-        // жадно, без повторов троек токенов ответа (как в tl-train и tl-rag)
-        let next = tl_model::greedy_no_repeat(&logits, &out);
-        if Some(next) == eot {
-            break;
-        }
-        out.push(next);
+    session.generate_with_lookup_cb(own.max_answer_tokens, eot, 3, 5, |next| {
         pending.extend_from_slice(own.tok.token_bytes(next as u32));
         let valid = match std::str::from_utf8(&pending) {
             Ok(s) => s.len(),
@@ -152,8 +146,7 @@ fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<In
             pending.drain(..valid);
             chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
         }
-        logits = session.feed(&[next]);
-    }
+    });
     if !pending.is_empty() {
         let text = String::from_utf8_lossy(&pending).into_owned();
         chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));

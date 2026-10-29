@@ -68,18 +68,26 @@ impl CopyHead {
     /// То же для одной (последней) позиции при генерации: `h_last` [D], ключи и токены всего
     /// контекста из кэша (последний — сам текущий токен). Без графа вычислений.
     pub(crate) fn last(&self, h_last: &Tensor, logits: &[f32], cache: &CopyCache) -> Vec<f32> {
-        let q = self.wq.forward(h_last).to_vec();
+        let pos = cache.ids.len().saturating_sub(1);
+        self.at_pos(h_last, logits, cache, pos)
+    }
+
+    /// Считает копирование для позиции контекста `pos`: смотрит только на позиции 0..=pos.
+    pub(crate) fn at_pos(&self, h: &Tensor, logits: &[f32], cache: &CopyCache, pos: usize) -> Vec<f32> {
+        let q = self.wq.forward(h).to_vec();
         let dc = self.dim;
+        let valid_len = (pos + 1).min(cache.ids.len());
+        let valid_k = &cache.k[..valid_len * dc];
         let mut scores: Vec<f32> =
-            cache.k.chunks(dc).map(|k| k.iter().zip(&q).map(|(a, b)| a * b).sum::<f32>() * self.scale()).collect();
+            valid_k.chunks(dc).map(|k| k.iter().zip(&q).map(|(a, b)| a * b).sum::<f32>() * self.scale()).collect();
         softmax_in_place(&mut scores);
         let mut probs = logits.to_vec();
         softmax_in_place(&mut probs);
-        let g = 1.0 / (1.0 + (-self.gate.forward(h_last).to_vec()[0]).exp());
+        let g = 1.0 / (1.0 + (-self.gate.forward(h).to_vec()[0]).exp());
         for p in probs.iter_mut() {
             *p *= g;
         }
-        for (&id, a) in cache.ids.iter().zip(&scores) {
+        for (&id, a) in cache.ids[..valid_len].iter().zip(&scores) {
             probs[id] += (1.0 - g) * a;
         }
         probs.into_iter().map(|p| (p + EPS).ln()).collect()
@@ -114,6 +122,15 @@ impl Module for CopyHead {
 pub struct CopyCache {
     k: Vec<f32>,
     ids: Vec<usize>,
+}
+
+impl CopyCache {
+    pub fn truncate(&mut self, new_len: usize, dim: usize) {
+        if new_len < self.ids.len() {
+            self.ids.truncate(new_len);
+            self.k.truncate(new_len * dim);
+        }
+    }
 }
 
 fn softmax_in_place(xs: &mut [f32]) {

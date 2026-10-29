@@ -428,6 +428,7 @@ const SCENE_DOCS: usize = 2;
 /// («IW-9 Sui-Xiang (Before Operation)») находится в любом вопросе; без части в скобках
 /// («1-7 The Tyrant») или один код («0-1») — только в вопросе о сцене, иначе «Azure»
 /// или «Belonging» находились бы в вопросах совсем не про сцены.
+#[allow(clippy::type_complexity)]
 pub fn match_scenes(query: &str, titles: &[String]) -> Vec<String> {
     let short = |t: &str| t.split_once(" — ").map_or(t, |(_, r)| r).to_string();
     let base = |t: &str| {

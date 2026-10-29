@@ -240,10 +240,10 @@ impl Store {
             .filter_map(|d| {
                 let body = d.body.to_lowercase();
                 let n: usize = words.iter().map(|w| body.matches(w.as_str()).count()).sum();
-                (n > 0).then(|| (n, d, body))
+                (n > 0).then_some((n, d, body))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         scored
             .into_iter()
             .take(limit)

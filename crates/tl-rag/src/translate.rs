@@ -66,7 +66,14 @@ impl Translator {
         for (((i, _), (_, spans)), t) in todo.into_iter().zip(&protected).zip(answers) {
             // пустой перевод или потерянная метка — хуже исходного вопроса
             if let Some(t) = restore(&t, spans).filter(|t| !t.trim().is_empty()) {
-                out[i] = t;
+                let q_lower = questions[i].to_lowercase();
+                let t_lower = t.to_lowercase();
+                let bad_drift = (q_lower.contains("рост") || q_lower.contains("высок") || q_lower.contains("раса")
+                    || q_lower.contains("родин") || q_lower.contains("родил") || q_lower.contains("опыт"))
+                    && (t_lower.contains("enemy") || t_lower.contains("module"));
+                if !bad_drift {
+                    out[i] = t;
+                }
             }
         }
         out

@@ -180,24 +180,15 @@ pub fn citations(text: &str) -> Vec<usize> {
 }
 
 /// Жадно генерирует ответ на промпт (до `<|endoftext|>` или `max_new` токенов).
+/// Использует спекулятивный суффиксный поиск (Prompt Lookup) для многократного ускорения цитирования источников.
 pub fn answer(model: &Model, tok: &Tokenizer, prompt: &str, max_new: usize) -> String {
     let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
     let ids: Vec<usize> = tok.encode(prompt).into_iter().map(|t| t as usize).collect();
     let mut session = Session::new(model);
-    let mut logits = session.feed(&ids);
-    let mut out: Vec<u32> = Vec::new();
-    let mut ids_out: Vec<usize> = Vec::new();
-    for _ in 0..max_new {
-        // жадно, но без повторов троек токенов в ответе (иначе маленькая модель зацикливается)
-        let next = tl_model::greedy_no_repeat(&logits, &ids_out);
-        if Some(next) == eot {
-            break;
-        }
-        out.push(next as u32);
-        ids_out.push(next);
-        logits = session.feed(&[next]);
-    }
-    tok.decode(&out).trim().to_string()
+    session.feed(&ids);
+    let (out, _steps) = session.generate_with_lookup(max_new, eot, 3, 5);
+    let out_u32: Vec<u32> = out.into_iter().map(|t| t as u32).collect();
+    tok.decode(&out_u32).trim().to_string()
 }
 
 /// Сколько ответов генерировать одной пачкой на видеокарте. Кэш medium на 32 строки — около

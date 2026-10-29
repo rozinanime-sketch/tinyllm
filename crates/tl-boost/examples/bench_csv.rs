@@ -16,7 +16,10 @@ fn load(path: &str, with_score: bool) -> (Dataset, Vec<usize>) {
     for (k, line) in text.lines().enumerate() {
         let v: Vec<f32> = line
             .split(',')
-            .map(|s| s.parse().unwrap_or_else(|e| panic!("{path}:{}: {s:?}: {e}", k + 1)))
+            .map(|s| {
+                s.parse()
+                    .unwrap_or_else(|e| panic!("{path}:{}: {s:?}: {e}", k + 1))
+            })
             .collect();
         let feats = &v[2..v.len() - with_score as usize];
         d = feats.len();
@@ -31,18 +34,32 @@ fn load(path: &str, with_score: bool) -> (Dataset, Vec<usize>) {
         }
         *groups.last_mut().unwrap() += 1;
     }
-    (Dataset { x, d, y, groups: groups.clone() }, groups)
+    (
+        Dataset {
+            x,
+            d,
+            y,
+            groups: groups.clone(),
+        },
+        groups,
+    )
 }
 
 /// Каждая десятая группа — для выбора настроек, остальные — для обучения (выгрузка упорядочена
 /// по видам вопросов: хвост подряд был бы непохож на отложенную выборку).
 fn split_groups(d: &Dataset) -> (Dataset, Dataset) {
-    let empty = || Dataset { x: Vec::new(), d: d.d, y: Vec::new(), groups: Vec::new() };
+    let empty = || Dataset {
+        x: Vec::new(),
+        d: d.d,
+        y: Vec::new(),
+        groups: Vec::new(),
+    };
     let (mut a, mut b) = (empty(), empty());
     let mut start = 0;
     for (k, &len) in d.groups.iter().enumerate() {
         let part = if k % 10 == 9 { &mut b } else { &mut a };
-        part.x.extend_from_slice(&d.x[start * d.d..(start + len) * d.d]);
+        part.x
+            .extend_from_slice(&d.x[start * d.d..(start + len) * d.d]);
         part.y.extend_from_slice(&d.y[start..start + len]);
         part.groups.push(len);
         start += len;
@@ -106,7 +123,10 @@ fn tune(dir: &str) {
             p.depth, p.trees, p.learning_rate, p.subsample, p.colsample, p.min_child_hessian
         )
     };
-    for (name, obj) in [("rerank", Objective::LambdaRank), ("gate", Objective::Logistic)] {
+    for (name, obj) in [
+        ("rerank", Objective::LambdaRank),
+        ("gate", Objective::Logistic),
+    ] {
         let (all, _) = load(&format!("{dir}/{name}-train.csv"), false);
         let (te, _) = load(&format!("{dir}/{name}-test.csv"), true);
         let (tr, val) = split_groups(&all);
@@ -132,7 +152,10 @@ fn tune(dir: &str) {
                     (bk, bt) = (v, k);
                 }
             }
-            let p = Params { trees: bt, ..p.clone() };
+            let p = Params {
+                trees: bt,
+                ..p.clone()
+            };
             println!("  {name} {:<58} val {bk:.4}  ({secs:.1}s)", show(&p));
             if best.as_ref().is_none_or(|(k, _)| bk > *k) {
                 best = Some((bk, p));
@@ -146,7 +169,10 @@ fn tune(dir: &str) {
         match obj {
             Objective::LambdaRank => {
                 let (a, b) = rank_score(&m, &te);
-                println!("{name}: best {} -> held out top-1 {a:.1}%, top-3 {b:.1}%, train {secs:.1}s", show(&p));
+                println!(
+                    "{name}: best {} -> held out top-1 {a:.1}%, top-3 {b:.1}%, train {secs:.1}s",
+                    show(&p)
+                );
             }
             Objective::Logistic => {
                 let (a, b) = clf_score(&m, &te);
@@ -157,11 +183,18 @@ fn tune(dir: &str) {
 }
 
 fn main() {
-    let dir = std::env::args().nth(1).unwrap_or_else(|| "data/bench-boost".into());
+    let dir = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "data/bench-boost".into());
     if std::env::args().any(|a| a == "tune") {
         return tune(&dir);
     }
-    let params = Params { trees: 300, depth: 5, learning_rate: 0.1, ..Default::default() };
+    let params = Params {
+        trees: 300,
+        depth: 5,
+        learning_rate: 0.1,
+        ..Default::default()
+    };
 
     let (tr, _) = load(&format!("{dir}/rerank-train.csv"), false);
     let (te, groups) = load(&format!("{dir}/rerank-test.csv"), true);

@@ -8,7 +8,7 @@ const MIN_ELEMS_PER_THREAD: usize = 1 << 16;
 /// Вызывает `f(номер строки, строка)` для каждой строки длины `row` буфера `out`,
 /// раздавая блоки строк потокам. `cost` — примерная работа на строку (в элементах).
 pub(crate) fn par_rows(out: &mut [f32], row: usize, cost: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
-    let rows = if row == 0 { 0 } else { out.len() / row };
+    let rows = out.len().checked_div(row).unwrap_or(0);
     let threads = num_threads().min(rows).min((rows * cost / MIN_ELEMS_PER_THREAD).max(1));
     if threads <= 1 {
         for (r, chunk) in out.chunks_mut(row).enumerate() {

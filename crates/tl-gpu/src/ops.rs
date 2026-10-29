@@ -339,6 +339,7 @@ impl Batch<'_> {
     }
 
     /// RMSNorm строк x [rows, d]: y = x · inv · γ; inv [rows] — для обратного прохода.
+    #[allow(clippy::too_many_arguments)]
     pub fn rms_norm(&mut self, x: &Buffer, gamma: &Buffer, rows: usize, d: usize, eps: f32, y: &Buffer, inv: &Buffer) {
         check(x, rows * d, "rms_norm x");
         check(gamma, d, "rms_norm gamma");
@@ -410,6 +411,7 @@ impl Batch<'_> {
     }
 
     /// silu(a) · b: mode 0 — значение, 1 — градиент по a, 2 — по b (g нужен для 1 и 2).
+    #[allow(clippy::too_many_arguments)]
     pub fn silu_mul(&mut self, a: &Buffer, b: &Buffer, g: &Buffer, n: usize, mode: u32, out: &Buffer, acc: bool) {
         check(a, n, "silu_mul a");
         check(b, n, "silu_mul b");

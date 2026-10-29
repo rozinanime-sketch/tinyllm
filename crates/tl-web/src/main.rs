@@ -76,7 +76,14 @@ async fn main() {
     eprintln!("index: {} documents, {} chunks in {:.1}s", c.n_docs(), c.n_chunks(), t0.elapsed().as_secs_f32());
     let index = Arc::new(Mutex::new(index));
     let model = flag("--model").or_else(|| {
-        ["data/models/sft/best.tlm", "data/models/small/best.tlm"].iter().find(|p| Path::new(p).exists()).map(|p| p.to_string())
+        [
+            "data/models/molab/base-sft-best-q8.tlm",
+            "data/models/sft/best.tlm",
+            "data/models/small/best.tlm",
+        ]
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .map(|p| p.to_string())
     });
 
     let (events, _) = broadcast::channel(4096);

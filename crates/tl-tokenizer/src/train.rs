@@ -171,7 +171,7 @@ pub(crate) fn learn_merges(texts: &[&str], n_merges: usize, verbose: bool) -> Ve
             }
         }
 
-        if verbose && merges.len() % 500 == 0 {
+        if verbose && merges.len().is_multiple_of(500) {
             eprintln!("bpe: {} merges, last pair seen {count} times", merges.len());
         }
     }

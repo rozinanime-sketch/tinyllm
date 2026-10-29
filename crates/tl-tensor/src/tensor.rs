@@ -46,7 +46,7 @@ pub fn graph_memory(root: &Tensor) -> Vec<(&'static str, u64, usize)> {
         stack.extend(t.0.op.parents().into_iter().cloned());
     }
     let mut v: Vec<_> = by.into_iter().map(|(k, (b, n))| (k, b, n)).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|a| std::cmp::Reverse(a.1));
     v
 }
 

@@ -4,14 +4,14 @@
 
 | Крейт | Что делает | Статус |
 |---|---|---|
-| `tl-tensor` | тензоры и автоград | ✅ |
+| `tl-tensor` | тензоры, автоград, блочное INT8 квантование (Q8_0) и AVX2 SIMD векторизация | ✅ |
 | `tl-nn` | Linear, LayerNorm, RMSNorm, SwiGLU, RoPE, Embedding, AdamW | ✅ |
-| `tl-data` | сбор текстов в своё хранилище на файлах | ✅ (данные игры Arknights) |
-| `tl-tokenizer` | byte-level BPE-токенизатор | ✅ |
-| `tl-model` | мини-Llama (RMSNorm, RoPE, SwiGLU), веса в формате .tlm | ✅ |
-| `tl-train` | подготовка данных, обучение, генерация (temperature, top-k, top-p) | ✅ |
-| `tl-web`, `tl-web-ui` | веб-интерфейс: общий чат, обучение и логи, модели, данные | ✅ |
-| `tl-rag` | нарезка, свой индекс в памяти (BM25 + стеммер Porter2), переранжирование, ответы со ссылками | ✅ |
+| `tl-data` | сбор текстов в своё хранилище на файлах (документы, досье, псевдонимы) | ✅ (данные игры Arknights) |
+| `tl-tokenizer` | byte-level BPE-токенизатор (словарь 4k и 8k со спецтокенами и русским языком) | ✅ |
+| `tl-model` | мини-Llama (RMSNorm, RoPE, SwiGLU), CopyHead, спекулятивный Prompt Lookup Decoding, Q8_0 | ✅ |
+| `tl-train` | претрейнинг, SFT с цитированием, квантование (`tl-train quantize`), спекулятивная генерация | ✅ |
+| `tl-web`, `tl-web-ui` | веб-интерфейс (Axum + Leptos WASM): общий чат со стримингом, логи, авто-подбор токенизатора | ✅ |
+| `tl-rag` | BM25 + стеммер Porter2 + GBDT-реранкер + Lore Knowledge Graph (многошаговый RAG) | ✅ |
 
 ## Хранилище
 
@@ -71,13 +71,32 @@ cargo run --release -p tl-tokenizer -- encode data/models/arknights-4k.bpe "Kal'
 
 ## Модель
 
-| Конфиг | D | слоёв | голов | d_ff | контекст | параметров (V=4096) |
-|---|---|---|---|---|---|---|
-| `Config::debug` | 128 | 2 | 4 | 352 | 64 | ~0.93M |
-| `Config::small` | 256 | 4 | 4 | 704 | 256 | 4.26M |
+| Конфиг | D | слоёв | голов | d_ff | контекст | параметров (V=4096 / V=8192) | Размер FP32 | Размер Q8_0 |
+|---|---|---|---|---|---|---|---|---|
+| `Config::debug` | 128 | 2 | 4 | 352 | 64 | ~0.93M | 3.7 МБ | 1.1 МБ |
+| `Config::small` | 256 | 4 | 4 | 704 | 256 | ~4.26M / 5.3M | 21 МБ | 6.0 МБ |
+| `Config::base` | 768 | 12 | 12 | 2048 | 512 | ~88.5M / 91.2M | 348 МБ | **97.9 МБ** |
+| `Config::large` | 1280 | 24 | 16 | 3456 | 512 | ~486M (V=8192) | 1.9 ГБ | **540 МБ** |
+| `Config::xl` (1B) | 2048 | 20 | 16 | 5504 | 1024 | ~1.03B (V=8192) | 4.1 ГБ | **1.15 ГБ** |
 
 ```sh
 cargo run --release -p tl-model --example bench_step small 8 256   # скорость шага обучения
+```
+
+### Квантование INT8 (Q8_0)
+Собственная реализация блочного квантования (чистый Rust `std`): 32 значения `f32` сжимаются в масштаб `d: f32` + 32 байта `i8` (36 байт вместо 128 байт, сжатие в **3.56 раза**). Векторизовано через AVX2/FMA.
+
+```sh
+# квантование чекпоинта из FP32 в Q8_0 (348 МБ -> 98 МБ)
+cargo run --release -p tl-train -- quantize data/models/molab/base-sft-best.tlm data/models/molab/base-sft-best-q8.tlm
+```
+
+### Спекулятивное декодирование (Prompt Lookup Decoding)
+При цитировании источников генерация ускоряется в **~2 раза** без дополнительной модели-драфтера: совпадения n-грамм ищутся прямо в промпте (источниках), формируя спекулятивный драфт токенов, проверяемый за один прямой проход трансформера:
+
+```sh
+cargo run --release -p tl-train -- generate data/models/molab/base-sft-best-q8.tlm data/models/arknights-v3-8k.bpe \
+    --prompt "According to [1] Fang is" --speculative
 ```
 
 ## Обучение и генерация
@@ -97,13 +116,17 @@ cargo run --release -p tl-train -- generate data/models/debug/best.tlm data/mode
 
 Продолжить с сохранённых весов: `--init data/models/debug/last.tlm` (состояние AdamW начинается заново).
 
-## Вопросы по лору (RAG)
+## Вопросы по лору (RAG) и Граф сущностей (LoreGraph)
+
+В `tl-rag` встроен связный граф знаний лора ([`LoreGraph`](crates/tl-rag/src/graph.rs)):
+- Связывает отряды (Reserve Teams A1, A4, A6, Action 4...), фракции (Rhodes Island, Penguin Logistics, Karlan Trade, Rhine Lab, Glasgow...), лидеров, семьи (SilverAsh/Pramanix/Cliffheart, Nearl...) и соперников.
+- **Multi-Hop RAG**: автоматически расширяет сложные многошаговые запросы (например, «Кто командир отряда, где служит Кроос?» $\to$ Reserve Op Team A1 $\to$ Fang).
 
 ```sh
-cargo run --release -p tl-rag -- index                                   # нарезать документы на фрагменты (~36k)
-cargo run --release -p tl-rag -- search "Who is Theresa and what happened to Babel?"
-cargo run --release -p tl-rag -- ask "What is Amiya's race?" --dry-run   # только источники и промпт
-cargo run --release -p tl-rag -- ask "Какая раса у Amiya?"               # отвечает своя модель
+cargo run --release -p tl-rag -- index                                   # нарезать документы на фрагменты (~67k)
+cargo run --release -p tl-rag -- search "Who is the leader of Penguin Logistics?"
+cargo run --release -p tl-rag -- ask "Who is the leader of the squad Kroos belongs to?"  # Multi-Hop RAG
+cargo run --release -p tl-rag -- ask "Кто командир отряда, где служит Кроос?" --model data/models/molab/base-sft-best-q8.tlm
 cargo run --release -p tl-rag -- ask "Кто такая Тереза?" --backend openai  # внешняя LLM
 ```
 

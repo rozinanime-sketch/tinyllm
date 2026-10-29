@@ -26,7 +26,7 @@ pub fn profile_report() -> String {
     };
     let total: Duration = stats.values().map(|v| v.0).sum();
     let mut rows: Vec<_> = stats.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
     let mut out = format!("backward total {:.1} ms\n", total.as_secs_f64() * 1e3);
     for (name, (d, n)) in rows {
         out += &format!(

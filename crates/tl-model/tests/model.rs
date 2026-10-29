@@ -179,6 +179,42 @@ fn roundtrip(cfg: Config, file: &str) {
 }
 
 #[test]
+fn save_and_load_quantized_roundtrip() {
+    let cfg = tiny();
+    let model = Model::new(cfg, &mut Rng::new(42));
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("roundtrip-q8.tlm");
+    model.save_quantized(&path).unwrap();
+
+    let loaded = Model::load(&path).unwrap();
+    assert_eq!(loaded.cfg, model.cfg);
+    assert_eq!(Model::read_config(&path).unwrap(), model.cfg);
+
+    let ids = [1, 2, 3, 4];
+    let orig = model.forward(&ids, 1).to_vec();
+    let q8 = loaded.forward(&ids, 1).to_vec();
+    for (a, b) in orig.iter().zip(q8.iter()) {
+        assert!((a - b).abs() < 0.15, "expected ~{a}, got {b}");
+    }
+}
+
+#[test]
+fn config_large_and_xl_sizes() {
+    let large = Config::large(8192);
+    let xl = Config::xl(8192);
+
+    large.validate();
+    xl.validate();
+
+    let large_params = large.num_params();
+    let xl_params = xl.num_params();
+
+    // large: ~486M
+    assert!(large_params > 450_000_000 && large_params < 550_000_000, "large params: {large_params}");
+    // xl: ~1.03B
+    assert!(xl_params > 950_000_000 && xl_params < 1_100_000_000, "xl params: {xl_params}");
+}
+
+#[test]
 fn kv_cache_matches_full_forward() {
     check_cache(tiny());
     check_cache(with_copy());

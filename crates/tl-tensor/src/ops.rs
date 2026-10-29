@@ -689,7 +689,7 @@ impl Tensor {
     pub fn rope(&self, cos: &Tensor, sin: &Tensor) -> Tensor {
         let d = *self.shape().last().expect("rope needs [.., D]");
         let cn = cos.numel();
-        assert!(d % 2 == 0 && cos.shape() == sin.shape() && self.numel() % cn == 0 && cn % d == 0, "rope: bad shapes");
+        assert!(d.is_multiple_of(2) && cos.shape() == sin.shape() && self.numel().is_multiple_of(cn) && cn.is_multiple_of(d), "rope: bad shapes");
         if crate::gpu::any(&[self, cos, sin]) {
             return crate::gpu::rope(self, cos, sin);
         }

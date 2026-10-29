@@ -507,6 +507,7 @@ struct Columns<'a> {
 /// (g, h) по корзинам. Гистограмму строим только меньшему ребёнку, у большего она — родитель
 /// минус меньший. Значение листа сразу прибавляется к `pred` его строк.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 fn grow(
     c: &Columns,
     g: &[f32],

@@ -243,7 +243,7 @@ pub(crate) fn scale_in_place(g: &Rc<Buffer>, s: f32) {
 }
 
 pub(crate) fn sum_squares(g: &Rc<Buffer>) -> f32 {
-    sum_squares_all(&[g.clone()])
+    sum_squares_all(std::slice::from_ref(g))
 }
 
 /// Σ квадратов всех буферов одной синхронизацией: каждая сумма — в свою ячейку,

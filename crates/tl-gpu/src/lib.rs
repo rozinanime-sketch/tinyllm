@@ -80,8 +80,8 @@ struct CuDev {
 }
 
 enum Dev {
-    Vk(VkDev),
-    Cu(CuDev),
+    Vk(Box<VkDev>),
+    Cu(Box<CuDev>),
 }
 
 /// Всё, что нужно буферам и ядрам для освобождения ресурсов; уничтожается последним.
@@ -711,7 +711,7 @@ impl Gpu {
                 events.push(e);
             }
             let ctx = Rc::new(Ctx {
-                dev: Dev::Cu(CuDev { api, dev, stream, module, events, total_mem: total as u64 }),
+                dev: Dev::Cu(Box::new(CuDev { api, dev, stream, module, events, total_mem: total as u64 })),
                 pool: RefCell::new(HashMap::new()),
                 allocations: Cell::new(0),
                 allocated: Cell::new(0),
@@ -895,7 +895,7 @@ impl Gpu {
             };
 
             let ctx = Rc::new(Ctx {
-                dev: Dev::Vk(VkDev {
+                dev: Dev::Vk(Box::new(VkDev {
                     instance,
                     device,
                     queue,
@@ -906,7 +906,7 @@ impl Gpu {
                     desc_pool,
                     queries,
                     timestamp_ns: p.limits.timestamp_period() as f64,
-                }),
+                })),
                 pool: RefCell::new(HashMap::new()),
                 allocations: Cell::new(0),
                 allocated: Cell::new(0),

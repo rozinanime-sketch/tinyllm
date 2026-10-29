@@ -19,6 +19,7 @@ use crate::{Config, Model};
 
 const MAGIC: &[u8; 4] = b"TLLM";
 const VERSION: u32 = 1;
+const VERSION_Q8: u32 = 2;
 
 #[derive(Debug)]
 pub enum CheckpointError {
@@ -110,17 +111,18 @@ fn read_string(r: &mut impl Read, max: usize) -> Result<String, CheckpointError>
     String::from_utf8(buf).map_err(|_| bad("string is not UTF-8"))
 }
 
-fn read_header(r: &mut impl Read) -> Result<Config, CheckpointError> {
+fn read_header(r: &mut impl Read) -> Result<(Config, u32), CheckpointError> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC {
         return Err(bad("not a tinyllm checkpoint"));
     }
     let version = read_u32(r)?;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_Q8 {
         return Err(bad(format!("unsupported version {version}")));
     }
-    Config::from_header(&read_string(r, 1 << 16)?)
+    let cfg = Config::from_header(&read_string(r, 1 << 16)?)?;
+    Ok((cfg, version))
 }
 
 impl Model {
@@ -149,14 +151,60 @@ impl Model {
         Ok(())
     }
 
+    /// Сохраняет модель в квантованном формате Q8_0 (сжатие весов ~3.5x).
+    pub fn save_quantized(&self, path: impl AsRef<Path>) -> Result<(), CheckpointError> {
+        let mut w = BufWriter::new(File::create(path)?);
+        w.write_all(MAGIC)?;
+        write_u32(&mut w, VERSION_Q8)?;
+        let mut header = self.cfg.to_header();
+        header.push_str("quant=q8_0\n");
+        write_u32(&mut w, header.len() as u32)?;
+        w.write_all(header.as_bytes())?;
+
+        let params = self.named_parameters();
+        write_u32(&mut w, params.len() as u32)?;
+        for (name, t) in &params {
+            write_u32(&mut w, name.len() as u32)?;
+            w.write_all(name.as_bytes())?;
+            write_u32(&mut w, t.ndim() as u32)?;
+            for &d in t.shape() {
+                write_u32(&mut w, d as u32)?;
+            }
+            let data = t.data();
+            if data.len() >= tl_tensor::Q8_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q8_BLOCK_SIZE) {
+                // тип 1: Q8_0
+                write_u32(&mut w, 1)?;
+                let num_blocks = data.len() / tl_tensor::Q8_BLOCK_SIZE;
+                let mut blocks = vec![tl_tensor::BlockQ8::default(); num_blocks];
+                tl_tensor::quantize_q8(&data, &mut blocks);
+                let mut qs_u8 = [0u8; tl_tensor::Q8_BLOCK_SIZE];
+                for b in &blocks {
+                    w.write_all(&b.d.to_le_bytes())?;
+                    for (slot, &val) in qs_u8.iter_mut().zip(b.qs.iter()) {
+                        *slot = val as u8;
+                    }
+                    w.write_all(&qs_u8)?;
+                }
+            } else {
+                // тип 0: FP32
+                write_u32(&mut w, 0)?;
+                for v in data.iter() {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+            }
+        }
+        w.flush()?;
+        Ok(())
+    }
+
     /// Только конфиг из заголовка, без загрузки весов (для списков моделей).
     pub fn read_config(path: impl AsRef<Path>) -> Result<Config, CheckpointError> {
-        read_header(&mut BufReader::new(File::open(path)?))
+        read_header(&mut BufReader::new(File::open(path)?)).map(|(cfg, _)| cfg)
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Model, CheckpointError> {
         let mut r = BufReader::new(File::open(path)?);
-        let cfg = read_header(&mut r)?;
+        let (cfg, version) = read_header(&mut r)?;
 
         // создаём модель нужной формы, затем заменяем веса загруженными
         let model = Model::new(cfg, &mut Rng::new(0));
@@ -175,9 +223,34 @@ impl Model {
             if shape != t.shape() {
                 return Err(bad(format!("'{name}': shape {shape:?}, expected {:?}", t.shape())));
             }
-            let mut bytes = vec![0u8; t.numel() * 4];
-            r.read_exact(&mut bytes)?;
-            t.set_data(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+            if version == VERSION_Q8 {
+                let dtype = read_u32(&mut r)?;
+                if dtype == 1 {
+                    let num_blocks = t.numel() / tl_tensor::Q8_BLOCK_SIZE;
+                    let mut blocks = vec![tl_tensor::BlockQ8::default(); num_blocks];
+                    let mut b_buf = [0u8; 4 + tl_tensor::Q8_BLOCK_SIZE];
+                    for b in &mut blocks {
+                        r.read_exact(&mut b_buf)?;
+                        b.d = f32::from_le_bytes([b_buf[0], b_buf[1], b_buf[2], b_buf[3]]);
+                        for j in 0..tl_tensor::Q8_BLOCK_SIZE {
+                            b.qs[j] = b_buf[4 + j] as i8;
+                        }
+                    }
+                    let mut floats = vec![0.0f32; t.numel()];
+                    tl_tensor::dequantize_q8(&blocks, &mut floats);
+                    t.set_data(floats);
+                } else if dtype == 0 {
+                    let mut bytes = vec![0u8; t.numel() * 4];
+                    r.read_exact(&mut bytes)?;
+                    t.set_data(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect());
+                } else {
+                    return Err(bad(format!("unknown dtype {dtype} for tensor '{name}'")));
+                }
+            } else {
+                let mut bytes = vec![0u8; t.numel() * 4];
+                r.read_exact(&mut bytes)?;
+                t.set_data(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect());
+            }
         }
         Ok(model)
     }

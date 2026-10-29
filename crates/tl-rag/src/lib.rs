@@ -7,6 +7,7 @@
 
 pub mod chunk;
 pub mod gate;
+pub mod graph;
 pub mod index;
 pub mod llm;
 pub mod leaks;
@@ -19,6 +20,7 @@ pub mod text;
 pub mod translate;
 
 pub use chunk::{chunk_document, ChunkConfig};
+pub use graph::{LoreGraph, Relation, CANONICAL_GRAPH};
 pub use index::{Hit, Index};
 pub use llm::{Generator, OpenAiCompatible};
 pub use names::Names;
@@ -129,10 +131,16 @@ pub fn expand_query(question: &str) -> String {
         extra.push("profile");
     }
     extra.dedup();
-    if extra.is_empty() {
+    let base = if extra.is_empty() {
         question.to_string()
     } else {
         format!("{question} {}", extra.join(" "))
+    };
+
+    if let Some(multihop) = CANONICAL_GRAPH.expand_query_multihop(&base) {
+        multihop
+    } else {
+        base
     }
 }
 
@@ -181,6 +189,11 @@ mod tests {
         assert_eq!(expand_query("What is Amiya's race?"), "What is Amiya's race?");
         assert_eq!(expand_query("How tall is Hoshiguma?"), "How tall is Hoshiguma? height");
         assert_eq!(expand_query("Where was Saria born?"), "Where was Saria born? birth");
+
+        // Multi-hop Graph Expansion
+        let expanded = expand_query("Who is the leader of the squad Kroos belongs to?");
+        assert!(expanded.contains("Fang"));
+        assert!(expanded.contains("Reserve Op Team A1"));
     }
 
     #[test]

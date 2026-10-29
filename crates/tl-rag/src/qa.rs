@@ -155,6 +155,20 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
             }
         }
     }
+    // вопрос о цитате (who_said): строка с цитатой обязательно остаётся в источнике
+    if let Some(q_text) = crate::rerank::quoted(query) {
+        let q_words: HashSet<String> = words(q_text).collect();
+        if !q_words.is_empty() {
+            if let Some(pos) = lines.iter().position(|l| {
+                let lw: HashSet<String> = words(l).collect();
+                let overlap = q_words.intersection(&lw).count();
+                overlap >= 3 || (overlap > 0 && overlap * 2 >= q_words.len())
+            }) {
+                keep[pos] = true;
+                budget = budget.saturating_sub(lines[pos].split_whitespace().count());
+            }
+        }
+    }
     for &i in &order {
         let w = lines[i].split_whitespace().count();
         if !keep[i] && w <= budget {
@@ -340,18 +354,19 @@ fn is_dialogue(line: &str) -> bool {
 /// В ответе `{n}` — имя, `{v}` — значение, `{i}` — номер источника.
 /// Имя в ответе стоит после пробела, как и в вопросе: в начале строки BPE разбил бы его
 /// на другие токены (`12F` -> "1"… вместо " 1"…), и его нельзя было бы просто скопировать.
+#[allow(clippy::type_complexity)]
 const FIELD_TEMPLATES: &[(&str, &[&str], &[&str], &str, &str)] = &[
     (
         "Race",
-        &["What is {n}'s race?", "What race is {n}?", "Which race does {n} belong to?", "What kind of people is {n} from?", "{n} is of which race?"],
-        &["Какая раса у {n}?", "К какой расе относится {n}?", "{n} — какой расы?", "Какой расы {n}?", "Кто {n} по происхождению?"],
+        &["What is {n}'s race?", "What race is {n}?", "What is the race of {n}?", "Which race does {n} belong to?", "What kind of people is {n} from?", "{n} is of which race?"],
+        &["Какая раса у {n}?", "К какой расе относится {n}?", "{n} — какой расы?", "Какой расы {n}?", "Кто {n} по происхождению?", "Кто по расе {n}?"],
         "The race of {n} is {v} [{i}].",
         "Раса {n}: {v} [{i}].",
     ),
     (
         "Place of Birth",
-        &["Where was {n} born?", "What is {n}'s place of birth?", "Where is {n} from?", "What is {n}'s homeland?", "Which country is {n} originally from?"],
-        &["Где родина {n}?", "Какое место рождения у {n}?", "Откуда родом {n}?", "Где появился на свет {n}?", "Какая страна — родина {n}?"],
+        &["Where was {n} born?", "What is {n}'s place of birth?", "Where is {n} from?", "Where does {n} come from?", "What is {n}'s homeland?", "Which country is {n} originally from?"],
+        &["Где родина {n}?", "Какое место рождения у {n}?", "Откуда родом {n}?", "Откуда {n} родом?", "Где появился на свет {n}?", "Какая страна — родина {n}?"],
         "The place of birth of {n} is {v} [{i}].",
         "Место рождения {n}: {v} [{i}].",
     ),
@@ -364,15 +379,15 @@ const FIELD_TEMPLATES: &[(&str, &[&str], &[&str], &str, &str)] = &[
     ),
     (
         "Height",
-        &["How tall is {n}?", "What is {n}'s height?", "How many centimeters tall is {n}?", "What height does {n} stand at?"],
-        &["Какой рост у {n}?", "Сколько ростом {n}?", "Каков рост {n}?", "Какой высоты {n}?", "Сколько сантиметров рост у {n}?"],
+        &["How tall is {n}?", "What is {n}'s height?", "What is the height of {n}?", "How many centimeters tall is {n}?", "What height does {n} stand at?"],
+        &["Какой рост у {n}?", "Сколько ростом {n}?", "Каков рост {n}?", "Насколько высок(а) {n}?", "Какого роста {n}?", "Какой высоты {n}?", "Сколько сантиметров рост у {n}?"],
         "The height of {n} is {v} [{i}].",
         "Рост {n}: {v} [{i}].",
     ),
     (
         "Combat Experience",
         &["How much combat experience does {n} have?", "How long has {n} been fighting?", "How many years of combat experience does {n} have?", "How experienced in battle is {n}?"],
-        &["Какой боевой опыт у {n}?", "Сколько лет боевого опыта у {n}?", "Сколько лет {n} сражается?", "Как долго {n} воюет?", "Насколько опытен в бою {n}?"],
+        &["Какой боевой опыт у {n}?", "Сколько лет боевого опыта у {n}?", "Сколько у {n} опыта в бою?", "Сколько лет {n} сражается?", "Как долго {n} воюет?", "Насколько опытен в бою {n}?"],
         "The combat experience of {n} is {v} [{i}].",
         "Боевой опыт {n}: {v} [{i}].",
     ),
@@ -391,8 +406,8 @@ const WHO_IS_EN: &[&str] = &["Who is {n}?", "Who is the operator {n}?", "Tell me
 const WHO_IS_RU: &[&str] = &["Кто {такой} {n}?", "Кто {такой} оператор {n}?", "Расскажи про {n}."];
 const SUMMARY_EN: &[&str] = &["What happens in {s}?", "What is {s} about?", "Summarize {s}."];
 const SUMMARY_RU: &[&str] = &["Что происходит в {s}?", "О чём сцена {s}?", "Кратко перескажи {s}."];
-const WHO_EN: &[&str] = &["Who says \"{q}\"?", "Who said: \"{q}\"", "In {s}, who says \"{q}\"?"];
-const WHO_RU: &[&str] = &["Кто говорит «{q}»?", "Чья это реплика: «{q}»?", "Кто в сцене {s} говорит «{q}»?"];
+const WHO_EN: &[&str] = &["Who says \"{q}\"?", "Who said: \"{q}\"", "Which character said: \"{q}\"?", "In {s}, who says \"{q}\"?"];
+const WHO_RU: &[&str] = &["Кто говорит «{q}»?", "Чья это реплика: «{q}»?", "Чьи это слова: «{q}»?", "Кто сказал: «{q}»?", "Кто в сцене {s} говорит «{q}»?"];
 
 fn fill(t: &str, pairs: &[(&str, &str)]) -> String {
     pairs.iter().fold(t.to_string(), |acc, (k, v)| acc.replace(k, v))
@@ -495,6 +510,7 @@ pub fn generate(docs: &[Doc], cfg: &QaConfig, rng: &mut Rng) -> Vec<QaExample> {
 /// Как [`generate`], но каждый черновик сначала предлагается `retrieve`: если он вернёт
 /// `Some`, пример собран им (например, из настоящего поиска, см. [`assemble_retrieved`];
 /// `Some(None)` — выбросить), иначе — из случайных отвлекающих источников.
+#[allow(clippy::type_complexity)]
 pub fn generate_mixed(
     docs: &[Doc],
     cfg: &QaConfig,

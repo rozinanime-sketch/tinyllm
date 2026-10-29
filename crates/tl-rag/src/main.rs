@@ -98,11 +98,11 @@ fn dump_dataset(dir: &str, name: &str, d: &tl_boost::Dataset, model: Option<&tl_
             group.extend(std::iter::repeat_n(g, len));
         }
     }
-    for i in 0..d.n() {
+    for (i, &g) in group.iter().enumerate().take(d.n()) {
         let row = d.row(i);
         let feats: Vec<String> = row.iter().map(|x| x.to_string()).collect();
         let score = model.map(|m| format!(",{}", m.predict(row))).unwrap_or_default();
-        writeln!(out, "{},{},{}{score}", group[i], d.y[i], feats.join(","))?;
+        writeln!(out, "{g},{},{}{score}", d.y[i], feats.join(","))?;
     }
     out.flush()?;
     Ok(())

@@ -2,3 +2,7 @@
 /data
 /crates/tl-web-ui/dist
 /crates/tl-web-ui/target
+/repomix-output.xml
+__pycache__/
+*.pyc
+data/kaggle-data-ready/

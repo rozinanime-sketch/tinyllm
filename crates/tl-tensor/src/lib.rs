@@ -14,12 +14,14 @@ mod ops;
 pub use ops::IGNORE;
 mod par;
 mod profile;
+pub mod quant;
 mod rng;
 mod shape;
 mod tensor;
 
 pub use gemm::{gemm, num_threads};
 pub use profile::profile_report;
+pub use quant::{dequantize_q8, quantize_q8, vec_dot_q8, BlockQ8, QuantizedMatrixQ8, Q8_BLOCK_SIZE};
 pub use rng::Rng;
 pub use shape::{broadcast_shape, numel};
 pub use tensor::{graph_memory, no_grad, Tensor};

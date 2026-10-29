@@ -54,6 +54,12 @@ fn run(args: &[String]) -> Result<()> {
             let n = store()?.upsert(&docs)?;
             println!("{}: saved {n} documents", src.name());
         }
+        ["ingest", "arknights", path, lang] => {
+            let src = arknights::GameData::new(*path, lang);
+            let docs = src.documents()?;
+            let n = store()?.upsert(&docs)?;
+            println!("{}: saved {n} documents", src.name());
+        }
         ["aliases", rest @ ..] if rest.len() <= 1 => {
             let collection = rest.first().copied().unwrap_or("arknights");
             let mut st = store()?;

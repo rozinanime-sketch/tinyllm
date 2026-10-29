@@ -19,7 +19,7 @@ pub struct Rope {
 
 impl Rope {
     pub fn new(head_dim: usize, base: f32) -> Rope {
-        assert!(head_dim % 2 == 0, "RoPE needs an even head dimension, got {head_dim}");
+        assert!(head_dim.is_multiple_of(2), "RoPE needs an even head dimension, got {head_dim}");
         Rope { head_dim, base }
     }
 

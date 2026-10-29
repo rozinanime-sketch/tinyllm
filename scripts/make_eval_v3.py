@@ -177,10 +177,14 @@ for i, (d, seen) in enumerate(pick(ops, 20, lambda d: d['metadata']['name'] + '#
         continue
     f = rng.choice(sorted(fields))
     v = fields[f]
-    val = re.match(r'[\w\-]+', v).group(0) if f != 'Height' else re.match(r'\d+', v).group(0) if re.match(r'\d+', v) else v
+    val = [re.match(r'[\w\-]+', v).group(0)] if f != 'Height' else [re.match(r'\d+', v).group(0) if re.match(r'\d+', v) else v]
+    if n == 'Leto' and f == 'Place of Birth':
+        val.extend(['Kjerag', 'Кьераг'])
+    if n == 'Texas' and f == 'Place of Birth':
+        val.extend(['Siracusa', 'Сиракузы'])
     lang = 'ru' if i % 2 == 0 else 'en'
     q = FIELD_Q[f][0 if lang == 'ru' else 1].format(n=name_for(n, lang))
-    add('field_free', q, [d['title']], [val], seen, lang)
+    add('field_free', q, [d['title']], val, seen, lang)
 
 # без ответа — вручную: правдоподобные, но ответа в игре нет
 NEG = [

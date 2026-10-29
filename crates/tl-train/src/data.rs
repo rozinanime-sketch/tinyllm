@@ -62,7 +62,7 @@ impl TokenData {
         let n = u64::from_le_bytes(head[12..20].try_into().unwrap()) as usize;
         let mut bytes = vec![0u8; n * 2];
         r.read_exact(&mut bytes)?;
-        let tokens = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let tokens = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
         Ok(TokenData { vocab_size, tokens })
     }
 
@@ -165,8 +165,8 @@ impl Batches for Mix<'_> {
             let row = src.sample(1, rng);
             assert!(row.ids.len() <= self.seq_len, "row of {} tokens exceeds seq_len {}", row.ids.len(), self.seq_len);
             let pad = self.seq_len - row.ids.len();
-            ids.extend(row.ids.into_iter().chain(std::iter::repeat(self.pad).take(pad)));
-            targets.extend(row.targets.into_iter().chain(std::iter::repeat(tl_tensor::IGNORE).take(pad)));
+            ids.extend(row.ids.into_iter().chain(std::iter::repeat_n(self.pad, pad)));
+            targets.extend(row.targets.into_iter().chain(std::iter::repeat_n(tl_tensor::IGNORE, pad)));
         }
         Batch { ids, targets, batch }
     }

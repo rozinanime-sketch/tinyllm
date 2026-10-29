@@ -22,6 +22,28 @@ pub struct OwnModel {
 }
 
 impl OwnModel {
+    /// Загружает модель и автоматически подбирает совместимый токенизатор по размеру словаря.
+    pub fn load_auto(model_path: &str) -> Result<OwnModel> {
+        let model = Model::load(model_path)?;
+        let tok_path = if model.cfg.vocab_size == 8192 && std::path::Path::new("data/models/arknights-v3-8k.bpe").exists() {
+            "data/models/arknights-v3-8k.bpe"
+        } else if std::path::Path::new("data/models/arknights-ru-4k.bpe").exists() {
+            "data/models/arknights-ru-4k.bpe"
+        } else {
+            "data/models/tokenizer.bpe"
+        };
+        let tok = Tokenizer::load(tok_path)?;
+        if model.cfg.vocab_size != tok.vocab_size() {
+            return Err(format!(
+                "model {model_path} has vocab {} but tokenizer {tok_path} has {}",
+                model.cfg.vocab_size,
+                tok.vocab_size()
+            )
+            .into());
+        }
+        Ok(OwnModel::new(model, tok))
+    }
+
     pub fn load(model_path: &str, tokenizer_path: &str) -> Result<OwnModel> {
         let model = Model::load(model_path)?;
         let tok = Tokenizer::load(tokenizer_path)?;
