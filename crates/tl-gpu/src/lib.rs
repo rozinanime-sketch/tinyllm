@@ -18,7 +18,7 @@
 //!   и ждётся. Между запусками ставится барьер: следующее ядро видит результат предыдущего.
 //!
 //! Бэкенд — Vulkan (шейдеры `shaders/*.comp`, SPIR-V от glslc) или CUDA (`cuda/kernels.cu`,
-//! PTX от nvcc): там, где Vulkan в контейнере недоступен (Kaggle, Colab). Выбор —
+//! fatbin от nvcc): там, где Vulkan в контейнере недоступен (Kaggle, Colab). Выбор —
 //! `TL_GPU_BACKEND=vulkan|cuda`, по умолчанию Vulkan, а если его нет — CUDA.
 
 mod cuda;
@@ -670,10 +670,10 @@ impl Gpu {
         }
     }
 
-    /// Первая видеокарта NVIDIA через драйвер CUDA; ядра — PTX из cuda/kernels.cu.
+    /// Первая видеокарта NVIDIA через драйвер CUDA; ядра — fatbin из cuda/kernels.cu.
     pub fn new_cuda() -> Result<Gpu, String> {
-        const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
-        if PTX.is_empty() {
+        const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.fatbin"));
+        if FATBIN.is_empty() {
             return Err("built without nvcc: no CUDA kernels".into());
         }
         let api = cuda::Api::load().ok_or("no CUDA driver (libcuda.so)")?;
@@ -699,8 +699,7 @@ impl Gpu {
             let mut ctx = null_mut();
             a.check((a.cuDevicePrimaryCtxRetain)(&mut ctx, dev), "cuDevicePrimaryCtxRetain")?;
             a.check((a.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent")?;
-            let ptx = std::ffi::CString::new(PTX).map_err(|e| e.to_string())?;
-            let module = a.load_ptx(&ptx)?;
+            let module = a.load_module(FATBIN)?;
             let mut stream = null_mut();
             a.check((a.cuStreamCreate)(&mut stream, 0), "cuStreamCreate")?;
             let profile = std::env::var("TL_GPU_PROFILE").is_ok_and(|v| v != "0");

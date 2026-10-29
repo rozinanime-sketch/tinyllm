@@ -1,7 +1,7 @@
 //! Компилирует шейдеры из `shaders/*.comp` в SPIR-V системным `glslc` (пакет shaderc),
-//! а ядра CUDA (`cuda/kernels.cu`) — в PTX `nvcc`, если он есть (иначе бэкенда CUDA нет).
-//! В готовую программу попадают только байты SPIR-V и текст PTX; сами компиляторы при работе
-//! не нужны (PTX под конкретную видеокарту доводит драйвер).
+//! а ядра CUDA (`cuda/kernels.cu`) — `nvcc` в fatbin, если он есть (иначе бэкенда CUDA нет).
+//! В готовую программу попадают только байты SPIR-V и fatbin; сами компиляторы при работе
+//! не нужны.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,19 +38,34 @@ fn nvcc() -> Option<PathBuf> {
     ["nvcc", "/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"].iter().map(PathBuf::from).find(|p| found(p))
 }
 
-/// PTX для compute_75 (Turing: GTX 1650, T4) и новее — драйвер доводит его под свою видеокарту.
-/// Не ниже: умножению нужны тензорные ядра (WMMA, sm_70+), а CUDA 13 и не умеет старше Turing.
+/// Машинный код под эти поколения (`TL_CUDA_ARCHS`, через запятую): 75 — Turing (GTX 1650, T4),
+/// 120 — Blackwell (RTX Pro 6000). Его драйвер берёт как есть, без компиляции: PTX от `nvcc`
+/// новее драйвера тот не принимает («Unsupported .version»). Те, что этот `nvcc` не знает, пропускаются.
+const CUDA_ARCHS: &str = "75,120";
+
+/// fatbin: машинный код под [`CUDA_ARCHS`] и PTX compute_75 для остальных карт (его доводит
+/// драйвер). Не ниже 75: умножению нужны тензорные ядра (WMMA, sm_70+), а CUDA 13 и не умеет
+/// старше Turing.
 fn compile_cuda(out: &Path) {
     println!("cargo:rerun-if-changed=cuda");
     println!("cargo:rerun-if-env-changed=NVCC");
-    let ptx = out.join("kernels.ptx");
+    println!("cargo:rerun-if-env-changed=TL_CUDA_ARCHS");
+    let fatbin = out.join("kernels.fatbin");
     let Some(nvcc) = nvcc() else {
-        std::fs::write(&ptx, "").unwrap();
+        std::fs::write(&fatbin, "").unwrap();
         return;
     };
+    let known = Command::new(&nvcc).arg("--list-gpu-code").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let archs = std::env::var("TL_CUDA_ARCHS").unwrap_or_else(|_| CUDA_ARCHS.to_string());
+    let mut args: Vec<String> = vec!["-fatbin".into(), "-O3".into()];
+    for a in archs.split(',').map(str::trim).filter(|a| known.split_whitespace().any(|k| k == format!("sm_{a}"))) {
+        args.push(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+    }
+    args.push("-gencode=arch=compute_75,code=compute_75".into());
     let status = Command::new(&nvcc)
-        .args(["-ptx", "-O3", "-arch=compute_75", "-o"])
-        .arg(&ptx)
+        .args(&args)
+        .arg("-o")
+        .arg(&fatbin)
         .arg("cuda/kernels.cu")
         .status()
         .unwrap_or_else(|e| panic!("{}: {e}", nvcc.display()));

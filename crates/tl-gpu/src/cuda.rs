@@ -2,8 +2,8 @@
 //! с Vulkan: там, где Vulkan в контейнере недоступен (Kaggle, Colab), CUDA есть всегда.
 //!
 //! Библиотека загружается при запуске (`dlopen`), а не при сборке: без драйвера NVIDIA
-//! программа по-прежнему собирается и работает на Vulkan. Ядра — PTX, собранный `nvcc` при
-//! сборке (build.rs); драйвер компилирует его под конкретную видеокарту при загрузке.
+//! программа по-прежнему собирается и работает на Vulkan. Ядра — fatbin, собранный `nvcc` при
+//! сборке (build.rs): машинный код под известные поколения карт и PTX для остальных.
 
 #![allow(non_snake_case, non_camel_case_types)]
 
@@ -119,13 +119,13 @@ impl Api {
         self.check(r, what).unwrap_or_else(|e| panic!("{e}"));
     }
 
-    /// Загружает модуль из PTX (строка с нулём в конце); ошибка — с журналом компилятора драйвера.
-    pub fn load_ptx(&self, ptx: &CStr) -> Result<CUmodule, String> {
+    /// Загружает модуль из fatbin; ошибка — с журналом компилятора драйвера (если дошло до PTX).
+    pub fn load_module(&self, fatbin: &[u8]) -> Result<CUmodule, String> {
         let mut log = vec![0u8; 8192];
         let mut opts = [JIT_ERROR_LOG_BUFFER, JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
         let mut vals = [log.as_mut_ptr() as *mut c_void, log.len() as *mut c_void];
         let mut m = std::ptr::null_mut();
-        let r = unsafe { (self.cuModuleLoadDataEx)(&mut m, ptx.as_ptr() as *const c_void, 2, opts.as_mut_ptr(), vals.as_mut_ptr()) };
+        let r = unsafe { (self.cuModuleLoadDataEx)(&mut m, fatbin.as_ptr() as *const c_void, 2, opts.as_mut_ptr(), vals.as_mut_ptr()) };
         if r != SUCCESS {
             let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
             return Err(format!("cuModuleLoadDataEx: {}\n{}", self.error(r), String::from_utf8_lossy(&log[..end])));
