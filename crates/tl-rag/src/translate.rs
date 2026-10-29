@@ -11,6 +11,10 @@ use crate::Result;
 /// Где лежит переводчик по умолчанию.
 pub const DEFAULT_PATH: &str = "data/models/translate.tlm";
 
+/// Его словарь: свой, не словарь отвечающей модели (у той может быть другой, например v3-8k).
+/// Меняется через `TL_TRANSLATOR_TOKENIZER`.
+pub const DEFAULT_TOKENIZER: &str = "data/models/arknights-ru-4k.bpe";
+
 /// Самый длинный перевод в токенах: вопросы короткие.
 const MAX_TOKENS: usize = 80;
 
@@ -29,14 +33,20 @@ impl Translator {
         Ok(Translator { model, tok })
     }
 
+    /// Словарь переводчика: `TL_TRANSLATOR_TOKENIZER`, иначе [`DEFAULT_TOKENIZER`].
+    pub fn tokenizer_path() -> String {
+        std::env::var("TL_TRANSLATOR_TOKENIZER").unwrap_or_else(|_| DEFAULT_TOKENIZER.to_string())
+    }
+
     /// Переводчик по умолчанию: из `TL_TRANSLATOR` (`off` — без него), иначе [`DEFAULT_PATH`],
-    /// если файл есть. Ошибка загрузки печатается, и система работает без перевода.
-    pub fn load_default(tokenizer_path: &str) -> Option<Translator> {
+    /// если файл есть; словарь — [`Translator::tokenizer_path`]. Ошибка загрузки печатается, и
+    /// система работает без перевода.
+    pub fn load_default() -> Option<Translator> {
         let path = std::env::var("TL_TRANSLATOR").unwrap_or_else(|_| DEFAULT_PATH.to_string());
         if path == "off" || (path == DEFAULT_PATH && !std::path::Path::new(&path).exists()) {
             return None;
         }
-        Translator::load(&path, tokenizer_path).map_err(|e| eprintln!("translator: {e}")).ok()
+        Translator::load(&path, &Self::tokenizer_path()).map_err(|e| eprintln!("translator: {e}")).ok()
     }
 
     /// Промпт как в обучающих парах; `ru:` / `zh:` — язык вопроса.

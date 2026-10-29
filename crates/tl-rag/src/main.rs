@@ -252,7 +252,7 @@ fn run(args: Vec<String>) -> Result<()> {
             let mut answerer = OwnModel::load(&model_path, &tokenizer_path)?;
             answerer.gate = tl_rag::gate::AnswerGate::load_default(index.operator_names(&collection)?);
             let device = if gpu { answerer.model.to_gpu()? } else { "CPU".to_string() };
-            let mut translator = tl_rag::translate::Translator::load_default(&tokenizer_path);
+            let mut translator = tl_rag::translate::Translator::load_default();
             if let Some(t) = translator.as_mut().filter(|_| gpu) {
                 t.model.to_gpu()?;
             }
@@ -329,7 +329,7 @@ fn run(args: Vec<String>) -> Result<()> {
         "translate" | "translate-eval" if !text.is_empty() => {
             // переводчик отдельно: один вопрос или отложенные пары (prompt/answer) с проверкой
             let path = std::env::var("TL_TRANSLATOR").unwrap_or_else(|_| tl_rag::translate::DEFAULT_PATH.to_string());
-            let t = tl_rag::translate::Translator::load(&path, &tokenizer_path)?;
+            let t = tl_rag::translate::Translator::load(&path, &tl_rag::translate::Translator::tokenizer_path())?;
             if gpu {
                 t.model.to_gpu()?;
             }
