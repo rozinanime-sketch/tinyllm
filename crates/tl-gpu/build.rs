@@ -60,6 +60,15 @@ fn compile_cuda(out: &Path) {
     let archs = std::env::var("TL_CUDA_ARCHS").unwrap_or_else(|_| CUDA_ARCHS.to_string());
     let mut args: Vec<String> = vec!["-fatbin".into(), "-O3".into()];
 
+    // Локальные заголовки ядра (включая <nv/target> для полной совместимости с CUDA 13)
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        let inc = PathBuf::from(manifest).join("cuda").join("include");
+        if inc.exists() {
+            args.push(format!("-I{}", inc.display()));
+        }
+    }
+    args.push("-Icuda/include".into());
+
     // Поддержка NVCC_PREPEND_FLAGS (пути к CCCL / nv/target для CUDA 13)
     if let Ok(flags) = std::env::var("NVCC_PREPEND_FLAGS") {
         for flag in flags.split_whitespace() {

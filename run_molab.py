@@ -53,12 +53,19 @@ def run_cmd(cmd, cwd=None):
     if return_code != 0:
         raise RuntimeError(f"Command failed with code {return_code}: {cmd}")
 
-# 3. Ensure kaggle CLI is installed
+# 3. Ensure kaggle CLI and CUDA CCCL are installed
 try:
     subprocess.run(["kaggle", "--version"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 except Exception:
     print("Installing kaggle CLI...")
     run_cmd(f"{sys.executable} -m pip install --quiet --no-cache-dir kaggle")
+
+try:
+    import nvidia.cu13
+except Exception:
+    pass
+
+run_cmd(f"{sys.executable} -m pip install --quiet --no-cache-dir nvidia-cuda-cccl || true")
 
 # 4. Clone or pull repository
 repo_dir = "tinyllm"
