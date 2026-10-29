@@ -201,7 +201,22 @@ impl Collection {
         let candidates = self.search_bm25(query, limit.max(RERANK_CANDIDATES as usize));
         let mut hits = reranker.rerank(query, &self.operators, candidates);
         hits.truncate(limit);
+        self.summary_first(&mut hits);
         hits
+    }
+
+    /// Первый кусок модуля или врага (там описание) — раньше остальных кусков того же документа:
+    /// модель обучена отвечать по нему.
+    fn summary_first(&self, hits: &mut [Hit]) {
+        for i in 0..hits.len() {
+            let doc = &self.docs[self.chunks[hits[i].chunk_id as usize].doc];
+            if !(doc.title.starts_with(MODULE) || doc.title.starts_with(ENEMY)) || hits[i].chunk_id as usize != doc.first_chunk {
+                continue;
+            }
+            if let Some(j) = (0..i).find(|&j| hits[j].title == hits[i].title) {
+                hits[j..=i].rotate_right(1);
+            }
+        }
     }
 
     /// Чистый BM25 с подсказками: сначала первый фрагмент названной сцены, потом фрагменты
@@ -254,6 +269,12 @@ impl Collection {
             }
         }
         for h in bm25 {
+            // у модуля и врага суть — в первом предложении описания, а BM25 по названию находит
+            // любые куски: первый кусок документа — перед ними
+            let doc = &self.docs[self.chunks[h.chunk_id as usize].doc];
+            if (doc.title.starts_with(MODULE) || doc.title.starts_with(ENEMY)) && doc.first_chunk != h.chunk_id as usize {
+                push(&mut hits, self.hit(doc.first_chunk, h.score));
+            }
             push(&mut hits, h);
         }
         hits
@@ -395,6 +416,9 @@ pub fn search_many(
 const OPERATOR_FILE: &str = "Operator file: ";
 /// Карточка персонажа (биография с вики, `tl-data wiki-characters`) — тоже досье.
 const CHARACTER: &str = "Character: ";
+/// Описание модуля и врага: суть — в начале.
+const MODULE: &str = "Module: ";
+const ENEMY: &str = "Enemy: ";
 /// Навыки, таланты и фракция оператора.
 const SKILLS: &str = "Skills and talents: ";
 /// Сколько сцен брать по одному названию («0-1» — это и Before, и After Operation).
