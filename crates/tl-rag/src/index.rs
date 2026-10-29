@@ -227,8 +227,9 @@ impl Collection {
         // тонет в десятках сцен, где персонаж просто говорит, и досье не попадает даже в первую
         // шестёрку. Досье и карточка — по отдельности: длинная карточка с вики, где имя на каждой
         // строке, иначе вытеснила бы досье из игры (а класс, рост, раса — только в нём)
+        // Навыки и таланты — по одному лучшему фрагменту: там же строка [Faction]
         let names = find_names(query, &self.operators);
-        for prefix in [OPERATOR_FILE, CHARACTER] {
+        for (prefix, per_name) in [(OPERATOR_FILE, ENTITY_CHUNKS), (CHARACTER, ENTITY_CHUNKS), (SKILLS, 1)] {
             let docs: HashSet<usize> = names
                 .iter()
                 .flat_map(|n| self.by_title.get(&format!("{prefix}{n}")).into_iter().flatten().copied())
@@ -236,7 +237,7 @@ impl Collection {
             if docs.is_empty() {
                 continue;
             }
-            for h in self.bm25(query, (ENTITY_CHUNKS * names.len()).min(limit), Some(&docs)) {
+            for h in self.bm25(query, (per_name * names.len()).min(limit), Some(&docs)) {
                 push(&mut hits, h);
             }
         }
@@ -394,6 +395,8 @@ pub fn search_many(
 const OPERATOR_FILE: &str = "Operator file: ";
 /// Карточка персонажа (биография с вики, `tl-data wiki-characters`) — тоже досье.
 const CHARACTER: &str = "Character: ";
+/// Навыки, таланты и фракция оператора.
+const SKILLS: &str = "Skills and talents: ";
 /// Сколько сцен брать по одному названию («0-1» — это и Before, и After Operation).
 const SCENE_DOCS: usize = 2;
 

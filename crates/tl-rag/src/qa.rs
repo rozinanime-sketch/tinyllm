@@ -95,6 +95,11 @@ pub const EXPANSIONS: &[(&str, &[&str])] = &[
     ("fighting", &["combat", "experience"]),
     ("male", &["gender"]),
     ("female", &["gender"]),
+    ("organization", &["faction"]),
+    ("organisation", &["faction"]),
+    ("affiliation", &["faction"]),
+    ("affiliated", &["faction"]),
+    ("belong", &["faction"]),
 ];
 
 fn words(s: &str) -> impl Iterator<Item = String> + '_ {
