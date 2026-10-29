@@ -95,6 +95,11 @@ pub const EXPANSIONS: &[(&str, &[&str])] = &[
     ("fighting", &["combat", "experience"]),
     ("male", &["gender"]),
     ("female", &["gender"]),
+    ("man", &["gender"]),
+    ("woman", &["gender"]),
+    ("boy", &["gender"]),
+    ("girl", &["gender"]),
+    ("celebrate", &["birth", "date"]),
     ("organization", &["faction"]),
     ("organisation", &["faction"]),
     ("affiliation", &["faction"]),
@@ -338,43 +343,43 @@ fn is_dialogue(line: &str) -> bool {
 const FIELD_TEMPLATES: &[(&str, &[&str], &[&str], &str, &str)] = &[
     (
         "Race",
-        &["What is {n}'s race?", "What race is {n}?", "Which race does {n} belong to?"],
-        &["Какая раса у {n}?", "К какой расе относится {n}?", "{n} — какой расы?"],
+        &["What is {n}'s race?", "What race is {n}?", "Which race does {n} belong to?", "What kind of people is {n} from?", "{n} is of which race?"],
+        &["Какая раса у {n}?", "К какой расе относится {n}?", "{n} — какой расы?", "Какой расы {n}?", "Кто {n} по происхождению?"],
         "The race of {n} is {v} [{i}].",
         "Раса {n}: {v} [{i}].",
     ),
     (
         "Place of Birth",
-        &["Where was {n} born?", "What is {n}'s place of birth?", "Where is {n} from?"],
-        &["Где родина {n}?", "Какое место рождения у {n}?", "Откуда родом {n}?"],
+        &["Where was {n} born?", "What is {n}'s place of birth?", "Where is {n} from?", "What is {n}'s homeland?", "Which country is {n} originally from?"],
+        &["Где родина {n}?", "Какое место рождения у {n}?", "Откуда родом {n}?", "Где появился на свет {n}?", "Какая страна — родина {n}?"],
         "The place of birth of {n} is {v} [{i}].",
         "Место рождения {n}: {v} [{i}].",
     ),
     (
         "Date of Birth",
-        &["When is {n}'s birthday?", "What is {n}'s date of birth?", "When was {n} born?"],
-        &["Когда день рождения у {n}?", "Какая дата рождения у {n}?"],
+        &["When is {n}'s birthday?", "What is {n}'s date of birth?", "When was {n} born?", "On which day is {n}'s birthday?", "What day was {n} born on?"],
+        &["Когда день рождения у {n}?", "Какая дата рождения у {n}?", "В какой день родился {n}?", "Дата рождения {n}?", "Когда {n} отмечает день рождения?"],
         "The birthday of {n} is {v} [{i}].",
         "День рождения {n}: {v} [{i}].",
     ),
     (
         "Height",
-        &["How tall is {n}?", "What is {n}'s height?"],
-        &["Какой рост у {n}?", "Сколько ростом {n}?"],
+        &["How tall is {n}?", "What is {n}'s height?", "How many centimeters tall is {n}?", "What height does {n} stand at?"],
+        &["Какой рост у {n}?", "Сколько ростом {n}?", "Каков рост {n}?", "Какой высоты {n}?", "Сколько сантиметров рост у {n}?"],
         "The height of {n} is {v} [{i}].",
         "Рост {n}: {v} [{i}].",
     ),
     (
         "Combat Experience",
-        &["How much combat experience does {n} have?", "How long has {n} been fighting?"],
-        &["Какой боевой опыт у {n}?", "Сколько лет боевого опыта у {n}?"],
+        &["How much combat experience does {n} have?", "How long has {n} been fighting?", "How many years of combat experience does {n} have?", "How experienced in battle is {n}?"],
+        &["Какой боевой опыт у {n}?", "Сколько лет боевого опыта у {n}?", "Сколько лет {n} сражается?", "Как долго {n} воюет?", "Насколько опытен в бою {n}?"],
         "The combat experience of {n} is {v} [{i}].",
         "Боевой опыт {n}: {v} [{i}].",
     ),
     (
         "Gender",
-        &["What is {n}'s gender?", "Is {n} male or female?"],
-        &["Какой пол у {n}?"],
+        &["What is {n}'s gender?", "Is {n} male or female?", "What sex is {n}?", "Is {n} a boy or a girl?"],
+        &["Какой пол у {n}?", "Какого пола {n}?", "{n} — парень или девушка?", "{n} мужского или женского пола?"],
         "The gender of {n} is {v} [{i}].",
         "Пол {n}: {v} [{i}].",
     ),
@@ -648,13 +653,13 @@ pub fn generate_mixed(
         let n = d.title.strip_prefix("Skills and talents: ").unwrap_or(&d.title).to_string();
         let Some(chunk) = chunk_document(&d.title, &d.body, &cfg.chunk).into_iter().next() else { continue };
         // (вид, EN, RU, ответ EN, RU, must, название — его иногда берут в кавычки)
-        let mut facts: Vec<(String, [String; 2], [String; 2], String, String, String, String)> = Vec::new();
+        let mut facts: Vec<(String, Vec<String>, Vec<String>, String, String, String, String)> = Vec::new();
         for line in d.body.lines() {
             if let Some(f) = line.strip_prefix("[Faction] ") {
                 facts.push((
                     "field:faction".into(),
-                    [format!("What faction does {n} belong to?"), format!("Which faction is {n} from?")],
-                    [format!("К какой фракции относится {n}?"), format!("Из какой фракции {n}?")],
+                    vec![format!("What faction does {n} belong to?"), format!("Which faction is {n} from?"), format!("What group is {n} affiliated with?"), format!("Who does {n} work for?")],
+                    vec![format!("К какой фракции относится {n}?"), format!("Из какой фракции {n}?"), format!("В какой группировке {n}?"), format!("На кого работает {n}?")],
                     format!("{n} belongs to {f} [{{i}}]."),
                     format!("Фракция {n}: {f} [{{i}}]."),
                     line.to_string(),
@@ -666,8 +671,8 @@ pub fn generate_mixed(
                 }
                 facts.push((
                     "skill".into(),
-                    [format!("What does {n}'s skill {sn} do?"), format!("Describe the skill {sn} of {n}.")],
-                    [format!("Что делает навык {sn} оператора {n}?"), format!("Как работает навык {sn} у {n}?")],
+                    vec![format!("What does {n}'s skill {sn} do?"), format!("Describe the skill {sn} of {n}.")],
+                    vec![format!("Что делает навык {sn} оператора {n}?"), format!("Как работает навык {sn} у {n}?")],
                     format!("{sd} [{{i}}]"),
                     format!("Кратко: {sd} [{{i}}]"),
                     sd.to_string(),
@@ -676,17 +681,18 @@ pub fn generate_mixed(
             }
         }
         for (kind, en_q, ru_q, en_a, ru_a, must, name) in facts {
+            let query_en = en_q[rng.gen_range(en_q.len())].clone();
             for &lang in &cfg.langs {
                 let (question, answer) = match lang {
-                    "ru" => (ru_q[rng.gen_range(2)].clone(), ru_a.clone()),
-                    _ => (en_q[rng.gen_range(2)].clone(), en_a.clone()),
+                    "ru" => (ru_q[rng.gen_range(ru_q.len())].clone(), ru_a.clone()),
+                    _ => (en_q[rng.gen_range(en_q.len())].clone(), en_a.clone()),
                 };
                 let question = maybe_quote(&question, &name, lang, rng);
                 drafts.push(Draft {
                     kind: kind.clone(),
                     lang,
                     entity: n.clone(),
-                    query_en: en_q[0].clone(),
+                    query_en: query_en.clone(),
                     question,
                     answer,
                     gold_chunk: chunk.clone(),
@@ -712,8 +718,18 @@ pub fn generate_mixed(
             let rest = d.title.strip_prefix("Module: ").unwrap_or(&d.title);
             let (m, op) = rest.rsplit_once(" (").map_or((rest, ""), |(m, o)| (m, o.trim_end_matches(')')));
             (
-                [format!("What is {op}'s module {m} about?"), format!("Tell me about the module {m} of {op}.")],
-                [format!("О чём модуль {m} оператора {op}?"), format!("Что рассказывает модуль {m} оператора {op}?")],
+                vec![
+                    format!("What is {op}'s module {m} about?"),
+                    format!("Tell me about the module {m} of {op}."),
+                    format!("What story does {op}'s module {m} tell?"),
+                    format!("Summarize the module {m} of {op}."),
+                ],
+                vec![
+                    format!("О чём модуль {m} оператора {op}?"),
+                    format!("Что рассказывает модуль {m} оператора {op}?"),
+                    format!("Какая история у модуля {m} оператора {op}?"),
+                    format!("Перескажи модуль {m} оператора {op}."),
+                ],
                 m.to_string(),
             )
         } else {
@@ -723,22 +739,33 @@ pub fn generate_mixed(
                 continue;
             }
             (
-                [format!("What is the enemy {e}?"), format!("Tell me about the enemy {e}.")],
-                [format!("Что известно о враге {e}?"), format!("Кто такой враг {e}?")],
+                vec![
+                    format!("What is the enemy {e}?"),
+                    format!("Tell me about the enemy {e}."),
+                    format!("Describe the enemy {e}."),
+                    format!("What kind of enemy is {e}?"),
+                ],
+                vec![
+                    format!("Что известно о враге {e}?"),
+                    format!("Кто такой враг {e}?"),
+                    format!("Опиши врага {e}."),
+                    format!("Что за противник {e}?"),
+                ],
                 e,
             )
         };
+        let query_en = en_q[rng.gen_range(en_q.len())].clone();
         for &lang in &cfg.langs {
             let (question, answer) = match lang {
-                "ru" => (ru_q[rng.gen_range(2)].clone(), format!("Кратко: {sentence} [{{i}}]")),
-                _ => (en_q[rng.gen_range(2)].clone(), format!("{sentence} [{{i}}]")),
+                "ru" => (ru_q[rng.gen_range(ru_q.len())].clone(), format!("Кратко: {sentence} [{{i}}]")),
+                _ => (en_q[rng.gen_range(en_q.len())].clone(), format!("{sentence} [{{i}}]")),
             };
             let question = maybe_quote(&question, &name, lang, rng);
             drafts.push(Draft {
                 kind: d.kind.clone(),
                 lang,
                 entity: d.title.clone(),
-                query_en: en_q[0].clone(),
+                query_en: query_en.clone(),
                 question,
                 answer,
                 gold_chunk: chunk.clone(),

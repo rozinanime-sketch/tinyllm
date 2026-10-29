@@ -24,7 +24,7 @@ import re
 
 LORE = 'data/translate-lore.tsv'
 TAT = 'data/raw/tatoeba/'
-OUT = 'data/translate-v3'
+OUT = 'data/translate-v4'
 MAX_CHARS = 160      # длинные предложения Tatoeba раздули бы дополнение батча
 TATOEBA_OTHER = 200000  # кроме вопросов — столько обычных предложений (просьбы, «расскажи о…»)
 LORE_REPEAT = 1      # с метками шаблонов лора мало, повторы приучили бы подгонять под них
