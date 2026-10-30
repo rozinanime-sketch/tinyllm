@@ -12,12 +12,13 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
-use tl_data::{arknights, wiki, Result, Source, Store};
+use tl_data::{arknights, wiki, Document, Result, Source, Store};
 
 const DEFAULT_STORE: &str = "data/store";
 
 const USAGE: &str = "usage:
   tl-data ingest arknights <path/to/en_US/gamedata>
+  tl-data ingest-jsonl <path/to/documents.jsonl>
   tl-data aliases [collection]       Russian names from arknights.wiki.gg/ru, checked against our data
   tl-data aliases-cn <gamedata root with cn/ and en/>   Chinese names by game ids (operators, factions, enemies, skills, modules)
   tl-data wiki-characters [preview.txt]   NPC biographies from the English arknights.wiki.gg (trust 3)
@@ -60,6 +61,32 @@ fn run(args: &[String]) -> Result<()> {
             let docs = src.documents()?;
             let n = store()?.upsert(&docs)?;
             println!("{}: saved {n} documents", src.name());
+        }
+        ["ingest-jsonl", path] => {
+            let file = File::open(path)?;
+            let reader = std::io::BufReader::new(file);
+            let mut docs = Vec::new();
+            use std::io::BufRead;
+            for line in reader.lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_str(&line)?;
+                docs.push(Document {
+                    collection: v["collection"].as_str().unwrap_or("arknights").to_string(),
+                    source: v["source"].as_str().unwrap_or("custom").to_string(),
+                    external_id: v["external_id"].as_str().ok_or("missing external_id")?.to_string(),
+                    title: v["title"].as_str().unwrap_or("").to_string(),
+                    url: v["url"].as_str().map(str::to_string),
+                    canon: v["canon"].as_bool().unwrap_or(true),
+                    lang: v["lang"].as_str().unwrap_or("en").to_string(),
+                    metadata: v["metadata"].clone(),
+                    body: v["body"].as_str().ok_or("missing body")?.to_string(),
+                });
+            }
+            let n = store()?.upsert(&docs)?;
+            println!("ingest-jsonl: saved {n} documents from {path}");
         }
         ["aliases", rest @ ..] if rest.len() <= 1 => {
             let collection = rest.first().copied().unwrap_or("arknights");

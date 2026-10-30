@@ -225,17 +225,22 @@ fn save_and_load_quantized_q4_roundtrip() {
 fn config_large_and_xl_sizes() {
     let large = Config::large(8192);
     let xl = Config::xl(8192);
+    let xxl = Config::xxl(8192);
 
     large.validate();
     xl.validate();
+    xxl.validate();
 
     let large_params = large.num_params();
     let xl_params = xl.num_params();
+    let xxl_params = xxl.num_params();
 
     // large: ~486M
     assert!(large_params > 450_000_000 && large_params < 550_000_000, "large params: {large_params}");
     // xl: ~1.03B
     assert!(xl_params > 950_000_000 && xl_params < 1_100_000_000, "xl params: {xl_params}");
+    // xxl: ~1.53B
+    assert!(xxl_params > 1_450_000_000 && xxl_params < 1_650_000_000, "xxl params: {xxl_params}");
 }
 
 #[test]

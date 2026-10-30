@@ -18,7 +18,7 @@ use tl_train::{
 const USAGE: &str = "usage:
   tl-train prepare <corpus.txt> <tokenizer.bpe> <data_dir>
   tl-train train --data <data_dir> --tokenizer <tok.bpe> [options]
-      --config debug|small|medium|base|large|xl (debug)  --ctx N  --kv-heads N (GQA)  --qkv-bias true  --init <model.tlm> continue from weights
+      --config debug|small|medium|base|large|xl|xxl (debug)  --ctx N  --kv-heads N (GQA)  --qkv-bias true  --init <model.tlm> continue from weights
       --gpu true  train on the GPU (Vulkan): parameters, forward, backward and AdamW live there
       --steps N (2000)  --batch N (16)  --seq N (context of the model)  --accum N (1)
       --lr F (1e-3)  --min-lr F (lr/10)  --warmup N (100)  --wd F (0.1)  --clip F (1.0)
@@ -398,6 +398,7 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
                 "base" => Config::base(tok.vocab_size()),
                 "large" | "500m" => Config::large(tok.vocab_size()),
                 "xl" | "1b" => Config::xl(tok.vocab_size()),
+                "xxl" | "1.5b" => Config::xxl(tok.vocab_size()),
                 other => return Err(format!("unknown --config '{other}' (debug, small, medium, base, large/500m, xl/1b)").into()),
             };
             cfg.max_seq_len = a.get("ctx", cfg.max_seq_len)?;

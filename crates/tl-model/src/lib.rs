@@ -187,6 +187,27 @@ impl Config {
         }
     }
 
+    /// ~1.53B параметров при словаре 8192: флагманский собеседник (уровень Qwen 2.5 1.5B).
+    /// Контекст 2048 токенов, GQA 8:1 (16:2) и Gemma 2 Soft-Capping. Идеально для RTX 5090 (32GB) в Molab.
+    pub fn xxl(vocab_size: usize) -> Config {
+        Config {
+            vocab_size,
+            d_model: 2048,
+            n_layers: 28,
+            n_heads: 16,
+            n_kv_heads: 2,
+            d_ff: 7168, // кратно 32
+            max_seq_len: 2048,
+            rope_base: 10000.0,
+            norm_eps: 1e-5,
+            copy_head: false,
+            qkv_bias: false,
+            attn_logit_soft_cap: Some(15.0),
+            final_logit_soft_cap: Some(30.0),
+            rope_scaling: None,
+        }
+    }
+
     pub fn head_dim(&self) -> usize {
         self.d_model / self.n_heads
     }
