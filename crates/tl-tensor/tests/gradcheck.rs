@@ -322,3 +322,14 @@ fn repeat_kv_forward_and_grad() {
         }
     }
 }
+
+#[test]
+fn flash_attn_causal_gradcheck() {
+    // [B=1, H_q=2, T=3, D=4] и [B=1, H_kv=1, T=3, D=4]
+    check(
+        "flash_attn_causal",
+        &[&[1, 2, 3, 4], &[1, 1, 3, 4], &[1, 1, 3, 4]],
+        false,
+        |x| x[0].flash_attn_causal(&x[1], &x[2], 0.5),
+    );
+}

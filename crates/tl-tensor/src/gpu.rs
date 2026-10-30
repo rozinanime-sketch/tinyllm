@@ -485,7 +485,7 @@ pub(crate) fn flash_attn_causal(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) 
     let h_kv = k.shape()[1];
     let (bq, bk, bv, out) = (buf(q), buf(k), buf(v), alloc(b * h_q * t * d));
     record(|r| r.flash_attn_causal(&bq, &bk, &bv, b, h_q, h_kv, t, d, scale, &out));
-    Tensor::from_gpu_op(out, q.shape().to_vec(), Op::Leaf)
+    Tensor::from_gpu_op(out, q.shape().to_vec(), Op::FlashAttnCausal(q.clone(), k.clone(), v.clone(), scale))
 }
 
 /// См. [`Tensor::repeat_kv`].
@@ -761,6 +761,34 @@ pub(crate) fn backward_step(t: &Tensor) {
                 record(|r| r.repeat_kv_grad(&g, n, block, groups, &s.buf, s.acc));
                 s.done();
             }
+        }
+        Op::FlashAttnCausal(q, k, v, scale) => {
+            let (b, h_q, t_len, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
+            let h_kv = k.shape()[1];
+            let (bq, bk, bv, bo) = (buf(q), buf(k), buf(v), y());
+            let (sq, sk, sv) = (slot(q), slot(k), slot(v));
+            if sq.is_none() && sk.is_none() && sv.is_none() {
+                return;
+            }
+            let (dq_tmp, dk_tmp, dv_tmp) = (alloc(q.numel()), alloc(k.numel()), alloc(v.numel()));
+
+            record(|r| {
+                r.fill(&dk_tmp, 0.0);
+                r.fill(&dv_tmp, 0.0);
+                r.flash_attn_causal_grad(
+                    &bq, &bk, &bv, &bo, &g, b, h_q, h_kv, t_len, d, *scale, &dq_tmp, &dk_tmp, &dv_tmp,
+                );
+                if let Some(s) = &sq {
+                    r.permute(&dq_tmp, &[dq_tmp.len()], &[0], &s.buf, s.acc);
+                }
+                if let Some(s) = &sk {
+                    r.permute(&dk_tmp, &[dk_tmp.len()], &[0], &s.buf, s.acc);
+                }
+                if let Some(s) = &sv {
+                    r.permute(&dv_tmp, &[dv_tmp.len()], &[0], &s.buf, s.acc);
+                }
+            });
+            sq.into_iter().chain(sk).chain(sv).for_each(Slot::done);
         }
         Op::PointerMix(z, gate, c, eps) => {
             let v = *z.shape().last().unwrap();

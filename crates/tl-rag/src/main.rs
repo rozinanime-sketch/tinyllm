@@ -241,6 +241,14 @@ fn run(args: Vec<String>) -> Result<()> {
                 println!("{answer}\n");
                 eprintln!("({:.1}s)", t0.elapsed().as_secs_f32());
             }
+            if let Some(facts) = tl_rag::CANONICAL_GRAPH.synthesize_relation_paths(&text) {
+                let trimmed = facts.trim_start_matches("[Связи графа: ").trim_end_matches(']');
+                println!("Knowledge Graph (GraphRAG):");
+                for path in trimmed.split("; ") {
+                    println!("  🔗 {path}");
+                }
+                println!();
+            }
             println!("Sources:");
             for (i, h) in used.iter().enumerate() {
                 println!("  [{}] {}{}", i + 1, h.title, if h.canon { "" } else { " (fan)" });

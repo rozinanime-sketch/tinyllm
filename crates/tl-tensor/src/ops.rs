@@ -681,7 +681,11 @@ impl Tensor {
             }
         }
 
-        Tensor::from_vec(out, &[b, h_q, t, d])
+        Tensor::from_op(
+            out,
+            vec![b, h_q, t, d],
+            Op::FlashAttnCausal(self.clone(), k.clone(), v.clone(), scale),
+        )
     }
 
     /// Повторение KV-голов по оси 1: self [B, H_kv, T, D] -> [B, H_kv * groups, T, D].
@@ -1207,6 +1211,81 @@ impl Tensor {
                         }
                     }
                     xt.accum_grad(&dxt);
+                }
+            }
+            Op::FlashAttnCausal(qt, kt, vt, scale) => {
+                if qt.requires_grad() || kt.requires_grad() || vt.requires_grad() {
+                    let qs = qt.shape();
+                    let (b, h_q, t, d) = (qs[0], qs[1], qs[2], qs[3]);
+                    let h_kv = kt.shape()[1];
+                    let g_ratio = h_q / h_kv;
+                    let scale = *scale;
+
+                    let q_data = qt.data();
+                    let k_data = kt.data();
+                    let v_data = vt.data();
+                    let o_data = &y;
+                    let do_data = g;
+
+                    let mut dq = vec![0.0f32; qt.numel()];
+                    let mut dk = vec![0.0f32; kt.numel()];
+                    let mut dv = vec![0.0f32; vt.numel()];
+
+                    for bi in 0..b {
+                        for hq in 0..h_q {
+                            let hkv = hq / g_ratio;
+                            for i in 0..t {
+                                let qi_off = ((bi * h_q + hq) * t + i) * d;
+                                let qi = &q_data[qi_off..qi_off + d];
+                                let oi = &o_data[qi_off..qi_off + d];
+                                let doi = &do_data[qi_off..qi_off + d];
+                                let kb_off = (bi * h_kv + hkv) * t * d;
+
+                                let di: f32 = doi.iter().zip(oi).map(|(a, b)| a * b).sum();
+
+                                let n = i + 1;
+                                let mut sc = Vec::with_capacity(n);
+                                let mut max_s = f32::NEG_INFINITY;
+                                for j in 0..n {
+                                    let kj = &k_data[kb_off + j * d..kb_off + (j + 1) * d];
+                                    let s = qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                    if s > max_s { max_s = s; }
+                                    sc.push(s);
+                                }
+                                let mut sum_exp = 0.0f32;
+                                for s in &mut sc {
+                                    *s = (*s - max_s).exp();
+                                    sum_exp += *s;
+                                }
+                                let inv_sum = 1.0 / sum_exp.max(1e-9);
+
+                                for j in 0..n {
+                                    let p_ij = sc[j] * inv_sum;
+                                    let kj = &k_data[kb_off + j * d..kb_off + (j + 1) * d];
+                                    let vj = &v_data[kb_off + j * d..kb_off + (j + 1) * d];
+
+                                    let dp_ij: f32 = doi.iter().zip(vj).map(|(a, b)| a * b).sum();
+                                    let ds_ij = p_ij * (dp_ij - di) * scale;
+
+                                    let dqi = &mut dq[qi_off..qi_off + d];
+                                    for c in 0..d {
+                                        dqi[c] += ds_ij * kj[c];
+                                    }
+
+                                    let dkj = &mut dk[kb_off + j * d..kb_off + (j + 1) * d];
+                                    let dvj = &mut dv[kb_off + j * d..kb_off + (j + 1) * d];
+                                    for c in 0..d {
+                                        dkj[c] += ds_ij * qi[c];
+                                        dvj[c] += p_ij * doi[c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if qt.requires_grad() { qt.accum_grad(&dq); }
+                    if kt.requires_grad() { kt.accum_grad(&dk); }
+                    if vt.requires_grad() { vt.accum_grad(&dv); }
                 }
             }
         }

@@ -475,6 +475,41 @@ impl Batch<'_> {
         self.run(&self.gpu.kernels.flash_attn_causal, &[q, k, v, o], &push, row_groups(b * h_q * t));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attn_causal_grad(
+        &mut self,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        o: &Buffer,
+        do_: &Buffer,
+        b: usize,
+        h_q: usize,
+        h_kv: usize,
+        t: usize,
+        d: usize,
+        scale: f32,
+        dq: &Buffer,
+        dk: &Buffer,
+        dv: &Buffer,
+    ) {
+        check(q, b * h_q * t * d, "flash_attn_causal_grad q");
+        check(k, b * h_kv * t * d, "flash_attn_causal_grad k");
+        check(v, b * h_kv * t * d, "flash_attn_causal_grad v");
+        check(o, b * h_q * t * d, "flash_attn_causal_grad o");
+        check(do_, b * h_q * t * d, "flash_attn_causal_grad do_");
+        check(dq, b * h_q * t * d, "flash_attn_causal_grad dq");
+        check(dk, b * h_kv * t * d, "flash_attn_causal_grad dk");
+        check(dv, b * h_kv * t * d, "flash_attn_causal_grad dv");
+        let push = [b as u32, h_q as u32, h_kv as u32, t as u32, d as u32, scale.to_bits()];
+        self.run(
+            &self.gpu.kernels.flash_attn_causal_grad,
+            &[q, k, v, o, do_, dq, dk, dv],
+            &push,
+            row_groups(b * h_q * t),
+        );
+    }
+
     /// Запись на место: dst[rows[i], :, starts[i] + j, :] = src[i, :, j, :] для dst [N, H, dst_t, d]
     /// и src [n, H, t, d]. `at` — пары (rows[i], starts[i]) из `upload_u32`. Нужна KV-кэшу.
     #[allow(clippy::too_many_arguments)]

@@ -17,11 +17,12 @@ fn apply(messages: &mut Vec<ChatMessage>, ev: ChatEvent) {
                 messages.push(m);
             }
         }
-        ChatEvent::Sources { id, normalized, sources, prompt } => {
+        ChatEvent::Sources { id, normalized, sources, prompt, graph_relations } => {
             if let Some(m) = messages.iter_mut().find(|m| m.id == id) {
                 m.normalized = normalized;
                 m.sources = sources;
                 m.prompt = prompt;
+                m.graph_relations = graph_relations;
             }
         }
         ChatEvent::Token { id, text } => {
@@ -88,12 +89,35 @@ fn message(m: ChatMessage) -> impl IntoView {
             </details>
         }
     });
+    let graph_view = (!m.graph_relations.is_empty()).then(|| {
+        let items = m.graph_relations.iter().map(|rel| {
+            let parts: Vec<&str> = rel.split(" -> ").collect();
+            let nodes = parts.iter().enumerate().map(|(idx, &p)| {
+                let is_last = idx == parts.len() - 1;
+                let badge_class = if idx == 0 { "graph-node entity" } else if is_last { "graph-node target" } else { "graph-node rel" };
+                view! {
+                    <span class=badge_class>{p.to_string()}</span>
+                    {(!is_last).then(|| view! { <span class="graph-arrow">" ➔ "</span> })}
+                }
+            }).collect_view();
+            view! {
+                <div class="graph-path">{nodes}</div>
+            }
+        }).collect_view();
+        view! {
+            <div class="graph-relations">
+                <div class="graph-header">"🔗 Граф знаний лора"</div>
+                {items}
+            </div>
+        }
+    });
     view! {
         <article class="message">
             <div class="question">{m.question.clone()}</div>
             {rewritten.map(|q| view! { <div class="muted">{format!("понято как: {q}")}</div> })}
             <div class="answer">{answer_with_links(id, &m.answer)}</div>
             {status}
+            {graph_view}
             <div class="sources">{sources}</div>
             {prompt}
             {(!m.model.is_empty()).then(|| view! { <div class="muted small">{format!("модель: {}", m.model)}</div> })}

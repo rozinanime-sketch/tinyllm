@@ -202,3 +202,61 @@ fn flash_attn_causal_matches_cpu_and_standard_attention() {
         close(&flash_gpu.to_vec(), &flash_cpu.to_vec());
     }
 }
+
+#[test]
+fn flash_attn_causal_backward_matches_standard_attention() {
+    let mut rng = Rng::new(42);
+    // GQA: 4 query heads, 2 KV heads (2 группы), seq_len 8, head_dim 8
+    let (b, h_q, h_kv, t, d) = (2, 4, 2, 8, 8);
+    let q_init = Tensor::randn(&[b, h_q, t, d], 0.5, &mut rng);
+    let k_init = Tensor::randn(&[b, h_kv, t, d], 0.5, &mut rng);
+    let v_init = Tensor::randn(&[b, h_kv, t, d], 0.5, &mut rng);
+    let grad_target = Tensor::randn(&[b, h_q, t, d], 0.5, &mut rng);
+    let scale = 1.0 / (d as f32).sqrt();
+
+    // 1. Эталонный градиент через стандартное внимание с autograd
+    let q_ref = q_init.clone().into_param();
+    let k_ref = k_init.clone().into_param();
+    let v_ref = v_init.clone().into_param();
+    let k_rep = k_ref.repeat_kv(h_q / h_kv);
+    let v_rep = v_ref.repeat_kv(h_q / h_kv);
+    let ref_out = q_ref.matmul(&k_rep.transpose()).causal_softmax(scale).matmul(&v_rep);
+    let ref_loss = (&ref_out * &grad_target).sum();
+    ref_loss.backward();
+
+    let ref_dq = q_ref.grad().unwrap();
+    let ref_dk = k_ref.grad().unwrap();
+    let ref_dv = v_ref.grad().unwrap();
+
+    // 2. CPU FlashAttention backward
+    let q_flash = q_init.clone().into_param();
+    let k_flash = k_init.clone().into_param();
+    let v_flash = v_init.clone().into_param();
+    let flash_out = q_flash.flash_attn_causal(&k_flash, &v_flash, scale);
+    let flash_loss = (&flash_out * &grad_target).sum();
+    flash_loss.backward();
+
+    close(&q_flash.grad().unwrap(), &ref_dq);
+    close(&k_flash.grad().unwrap(), &ref_dk);
+    close(&v_flash.grad().unwrap(), &ref_dv);
+
+    // 3. GPU FlashAttention backward (если доступен GPU)
+    if gpu_ok() {
+        let gq = q_init.clone().into_param();
+        let gk = k_init.clone().into_param();
+        let gv = v_init.clone().into_param();
+        let gt = grad_target.clone();
+        gq.to_gpu();
+        gk.to_gpu();
+        gv.to_gpu();
+        gt.to_gpu();
+
+        let gpu_out = gq.flash_attn_causal(&gk, &gv, scale);
+        let gpu_loss = (&gpu_out * &gt).sum();
+        gpu_loss.backward();
+
+        close(&gq.grad().unwrap(), &ref_dq);
+        close(&gk.grad().unwrap(), &ref_dk);
+        close(&gv.grad().unwrap(), &ref_dv);
+    }
+}

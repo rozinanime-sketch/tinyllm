@@ -156,3 +156,38 @@ td button { margin: 2px; padding: 4px 10px; }
     font-size: 14px;
 }
 .more-examples { margin-top: 8px; }
+
+/* граф связей лора (GraphRAG) */
+.graph-relations {
+    background: var(--panel);
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin: 10px 0;
+    font-size: 13px;
+}
+.graph-header {
+    color: var(--accent);
+    font-weight: 600;
+    margin-bottom: 6px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+.graph-path {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0;
+}
+.graph-node {
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+}
+.graph-node.entity { border-color: var(--accent); color: var(--text); font-weight: 500; }
+.graph-node.rel { border-color: var(--muted); color: var(--muted); font-size: 12px; }
+.graph-node.target { border-color: var(--accent-2); color: var(--accent-2); font-weight: 500; }
+.graph-arrow { color: var(--accent); font-weight: bold; }

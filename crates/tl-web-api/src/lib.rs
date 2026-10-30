@@ -29,6 +29,9 @@ pub struct ChatMessage {
     pub model: String,
     pub done: bool,
     pub error: Option<String>,
+    /// Извлечённые из графа знаний лора реляционные цепочки (GraphRAG).
+    #[serde(default)]
+    pub graph_relations: Vec<String>,
 }
 
 /// События чата, общие для всех открытых окон (Server-Sent Events, JSON в поле data).
@@ -39,7 +42,14 @@ pub enum ChatEvent {
     /// Задан вопрос (ответа ещё нет).
     Asked(ChatMessage),
     /// Источники найдены, промпт собран.
-    Sources { id: u64, normalized: String, sources: Vec<Source>, prompt: String },
+    Sources {
+        id: u64,
+        normalized: String,
+        sources: Vec<Source>,
+        prompt: String,
+        #[serde(default)]
+        graph_relations: Vec<String>,
+    },
     /// Очередной кусок ответа.
     Token { id: u64, text: String },
     /// Ответ готов (или ошибка).

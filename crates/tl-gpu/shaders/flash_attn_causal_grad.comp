@@ -1,0 +1,122 @@
+// flash_attn_causal_grad: обратный проход причинного внимания FlashAttention-2
+#version 450
+#extension GL_EXT_shader_atomic_float : enable
+#include "common.glsl"
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer O { float o[]; };
+layout(std430, binding = 4) readonly buffer DO { float do_[]; };
+layout(std430, binding = 5) buffer DQ { float dq[]; };
+layout(std430, binding = 6) buffer DK { float dk[]; };
+layout(std430, binding = 7) buffer DV { float dv[]; };
+
+layout(push_constant) uniform P {
+    uint b;
+    uint h_q;
+    uint h_kv;
+    uint t;
+    uint d;
+    float scale;
+};
+
+#define MAX_T 2048u
+#define MAX_DH 256u
+shared float sc[MAX_T];
+shared float p_smem[MAX_T];
+shared float q_smem[MAX_DH];
+shared float do_smem[MAX_DH];
+shared float o_smem[MAX_DH];
+
+void main() {
+    uint l = gl_LocalInvocationID.x;
+    uint hkv = h_kv == 0u ? h_q : h_kv;
+    uint g = h_q / hkv;
+
+    FOR_ROWS(b * h_q * t) {
+        uint i = row % t;
+        uint head_row = row / t;
+        uint bi = head_row / h_q;
+        uint hi = head_row % h_q;
+        uint hkv_i = hi / g;
+        uint qo = row * d;
+        uint ko = (bi * hkv + hkv_i) * t * d;
+        uint n = i + 1u;
+
+        // Коалесцированная загрузка Q, dO, O в shared memory
+        for (uint e = l; e < d; e += WG) {
+            q_smem[e] = q[qo + e];
+            do_smem[e] = do_[qo + e];
+            o_smem[e] = o[qo + e];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        // 1. Расчёт D_i = sum(do_smem * o_smem)
+        float di_local = 0.0;
+        for (uint e = l; e < d; e += WG) {
+            di_local += do_smem[e] * o_smem[e];
+        }
+        float di = group_sum(di_local);
+
+        // 2. Расчет скоров внимания sc и нахождение максимума
+        float m = -3.4e38;
+        for (uint j = l; j < n; j += WG) {
+            float s = 0.0;
+            for (uint e = 0u; e < d; e++) s += q_smem[e] * k[ko + j * d + e];
+            s *= scale;
+            sc[j] = s;
+            m = max(m, s);
+        }
+        m = group_max(m);
+
+        // 3. Вычисление софтмакса P_ij
+        float sum = 0.0;
+        for (uint j = l; j < n; j += WG) {
+            float e = exp(sc[j] - m);
+            sc[j] = e;
+            sum += e;
+        }
+        sum = group_sum(sum);
+        float inv_sum = 1.0 / max(sum, 1e-9);
+
+        for (uint j = l; j < n; j += WG) {
+            p_smem[j] = sc[j] * inv_sum;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        // 4. dP_ij = do_i · v_j и dS_ij = P_ij * (dP_ij - D_i) * scale
+        for (uint j = l; j < n; j += WG) {
+            float dp = 0.0;
+            for (uint e = 0u; e < d; e++) {
+                dp += do_smem[e] * v[ko + j * d + e];
+            }
+            float ds = p_smem[j] * (dp - di) * scale;
+            sc[j] = ds; // сохраняем dS_ij в sc
+        }
+        memoryBarrierShared();
+        barrier();
+
+        // 5. Аккумуляция dQ_i = sum(dS_ij * k_j)
+        for (uint c = l; c < d; c += WG) {
+            float acc_dq = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                acc_dq += sc[j] * k[ko + j * d + c];
+            }
+            dq[qo + c] = acc_dq;
+        }
+
+        // 6. Аккумуляция dK_j и dV_j
+        for (uint j = 0u; j < n; j++) {
+            float ds = sc[j];
+            float p_val = p_smem[j];
+            for (uint c = l; c < d; c += WG) {
+                atomicAdd(dk[ko + j * d + c], ds * q_smem[c]);
+                atomicAdd(dv[ko + j * d + c], p_val * do_smem[c]);
+            }
+        }
+        barrier();
+    }
+}

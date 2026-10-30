@@ -160,6 +160,7 @@ async fn chat_ask(State(app): Shared, Json(req): Json<AskRequest>) -> Result<Jso
         model: String::new(),
         done: false,
         error: None,
+        graph_relations: Vec::new(),
     };
     app.chat.history.lock().unwrap().push(msg.clone());
     let _ = app.chat.events.send(ChatEvent::Asked(msg));

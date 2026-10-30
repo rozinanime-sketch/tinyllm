@@ -903,6 +903,105 @@ __global__ void flash_attn_causal(Args args) {
     }
 }
 
+__global__ void flash_attn_causal_grad(Args args) {
+    BUF(const float, q, 0); BUF(const float, k, 1); BUF(const float, v, 2);
+    BUF(const float, o, 3); BUF(const float, do_, 4);
+    BUF(float, dq, 5); BUF(float, dk, 6); BUF(float, dv, 7);
+    struct Pc { uint b, h_q, h_kv, t, d; float scale; }; PUSH(Pc);
+    __shared__ float sc[MAX_T];
+    __shared__ float p_smem[MAX_T];
+    __shared__ float q_smem[MAX_DH];
+    __shared__ float do_smem[MAX_DH];
+    __shared__ float o_smem[MAX_DH];
+
+    uint b = P.b, h_q = P.h_q, h_kv = P.h_kv == 0u ? P.h_q : P.h_kv, t = P.t, d = P.d;
+    uint g = h_q / h_kv;
+    uint l = threadIdx.x;
+
+    FOR_ROWS(b * h_q * t) {
+        uint i = row % t;
+        uint head_row = row / t;
+        uint bi = head_row / h_q;
+        uint hi = head_row % h_q;
+        uint hkv_i = hi / g;
+        uint qo = row * d;
+        uint ko = (bi * h_kv + hkv_i) * t * d;
+        uint n = i + 1u;
+
+        // Коалесцированная загрузка Q, dO, O в shared memory
+        for (uint e = l; e < d; e += WG) {
+            q_smem[e] = q[qo + e];
+            do_smem[e] = do_[qo + e];
+            o_smem[e] = o[qo + e];
+        }
+        __syncthreads();
+
+        // 1. Расчет D_i = sum(do_smem * o_smem)
+        float di_local = 0.0f;
+        for (uint e = l; e < d; e += WG) {
+            di_local += do_smem[e] * o_smem[e];
+        }
+        float di = group_sum(di_local);
+
+        // 2. Расчет скоров внимания sc и нахождение максимума
+        float m = -3.4e38f;
+        for (uint j = l; j < n; j += WG) {
+            float s = 0.0f;
+            for (uint e = 0u; e < d; e++) s += q_smem[e] * k[ko + j * d + e];
+            s *= P.scale;
+            sc[j] = s;
+            m = fmaxf(m, s);
+        }
+        m = group_max(m);
+
+        // 3. Вычисление софтмакса P_ij
+        float sum = 0.0f;
+        for (uint j = l; j < n; j += WG) {
+            float e = expf(sc[j] - m);
+            sc[j] = e;
+            sum += e;
+        }
+        sum = group_sum(sum);
+        float inv_sum = 1.0f / fmaxf(sum, 1e-9f);
+
+        for (uint j = l; j < n; j += WG) {
+            p_smem[j] = sc[j] * inv_sum;
+        }
+        __syncthreads();
+
+        // 4. Расчет dP_ij = do_i · v_j и dS_ij = P_ij * (dP_ij - D_i) * scale
+        for (uint j = l; j < n; j += WG) {
+            float dp = 0.0f;
+            for (uint e = 0u; e < d; e++) {
+                dp += do_smem[e] * v[ko + j * d + e];
+            }
+            float ds = p_smem[j] * (dp - di) * P.scale;
+            sc[j] = ds; // сохраняем dS_ij в sc
+        }
+        __syncthreads();
+
+        // 5. Аккумуляция dQ_i = sum(dS_ij * k_j)
+        for (uint c = l; c < d; c += WG) {
+            float acc_dq = 0.0f;
+            for (uint j = 0u; j < n; j++) {
+                acc_dq += sc[j] * k[ko + j * d + c];
+            }
+            dq[qo + c] = acc_dq;
+        }
+
+        // 6. Аккумуляция dK_j и dV_j через atomicAdd
+        for (uint j = 0u; j < n; j++) {
+            float ds = sc[j];
+            float p_val = p_smem[j];
+            for (uint c = l; c < d; c += WG) {
+                atomicAdd(&dk[ko + j * d + c], ds * q_smem[c]);
+                atomicAdd(&dv[ko + j * d + c], p_val * do_smem[c]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // C (+)= op(A) · op(B), пакет по blockIdx.z. op(A): m×k (при транспонировании хранится k×m),
 // op(B): k×n (хранится n×k). Блок 16×16 потоков считает плитку 64×64, поток — 4×4 числа
 // (строки ty + 16·r, столбцы tx + 16·q: соседние потоки пишут соседние числа).

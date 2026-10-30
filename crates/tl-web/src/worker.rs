@@ -111,13 +111,28 @@ fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<In
         .enumerate()
         .map(|(i, h)| Source { n: i + 1, title: h.title.clone(), text: compress(&query, &h.text, own.source_words), canon: h.canon })
         .collect();
+    let graph_relations = tl_rag::CANONICAL_GRAPH
+        .synthesize_relation_paths(&normalized)
+        .or_else(|| tl_rag::CANONICAL_GRAPH.synthesize_relation_paths(question))
+        .map(|s| {
+            let trimmed = s.trim_start_matches("[Связи графа: ").trim_end_matches(']');
+            trimmed.split("; ").map(String::from).collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let model_name = chat.model_path.lock().unwrap().clone().unwrap_or_default();
-    let event = ChatEvent::Sources { id, normalized: normalized.clone(), sources: sources.clone(), prompt: prompt.clone() };
+    let event = ChatEvent::Sources {
+        id,
+        normalized: normalized.clone(),
+        sources: sources.clone(),
+        prompt: prompt.clone(),
+        graph_relations: graph_relations.clone(),
+    };
     chat.update(id, event, |m| {
         m.normalized = normalized.clone();
         m.sources = sources;
         m.prompt = prompt.clone();
         m.model = model_name;
+        m.graph_relations = graph_relations;
     });
 
     // ответа в источниках нет — отказ без модели (её отказы ненадёжны: то выдумывает, то отказывается зря)

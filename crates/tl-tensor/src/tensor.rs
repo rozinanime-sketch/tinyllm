@@ -114,6 +114,8 @@ pub(crate) enum Op {
     SiluMul(Tensor, Tensor),
     /// Повторение KV-голов: x [B, H_kv, T, D] -> [B, H_kv * groups, T, D] (Grouped-Query Attention).
     RepeatKv(Tensor, usize),
+    /// FlashAttention причинное внимание: Q [B, H_q, T, D], K [B, H_kv, T, D], V [B, H_kv, T, D], scale.
+    FlashAttnCausal(Tensor, Tensor, Tensor, f32),
 }
 
 impl Op {
@@ -151,6 +153,7 @@ impl Op {
             Op::Rope(..) => "rope",
             Op::SiluMul(..) => "silu_mul",
             Op::RepeatKv(..) => "repeat_kv",
+            Op::FlashAttnCausal(..) => "flash_attn_causal",
         }
     }
 
@@ -160,6 +163,7 @@ impl Op {
             Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::MatMul(a, b) => {
                 vec![a, b]
             }
+            Op::FlashAttnCausal(q, k, v, _) => vec![q, k, v],
             Op::PointerMix(z, s, c, _) => vec![z, s, c],
             Op::RmsNorm(x, gamma, _) => vec![x, gamma],
             Op::Rope(x, _, _, _) => vec![x],

@@ -1,0 +1,295 @@
+//! PagedAttention: виртуальная страничная память KV-кэша (vLLM-стиль) на чистом Rust.
+//!
+//! Вместо непрерывного выделения буфера памяти максимальной длины `max_seq_len`,
+//! память для ключей (K) и значений (V) разбивается на блоки фиксированного размера
+//! (например, 16 токенов). Таблица страниц (`block_table`) сопоставляет логические
+//! позиции токенов с физическими блоками из общего пула `BlockPool`.
+//!
+//! Это исключает фрагментацию памяти и позволяет экономить до 50–70% RAM/VRAM
+//! при параллельной генерации нескольких сессий.
+
+use crate::Config;
+
+/// Размер блока по умолчанию (16 токенов на блок).
+pub const DEFAULT_BLOCK_SIZE: usize = 16;
+
+/// Физический блок памяти KV-кэша для одного слоя модели.
+#[derive(Clone, Debug)]
+pub struct PagedBlock {
+    pub block_size: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    /// Ключи: [block_size, heads, head_dim]
+    pub k: Vec<f32>,
+    /// Значения: [block_size, heads, head_dim]
+    pub v: Vec<f32>,
+}
+
+impl PagedBlock {
+    pub fn new(block_size: usize, heads: usize, head_dim: usize) -> Self {
+        let n = block_size * heads * head_dim;
+        PagedBlock {
+            block_size,
+            heads,
+            head_dim,
+            k: vec![0.0; n],
+            v: vec![0.0; n],
+        }
+    }
+
+    #[inline]
+    fn offset(&self, token_idx: usize, head: usize) -> usize {
+        (token_idx * self.heads + head) * self.head_dim
+    }
+
+    #[inline]
+    pub fn write(&mut self, token_idx: usize, head: usize, k_src: &[f32], v_src: &[f32]) {
+        let off = self.offset(token_idx, head);
+        self.k[off..off + self.head_dim].copy_from_slice(k_src);
+        self.v[off..off + self.head_dim].copy_from_slice(v_src);
+    }
+
+    #[inline]
+    pub fn read_k(&self, token_idx: usize, head: usize) -> &[f32] {
+        let off = self.offset(token_idx, head);
+        &self.k[off..off + self.head_dim]
+    }
+
+    #[inline]
+    pub fn read_v(&self, token_idx: usize, head: usize) -> &[f32] {
+        let off = self.offset(token_idx, head);
+        &self.v[off..off + self.head_dim]
+    }
+}
+
+/// Пул физических страниц памяти для всех слоёв модели.
+#[derive(Clone, Debug)]
+pub struct BlockPool {
+    pub block_size: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    blocks: Vec<PagedBlock>,
+    free_ids: Vec<usize>,
+}
+
+impl BlockPool {
+    /// Создаёт пул с заранее выделенным числом блоков `num_blocks`.
+    pub fn new(num_blocks: usize, block_size: usize, heads: usize, head_dim: usize) -> Self {
+        let blocks = (0..num_blocks)
+            .map(|_| PagedBlock::new(block_size, heads, head_dim))
+            .collect();
+        let free_ids = (0..num_blocks).rev().collect();
+        BlockPool {
+            block_size,
+            heads,
+            head_dim,
+            blocks,
+            free_ids,
+        }
+    }
+
+    /// Выделяет свободный блок из пула или создаёт новый, если пул исчерпан.
+    pub fn alloc_block(&mut self) -> usize {
+        if let Some(id) = self.free_ids.pop() {
+            id
+        } else {
+            let id = self.blocks.len();
+            self.blocks.push(PagedBlock::new(self.block_size, self.heads, self.head_dim));
+            id
+        }
+    }
+
+    /// Возвращает блок в список свободных.
+    pub fn free_block(&mut self, id: usize) {
+        if id < self.blocks.len() && !self.free_ids.contains(&id) {
+            self.free_ids.push(id);
+        }
+    }
+
+    /// Возвращает набор блоков в список свободных.
+    pub fn free_blocks(&mut self, ids: &[usize]) {
+        for &id in ids {
+            self.free_block(id);
+        }
+    }
+
+    pub fn num_free(&self) -> usize {
+        self.free_ids.len()
+    }
+
+    pub fn total_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub fn block(&self, id: usize) -> &PagedBlock {
+        &self.blocks[id]
+    }
+
+    #[inline]
+    pub fn block_mut(&mut self, id: usize) -> &mut PagedBlock {
+        &mut self.blocks[id]
+    }
+}
+
+/// Страничный KV-кэш одного слоя для конкретной последовательности.
+#[derive(Clone, Debug)]
+pub struct PagedLayerCache {
+    pub heads: usize,
+    pub head_dim: usize,
+    pub block_size: usize,
+    /// Таблица страниц: логический номер блока -> физический индекс в BlockPool
+    pub block_table: Vec<usize>,
+    pub len: usize,
+}
+
+impl PagedLayerCache {
+    pub fn new(heads: usize, head_dim: usize, block_size: usize) -> Self {
+        PagedLayerCache {
+            heads,
+            head_dim,
+            block_size,
+            block_table: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Добавляет один токен `k` и `v` формы `[heads, head_dim]` в страничный кэш.
+    pub fn append_token(&mut self, pool: &mut BlockPool, k: &[f32], v: &[f32]) {
+        let block_idx = self.len / self.block_size;
+        let offset = self.len % self.block_size;
+
+        if block_idx >= self.block_table.len() {
+            let new_block = pool.alloc_block();
+            self.block_table.push(new_block);
+        }
+
+        let physical_id = self.block_table[block_idx];
+        let block = pool.block_mut(physical_id);
+
+        for h in 0..self.heads {
+            let start = h * self.head_dim;
+            let end = start + self.head_dim;
+            block.write(offset, h, &k[start..end], &v[start..end]);
+        }
+
+        self.len += 1;
+    }
+
+    /// Освобождает все блоки последовательности обратно в пул.
+    pub fn release(&mut self, pool: &mut BlockPool) {
+        pool.free_blocks(&self.block_table);
+        self.block_table.clear();
+        self.len = 0;
+    }
+}
+
+/// Полный страничный KV-кэш для всех слоёв модели.
+#[derive(Clone, Debug)]
+pub struct PagedKvCache {
+    pub layers: Vec<PagedLayerCache>,
+}
+
+impl PagedKvCache {
+    pub fn new(cfg: &Config, block_size: usize) -> Self {
+        let layers = (0..cfg.n_layers)
+            .map(|_| PagedLayerCache::new(cfg.n_kv_heads, cfg.head_dim(), block_size))
+            .collect();
+        PagedKvCache { layers }
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.first().map_or(0, |l| l.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn release(&mut self, pool: &mut BlockPool) {
+        for l in &mut self.layers {
+            l.release(pool);
+        }
+    }
+}
+
+/// Выполняет один шаг декодирования PagedAttention с поддержкой GQA и Soft-Capping.
+///
+/// `q`: проекция запроса формы `[n_heads, head_dim]` для текущего токена
+/// `layer_cache`: страничный кэш слоя с `block_table`
+/// `pool`: пул блоков памяти
+/// `soft_cap`: опциональный cap логитов внимания (Gemma 2 style)
+pub fn paged_attention_decode_step(
+    q: &[f32],
+    layer_cache: &PagedLayerCache,
+    pool: &BlockPool,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    soft_cap: Option<f32>,
+    out: &mut [f32],
+) {
+    let len = layer_cache.len;
+    assert!(len > 0, "paged_attention: empty layer cache");
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let gqa_ratio = n_heads / n_kv_heads;
+    let b_size = layer_cache.block_size;
+
+    let mut scores = vec![0.0f32; len];
+
+    for h_q in 0..n_heads {
+        let h_kv = h_q / gqa_ratio;
+        let q_head = &q[h_q * head_dim..(h_q + 1) * head_dim];
+
+        // 1. Расчёт q · k_t для всех t = 0..len по страницам памяти
+        let mut max_score = f32::NEG_INFINITY;
+        for t in 0..len {
+            let b_idx = t / b_size;
+            let offset = t % b_size;
+            let phys_id = layer_cache.block_table[b_idx];
+            let k_t = pool.block(phys_id).read_k(offset, h_kv);
+
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q_head[d] * k_t[d];
+            }
+            let mut score = dot * scale;
+            if let Some(cap) = soft_cap {
+                if cap > 0.0 {
+                    score = cap * (score / cap).tanh();
+                }
+            }
+            scores[t] = score;
+            if score > max_score {
+                max_score = score;
+            }
+        }
+
+        // 2. Онлайн софтмакс по scores
+        let mut sum_exp = 0.0f32;
+        for t in 0..len {
+            let exp = (scores[t] - max_score).exp();
+            scores[t] = exp;
+            sum_exp += exp;
+        }
+        let inv_sum = 1.0 / sum_exp.max(1e-9);
+
+        // 3. Аккумуляция sum(score_t * v_t)
+        let out_head = &mut out[h_q * head_dim..(h_q + 1) * head_dim];
+        for d in 0..head_dim {
+            out_head[d] = 0.0;
+        }
+
+        for t in 0..len {
+            let weight = scores[t] * inv_sum;
+            let b_idx = t / b_size;
+            let offset = t % b_size;
+            let phys_id = layer_cache.block_table[b_idx];
+            let v_t = pool.block(phys_id).read_v(offset, h_kv);
+
+            for d in 0..head_dim {
+                out_head[d] += weight * v_t[d];
+            }
+        }
+    }
+}

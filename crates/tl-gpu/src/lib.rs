@@ -619,6 +619,7 @@ kernels! {
     repeat_kv: "repeat_kv", 2, 3;
     repeat_kv_grad: "repeat_kv_grad", 2, 4;
     flash_attn_causal: "flash_attn_causal", 4, 6;
+    flash_attn_causal_grad: "flash_attn_causal_grad", 8, 6;
 }
 
 /// Функция CUDA и её блок для ядра `name`: у всех вариантов умножения — одно ядро `gemm`
