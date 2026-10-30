@@ -5,10 +5,19 @@
 #
 # Запуск:
 #   KAGGLE_USERNAME=… KAGGLE_KEY=… bash scripts/molab_train_1.5b.sh
-#
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+log() { echo "$(date +%T) $*"; }
+
+log "================================================================="
+log "Запуск обучения 1.53B модели tinyllm (Config::xxl) на GPU"
+log "================================================================="
+
+# Настройка путей
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/cuda/bin:$PATH"
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
 : "${KAGGLE_USERNAME:?нужен KAGGLE_USERNAME}"
 : "${KAGGLE_KEY:?нужен KAGGLE_KEY (или токен KGAT_…)}"
@@ -18,12 +27,27 @@ export DATA=${DATA:-/root/data}
 OUT_ROOT=${OUT_ROOT:-/root/out}
 mkdir -p "$DATA" "$OUT_ROOT"
 
-log() { echo "$(date +%T) $*"; }
+# 1. Проверка системных пакетов glslc / Vulkan (для сборки шейдеров tl-gpu)
+if ! command -v glslc >/dev/null || ! [ -e /usr/include/vulkan/vulkan.h ]; then
+    log "Установка системных пакетов (glslc, shaderc, libvulkan-dev)..."
+    SUDO=$([ "$(id -u)" = 0 ] && echo "" || echo sudo)
+    $SUDO apt-get -qq update >/dev/null 2>&1 || true
+    $SUDO apt-get -qq install -y libvulkan1 libvulkan-dev glslc >/dev/null 2>&1 || \
+    $SUDO apt-get -qq install -y shaderc >/dev/null 2>&1 || true
+fi
 
-log "================================================================="
-log "Запуск обучения 1.53B модели tinyllm (Config::xxl) на GPU"
-log "================================================================="
+# 2. Проверка и установка Rust toolchain (cargo)
+if ! command -v cargo >/dev/null; then
+    log "Rust/cargo не найден. Установка минимального Rust toolchain..."
+    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable >/dev/null 2>&1 || \
+    curl -sSf https://sh.rustup.rs | sh -s -- -y >/dev/null 2>&1
+    [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+[ -n "$(command -v cargo)" ] || { echo "ошибка: cargo не найден в PATH ($PATH)"; exit 1; }
+log "cargo: $(cargo --version)"
 
+# 3. Поиск рабочего nvcc с cicc (NVIDIA CUDA toolkit)
 if [ -z "${NVCC:-}" ]; then
     for n in $(find / -path /proc -prune -o -name nvcc -type f -print 2>/dev/null); do
         [ -x "$(dirname "$n")/../nvvm/bin/cicc" ] && { NVCC=$n; break; }
@@ -39,7 +63,14 @@ done
 export NVCC_PREPEND_FLAGS="$INC"
 log "nvcc: $NVCC ($("$NVCC" --version | tail -1))"
 
-command -v kaggle >/dev/null || python3 -m pip install -q --no-cache-dir kaggle 2>&1 | grep -iv "notice\|warning" || true
+# 4. Проверка kaggle CLI
+if ! command -v kaggle >/dev/null; then
+    log "Установка kaggle CLI..."
+    python3 -m pip install -q --no-cache-dir kaggle 2>&1 | grep -iv "notice\|warning" || true
+    export PATH="$HOME/.local/bin:$PATH"
+fi
+
+# 5. Скачивание датасета с Kaggle
 if [ ! -f "$DATA/arknights-multilingual-8k.bpe" ] || ([ ! -f "$DATA/train.bin" ] && [ ! -f "$DATA/tokens-trilingual/train.bin" ]); then
     log "Загрузка мультиязычного датасета $KAGGLE_USERNAME/tinyllm-trilingual..."
     kaggle datasets download -d "$KAGGLE_USERNAME/tinyllm-trilingual" -p "$DATA" --unzip -q
@@ -52,7 +83,9 @@ else
     TOKENS_DIR="$DATA/tokens-trilingual"
 fi
 
-log "Сборка релиза tl-train..."
+export TL_GPU_BACKEND=${TL_GPU_BACKEND:-cuda}
+
+log "Сборка релиза tl-train (backend $TL_GPU_BACKEND)..."
 cargo build --release -p tl-train
 
 log "== [ЭТАП 1] Претрейнинг 1.53B модели на трилингвальном корпусе..."
