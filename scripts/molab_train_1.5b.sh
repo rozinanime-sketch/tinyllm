@@ -40,13 +40,17 @@ export NVCC_PREPEND_FLAGS="$INC"
 log "nvcc: $NVCC ($("$NVCC" --version | tail -1))"
 
 command -v kaggle >/dev/null || python3 -m pip install -q --no-cache-dir kaggle 2>&1 | grep -iv "notice\|warning" || true
-if [ ! -f "$DATA/arknights-multilingual-8k.bpe" ] || [ ! -f "$DATA/tokens-trilingual/train.bin" ]; then
+if [ ! -f "$DATA/arknights-multilingual-8k.bpe" ] || ([ ! -f "$DATA/train.bin" ] && [ ! -f "$DATA/tokens-trilingual/train.bin" ]); then
     log "Загрузка мультиязычного датасета $KAGGLE_USERNAME/tinyllm-trilingual..."
     kaggle datasets download -d "$KAGGLE_USERNAME/tinyllm-trilingual" -p "$DATA" --unzip -q
 fi
 
 TOKENIZER="$DATA/arknights-multilingual-8k.bpe"
-TOKENS_DIR="$DATA/tokens-trilingual"
+if [ -f "$DATA/train.bin" ]; then
+    TOKENS_DIR="$DATA"
+else
+    TOKENS_DIR="$DATA/tokens-trilingual"
+fi
 
 log "Сборка релиза tl-train..."
 cargo build --release -p tl-train

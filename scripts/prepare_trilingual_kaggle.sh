@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 OUT_DIR="data/kaggle-trilingual-ready"
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/tokens-trilingual"
+mkdir -p "$OUT_DIR"
 
 echo "Копирование файлов для обучения 1.53B модели (Amiya Multilingual)..."
 
@@ -13,8 +13,8 @@ echo "Копирование файлов для обучения 1.53B моде
 cp -v "data/models/arknights-multilingual-8k.bpe" "$OUT_DIR/"
 
 # 2. Трилингвальные бинарные токены (46.2M токенов)
-cp -v "data/tokens-trilingual/train.bin" "$OUT_DIR/tokens-trilingual/"
-cp -v "data/tokens-trilingual/val.bin" "$OUT_DIR/tokens-trilingual/"
+cp -v "data/tokens-trilingual/train.bin" "$OUT_DIR/"
+cp -v "data/tokens-trilingual/val.bin" "$OUT_DIR/"
 
 # 3. Книга 《大地巡旅》 (Terra: A Journey)
 cp -v "data/raw/terra_a_journey_cn.jsonl" "$OUT_DIR/"
@@ -28,7 +28,6 @@ fi
 echo ""
 echo "Готово! Содержимое $OUT_DIR:"
 ls -lh "$OUT_DIR"
-ls -lh "$OUT_DIR/tokens-trilingual"
 
 if command -v kaggle >/dev/null 2>&1 && [ -n "${KAGGLE_USERNAME:-}" ]; then
     printf '{"title": "tinyllm-trilingual", "id": "%s/tinyllm-trilingual", "licenses": [{"name": "other"}]}\n' "$KAGGLE_USERNAME" > "$OUT_DIR/dataset-metadata.json"
