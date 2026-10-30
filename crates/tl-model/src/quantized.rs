@@ -263,8 +263,7 @@ impl QuantizedModel {
             self.forward_step(tok, &mut cache, pos, &mut logits);
         }
 
-        let mut pos = prompt.len();
-        for _ in 0..max_new {
+        for pos in prompt.len()..prompt.len() + max_new {
             if pos >= self.cfg.max_seq_len {
                 break;
             }
@@ -282,7 +281,6 @@ impl QuantizedModel {
 
             out.push(next_tok);
             self.forward_step(next_tok, &mut cache, pos, &mut logits);
-            pos += 1;
         }
 
         out

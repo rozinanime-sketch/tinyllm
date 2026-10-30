@@ -93,8 +93,7 @@ fn paged_attention_decode_matches_standard_attention_calculation() {
         let q_head = &q[h_q * head_dim..(h_q + 1) * head_dim];
 
         let mut scores = Vec::new();
-        for t in 0..num_tokens {
-            let k_t = &all_k[t][h_kv * head_dim..(h_kv + 1) * head_dim];
+        for k_t in all_k.iter().take(num_tokens).map(|k| &k[h_kv * head_dim..(h_kv + 1) * head_dim]) {
             let dot: f32 = q_head.iter().zip(k_t).map(|(a, b)| a * b).sum();
             let mut s = dot * scale;
             s = 10.0 * (s / 10.0).tanh(); // soft cap
@@ -106,8 +105,8 @@ fn paged_attention_decode_matches_standard_attention_calculation() {
         let sum_exp: f32 = exps.iter().sum();
 
         let out_head = &mut ref_out[h_q * head_dim..(h_q + 1) * head_dim];
-        for t in 0..num_tokens {
-            let weight = exps[t] / sum_exp;
+        for (t, &exp) in exps.iter().enumerate() {
+            let weight = exp / sum_exp;
             let v_t = &all_v[t][h_kv * head_dim..(h_kv + 1) * head_dim];
             for d in 0..head_dim {
                 out_head[d] += weight * v_t[d];

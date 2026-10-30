@@ -483,10 +483,7 @@ mod tests {
 
     #[test]
     fn quantize_and_dequantize_roundtrip() {
-        let mut src = vec![0.0f32; 64];
-        for i in 0..64 {
-            src[i] = ((i as f32) - 32.0) * 0.125;
-        }
+        let src: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.125).collect();
 
         let mut blocks = vec![BlockQ8::default(); 2];
         quantize_q8(&src, &mut blocks);
@@ -504,16 +501,12 @@ mod tests {
         let in_dim = 64;
         let out_dim = 32;
 
-        let mut weights = vec![0.0f32; in_dim * out_dim];
-        for i in 0..weights.len() {
-            weights[i] = ((i % 17) as f32 - 8.0) * 0.05;
-        }
+        let weights: Vec<f32> = (0..in_dim * out_dim)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
 
         let qmat = QuantizedMatrixQ8::from_f32(in_dim, out_dim, &weights);
-        let mut x = vec![0.0f32; in_dim];
-        for i in 0..in_dim {
-            x[i] = ((i % 7) as f32 - 3.0) * 0.2;
-        }
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
 
         // 1. Опорный расчет в f32
         let mut expected = vec![0.0f32; out_dim];
@@ -566,10 +559,7 @@ mod tests {
 
     #[test]
     fn quantize_and_dequantize_roundtrip_q4() {
-        let mut src = vec![0.0f32; 64];
-        for i in 0..64 {
-            src[i] = ((i as f32) - 32.0) * 0.125;
-        }
+        let src: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.125).collect();
 
         let mut blocks = vec![BlockQ4::default(); 2];
         quantize_q4(&src, &mut blocks);
@@ -585,12 +575,8 @@ mod tests {
     #[test]
     fn vec_dot_q4_matches_scalar() {
         let n = 256;
-        let mut x = vec![0.0f32; n];
-        let mut w = vec![0.0f32; n];
-        for i in 0..n {
-            x[i] = ((i as f32) * 0.17).sin();
-            w[i] = ((i as f32) * 0.31).cos() * 2.5;
-        }
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin()).collect();
+        let w: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.31).cos() * 2.5).collect();
 
         let mut blocks = vec![BlockQ4::default(); n / Q4_BLOCK_SIZE];
         quantize_q4(&w, &mut blocks);
@@ -610,16 +596,12 @@ mod tests {
         let in_dim = 64;
         let out_dim = 32;
 
-        let mut weights = vec![0.0f32; in_dim * out_dim];
-        for i in 0..weights.len() {
-            weights[i] = ((i % 17) as f32 - 8.0) * 0.05;
-        }
+        let weights: Vec<f32> = (0..in_dim * out_dim)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
 
         let qmat = QuantizedMatrixQ4::from_f32(in_dim, out_dim, &weights);
-        let mut x = vec![0.0f32; in_dim];
-        for i in 0..in_dim {
-            x[i] = ((i % 7) as f32 - 3.0) * 0.2;
-        }
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
 
         let mut expected = vec![0.0f32; out_dim];
         for c in 0..out_dim {

@@ -219,6 +219,7 @@ impl PagedKvCache {
 /// `layer_cache`: страничный кэш слоя с `block_table`
 /// `pool`: пул блоков памяти
 /// `soft_cap`: опциональный cap логитов внимания (Gemma 2 style)
+#[allow(clippy::too_many_arguments)]
 pub fn paged_attention_decode_step(
     q: &[f32],
     layer_cache: &PagedLayerCache,
@@ -243,7 +244,7 @@ pub fn paged_attention_decode_step(
 
         // 1. Расчёт q · k_t для всех t = 0..len по страницам памяти
         let mut max_score = f32::NEG_INFINITY;
-        for t in 0..len {
+        for (t, score_slot) in scores.iter_mut().enumerate() {
             let b_idx = t / b_size;
             let offset = t % b_size;
             let phys_id = layer_cache.block_table[b_idx];
@@ -259,7 +260,7 @@ pub fn paged_attention_decode_step(
                     score = cap * (score / cap).tanh();
                 }
             }
-            scores[t] = score;
+            *score_slot = score;
             if score > max_score {
                 max_score = score;
             }
@@ -267,21 +268,19 @@ pub fn paged_attention_decode_step(
 
         // 2. Онлайн софтмакс по scores
         let mut sum_exp = 0.0f32;
-        for t in 0..len {
-            let exp = (scores[t] - max_score).exp();
-            scores[t] = exp;
+        for s in &mut scores {
+            let exp = (*s - max_score).exp();
+            *s = exp;
             sum_exp += exp;
         }
         let inv_sum = 1.0 / sum_exp.max(1e-9);
 
         // 3. Аккумуляция sum(score_t * v_t)
         let out_head = &mut out[h_q * head_dim..(h_q + 1) * head_dim];
-        for d in 0..head_dim {
-            out_head[d] = 0.0;
-        }
+        out_head.fill(0.0);
 
-        for t in 0..len {
-            let weight = scores[t] * inv_sum;
+        for (t, &s_val) in scores.iter().enumerate() {
+            let weight = s_val * inv_sum;
             let b_idx = t / b_size;
             let offset = t % b_size;
             let phys_id = layer_cache.block_table[b_idx];

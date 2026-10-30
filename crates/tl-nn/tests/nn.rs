@@ -179,14 +179,14 @@ fn clip_grad_norm_scales_down_only_when_needed() {
     let c = Tensor::from_vec(vec![3.0, 4.0], &[2]);
 
     (&p * &c).sum().backward(); // градиент [3, 4], норма 5
-    let norm = clip_grad_norm(&[p.clone()], 1.0);
+    let norm = clip_grad_norm(std::slice::from_ref(&p), 1.0);
     assert!((norm - 5.0).abs() < 1e-5);
     let g = p.grad().unwrap();
     assert!((g[0] - 0.6).abs() < 1e-4 && (g[1] - 0.8).abs() < 1e-4, "{g:?}");
 
     p.zero_grad();
     (&p * &c).sum().backward();
-    clip_grad_norm(&[p.clone()], 10.0);
+    clip_grad_norm(std::slice::from_ref(&p), 10.0);
     assert_eq!(p.grad().unwrap(), vec![3.0, 4.0]);
 }
 
@@ -276,7 +276,7 @@ fn rope_score_depends_only_on_distance() {
 fn rope_gradients() {
     let rope = Rope::new(4, 10000.0);
     let x = Tensor::randn(&[2, 3, 4], 1.0, &mut Rng::new(14)).into_param();
-    gradcheck("rope", &[x.clone()], || probe_loss(&rope.apply(&x, 2), 7));
+    gradcheck("rope", std::slice::from_ref(&x), || probe_loss(&rope.apply(&x, 2), 7));
 }
 
 #[test]
