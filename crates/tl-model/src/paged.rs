@@ -182,6 +182,34 @@ impl PagedLayerCache {
         self.block_table.clear();
         self.len = 0;
     }
+
+    /// Реализует политику StreamingLLM (Attention Sinks + Sliding Window).
+    /// Если число блоков превышает `max_blocks`:
+    /// сохраняет первые `sink_blocks` (якоря внимания) и последние `window_blocks`,
+    /// а промежуточные блоки возвращает в `pool`.
+    pub fn evict_streaming(&mut self, pool: &mut BlockPool, sink_blocks: usize, window_blocks: usize) {
+        let max_blocks = sink_blocks + window_blocks;
+        if self.block_table.len() <= max_blocks || sink_blocks >= self.block_table.len() {
+            return;
+        }
+
+        let total_blocks = self.block_table.len();
+        let num_evict = total_blocks - max_blocks;
+        let evict_start = sink_blocks;
+        let evict_end = sink_blocks + num_evict;
+
+        // Возвращаем вытесненные блоки в пул
+        for &block_id in &self.block_table[evict_start..evict_end] {
+            pool.free_block(block_id);
+        }
+
+        // Удаляем вытесненные блоки из таблицы страниц
+        self.block_table.drain(evict_start..evict_end);
+
+        // Корректируем логическую длину кэша
+        let tokens_evicted = num_evict * self.block_size;
+        self.len = self.len.saturating_sub(tokens_evicted);
+    }
 }
 
 /// Полный страничный KV-кэш для всех слоёв модели.
@@ -209,6 +237,13 @@ impl PagedKvCache {
     pub fn release(&mut self, pool: &mut BlockPool) {
         for l in &mut self.layers {
             l.release(pool);
+        }
+    }
+
+    /// Реализует политику StreamingLLM (Attention Sinks + Sliding Window) для всех слоёв кэша.
+    pub fn evict_streaming(&mut self, pool: &mut BlockPool, sink_blocks: usize, window_blocks: usize) {
+        for l in &mut self.layers {
+            l.evict_streaming(pool, sink_blocks, window_blocks);
         }
     }
 }
@@ -328,6 +363,21 @@ impl<'m> PagedSession<'m> {
         let logits = self.model.forward_paged_step(next_tok, &mut self.cache, pool);
         self.last_logits = Some(logits.clone());
         logits
+    }
+
+    /// Генерирует токен с автоматическим сжатием StreamingLLM Attention Sinks при превышении `max_tokens`.
+    pub fn step_streaming(
+        &mut self,
+        pool: &mut BlockPool,
+        next_tok: usize,
+        max_tokens: usize,
+        sink_blocks: usize,
+        window_blocks: usize,
+    ) -> Vec<f32> {
+        if self.cache.len() >= max_tokens {
+            self.cache.evict_streaming(pool, sink_blocks, window_blocks);
+        }
+        self.step(pool, next_tok)
     }
 
     /// Освобождает страницы памяти сессии обратно в общий пул

@@ -176,3 +176,34 @@ fn paged_session_matches_standard_model_forward_cached() {
     paged_session.release(&mut pool);
     assert!(pool.num_free() >= initial_free);
 }
+
+#[test]
+fn streaming_llm_attention_sinks_eviction() {
+    let mut pool = BlockPool::new(16, 4, 2, 8);
+    let mut layer = PagedLayerCache::new(2, 8, 4);
+
+    let k = vec![1.0; 2 * 8];
+    let v = vec![1.0; 2 * 8];
+
+    // Добавляем 20 токенов (5 блоков по 4 токена)
+    for _ in 0..20 {
+        layer.append_token(&mut pool, &k, &v);
+    }
+    assert_eq!(layer.block_table.len(), 5);
+    assert_eq!(layer.len, 20);
+    assert_eq!(pool.num_free(), 16 - 5);
+
+    let initial_sink = layer.block_table[0];
+    let recent_b3 = layer.block_table[3];
+    let recent_b4 = layer.block_table[4];
+
+    // Применяем StreamingLLM: сохраняем 1 блок-якорь и 2 последних блока (итого 3 блока, 2 средних блока вытесняются)
+    layer.evict_streaming(&mut pool, 1, 2);
+
+    assert_eq!(layer.block_table.len(), 3);
+    assert_eq!(layer.block_table[0], initial_sink);
+    assert_eq!(layer.block_table[1], recent_b3);
+    assert_eq!(layer.block_table[2], recent_b4);
+    assert_eq!(layer.len, 12); // 3 * 4 токена
+    assert_eq!(pool.num_free(), 16 - 3); // 2 блока вернулись в пул!
+}

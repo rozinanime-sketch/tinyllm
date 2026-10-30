@@ -18,6 +18,7 @@ mod copy;
 pub mod lookup;
 pub mod paged;
 pub mod quantized;
+pub mod grammar;
 
 use tl_nn::{Embedding, Linear, Module, RMSNorm, Rope, SwiGLU};
 use tl_tensor::{Rng, Tensor};
@@ -25,6 +26,7 @@ use tl_tensor::{Rng, Tensor};
 pub use checkpoint::CheckpointError;
 pub use batch::{greedy_no_repeat, LOOP_MAX_PERIOD};
 pub use copy::CopyHead;
+pub use grammar::{JsonGrammar, FsmState};
 pub use lookup::PromptLookup;
 pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, PagedSession, DEFAULT_BLOCK_SIZE};
 pub use quantized::QuantizedModel;

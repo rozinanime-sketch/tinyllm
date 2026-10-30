@@ -1,0 +1,90 @@
+use std::fs;
+use tl_convert::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, parse_safetensors, safetensors_to_tlm, serialize_safetensors, tlm_to_safetensors};
+use tl_model::{Config, Model};
+use tl_tensor::Rng;
+
+#[test]
+fn test_f16_and_bf16_conversion() {
+    let test_values = [0.0f32, 1.0, -1.0, 0.5, 2.5, -3.125, 42.0, 0.001953125];
+
+    for &v in &test_values {
+        let f16_val = f32_to_f16(v);
+        let back_f16 = f16_to_f32(f16_val);
+        assert!((v - back_f16).abs() < 1e-3, "f16 failed for {v}: got {back_f16}");
+
+        let bf16_val = f32_to_bf16(v);
+        let back_bf16 = bf16_to_f32(bf16_val);
+        assert!((v - back_bf16).abs() < 1e-2, "bf16 failed for {v}: got {back_bf16}");
+    }
+}
+
+#[test]
+fn test_safetensors_serialization_and_parsing() {
+    let tensors = vec![
+        ("weight1".to_string(), vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ("bias".to_string(), vec![3], vec![0.1, 0.2, 0.3]),
+    ];
+
+    let bytes = serialize_safetensors(&tensors);
+    let parsed = parse_safetensors(&bytes).expect("parsing failed");
+
+    assert_eq!(parsed.len(), 2);
+    let (s1, d1) = &parsed["weight1"];
+    assert_eq!(s1, &[2, 3]);
+    assert_eq!(d1, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+    let (s2, d2) = &parsed["bias"];
+    assert_eq!(s2, &[3]);
+    for (a, b) in d2.iter().zip(&[0.1f32, 0.2, 0.3]) {
+        assert!((a - b).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn test_tlm_and_safetensors_roundtrip() {
+    let dir = std::env::temp_dir().join("tl_convert_test");
+    fs::create_dir_all(&dir).unwrap();
+
+    let tlm_path1 = dir.join("model_initial.tlm");
+    let sf_path = dir.join("model.safetensors");
+    let tlm_path2 = dir.join("model_restored.tlm");
+
+    // 1. Создаем небольшую модель и сохраняем в .tlm
+    let cfg = Config::debug(128);
+    let mut rng = Rng::new(42);
+    let model = Model::new(cfg, &mut rng);
+    model.save(&tlm_path1).unwrap();
+
+    // 2. Конвертируем .tlm -> SafeTensors
+    tlm_to_safetensors(&tlm_path1, &sf_path).unwrap();
+    assert!(sf_path.exists());
+
+    // 3. Конвертируем SafeTensors -> .tlm
+    safetensors_to_tlm(&sf_path, None, &tlm_path2).unwrap();
+    assert!(tlm_path2.exists());
+
+    // 4. Загружаем обе модели и проверяем идентичность параметров
+    let m1 = Model::load(&tlm_path1).unwrap();
+    let m2 = Model::load(&tlm_path2).unwrap();
+
+    let p1 = m1.named_parameters();
+    let p2 = m2.named_parameters();
+
+    assert_eq!(p1.len(), p2.len());
+    for ((n1, t1), (n2, t2)) in p1.iter().zip(p2.iter()) {
+        assert_eq!(n1, n2);
+        assert_eq!(t1.shape(), t2.shape());
+        let d1 = t1.data();
+        let d2 = t2.data();
+        assert_eq!(d1.len(), d2.len());
+        for (idx, (a, b)) in d1.iter().zip(d2.iter()).enumerate() {
+            assert_eq!(*a, *b, "mismatch at index {idx} in parameter {n1}");
+        }
+    }
+
+    // Очистка временных файлов
+    let _ = fs::remove_file(tlm_path1);
+    let _ = fs::remove_file(sf_path);
+    let _ = fs::remove_file(tlm_path2);
+    let _ = fs::remove_dir(dir);
+}
