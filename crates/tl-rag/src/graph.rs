@@ -457,6 +457,133 @@ impl LoreGraph {
         Some(format!("{query} {}", new_terms.join(" ")))
     }
 
+    /// Синтезирует цепочки связей графа в фактологический контекст для модели (GraphRAG Context Synthesis).
+    /// Преобразует многошаговые отношения сущностей (отряды, командиры, семьи, фракции) в компактные факты:
+    /// `"[Связи графа: Kroos -> Отряд: Reserve Op Team A1 -> Командир: Fang]"`
+    pub fn synthesize_relation_paths(&self, query: &str) -> Option<String> {
+        let q_lower = query.to_lowercase();
+
+        // 1. Поиск сущностей, присутствующих в вопросе
+        let mut found_entities = Vec::new();
+        for name in self.nodes.keys() {
+            if name.len() >= 3 && q_lower.contains(&name.to_lowercase()) {
+                found_entities.push(name.clone());
+            }
+        }
+        for (alias, canonical) in &self.aliases {
+            if alias.len() >= 3 && q_lower.contains(alias) && !found_entities.contains(canonical) {
+                found_entities.push(canonical.clone());
+            }
+        }
+        found_entities.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        if found_entities.is_empty() {
+            return None;
+        }
+
+        let asks_leader = q_lower.contains("leader")
+            || q_lower.contains("captain")
+            || q_lower.contains("commander")
+            || q_lower.contains("командир")
+            || q_lower.contains("лидер")
+            || q_lower.contains("глава")
+            || q_lower.contains("капитан")
+            || q_lower.contains("руковод");
+
+        let asks_team = q_lower.contains("squad")
+            || q_lower.contains("team")
+            || q_lower.contains("teammate")
+            || q_lower.contains("отряд")
+            || q_lower.contains("напарник")
+            || q_lower.contains("сослужив");
+
+        let asks_faction = q_lower.contains("faction")
+            || q_lower.contains("organization")
+            || q_lower.contains("organisation")
+            || q_lower.contains("фракци")
+            || q_lower.contains("организаци");
+
+        let asks_family = q_lower.contains("sister")
+            || q_lower.contains("brother")
+            || q_lower.contains("family")
+            || q_lower.contains("relative")
+            || q_lower.contains("sibling")
+            || q_lower.contains("father")
+            || q_lower.contains("mother")
+            || q_lower.contains("сестр")
+            || q_lower.contains("брат")
+            || q_lower.contains("семь")
+            || q_lower.contains("родствен");
+
+        if !asks_leader && !asks_team && !asks_faction && !asks_family {
+            return None;
+        }
+
+        let mut paths = Vec::new();
+
+        for entity in &found_entities {
+            let mut entity_paths = Vec::new();
+
+            if asks_leader {
+                // Многошаговый путь: Персонаж -> Отряд -> Командир
+                let teams = self.get_targets(entity, Relation::MemberOf);
+                for t in &teams {
+                    let leaders = self.get_targets(t, Relation::LedBy);
+                    for l in &leaders {
+                        entity_paths.push(format!("{entity} -> Отряд: {t} -> Командир: {l}"));
+                    }
+                }
+                // Прямое руководство организацией/отрядом
+                let direct_leaders = self.get_targets(entity, Relation::LedBy);
+                for l in &direct_leaders {
+                    entity_paths.push(format!("{entity} -> Лидер/Командир: {l}"));
+                }
+                let commands = self.get_targets(entity, Relation::LeaderOf);
+                for c in &commands {
+                    entity_paths.push(format!("{entity} -> Командует: {c}"));
+                }
+            }
+
+            if asks_team {
+                let teams = self.get_targets(entity, Relation::MemberOf);
+                for t in &teams {
+                    let mut mates = self.get_targets(t, Relation::HasMember);
+                    mates.retain(|m| m != entity);
+                    // Перечисляем состав только для тактических отрядов (squad <= 6 человек),
+                    // чтобы не раздувать контекст перечислением сотен операторов фракции
+                    if !mates.is_empty() && mates.len() <= 6 {
+                        entity_paths.push(format!("{entity} -> Отряд: {t} (Состав: {})", mates.join(", ")));
+                    } else if mates.len() <= 6 {
+                        entity_paths.push(format!("{entity} -> Отряд: {t}"));
+                    }
+                }
+            }
+
+            if asks_faction {
+                let factions = self.get_targets(entity, Relation::MemberOf);
+                for f in &factions {
+                    entity_paths.push(format!("{entity} -> Организация/Фракция: {f}"));
+                }
+            }
+
+            if asks_family {
+                let relatives = self.get_targets(entity, Relation::Family);
+                if !relatives.is_empty() {
+                    entity_paths.push(format!("{entity} -> Семья/Родственники: {}", relatives.join(", ")));
+                }
+            }
+
+            paths.extend(entity_paths);
+        }
+
+        if paths.is_empty() {
+            return None;
+        }
+
+        paths.sort();
+        paths.dedup();
+        Some(format!("[Связи графа: {}]", paths.join("; ")))
+    }
+
     /// Инициализация ключевых канонических связей лора Arknights.
     fn populate_canonical_arknights_relations(&mut self) {
         // --- 1. Reserve Op Teams (Отряды резерва Родоса) ---
@@ -763,5 +890,26 @@ mod tests {
         // Граф содержит сущности как из канонических отрядов, так и из хранилища (если доступно)
         assert!(g.node_count() >= 50, "nodes: {}", g.node_count());
         assert!(g.edge_count() >= 100, "edges: {}", g.edge_count());
+    }
+
+    #[test]
+    fn relation_path_synthesis_multi_hop_for_graph_rag() {
+        let g = LoreGraph::new();
+
+        // 1. Многошаговый вопрос о командире Кроос через отряд
+        let q1 = "Кто командир отряда, где служит Кроос?";
+        let synth1 = g.synthesize_relation_paths(q1).expect("should synthesize graph context");
+        assert!(synth1.contains("Kroos -> Отряд: Reserve Op Team A1 -> Командир: Fang"), "got: {synth1}");
+
+        // 2. Вопрос о родственниках Cliffheart
+        let q2 = "Who is the sister of Cliffheart?";
+        let synth2 = g.synthesize_relation_paths(q2).expect("should synthesize graph context");
+        assert!(synth2.contains("Cliffheart -> Семья/Родственники:"), "got: {synth2}");
+        assert!(synth2.contains("Pramanix"), "got: {synth2}");
+
+        // 3. Вопрос о руководителе фракции
+        let q3 = "Who is the leader of Penguin Logistics?";
+        let synth3 = g.synthesize_relation_paths(q3).expect("should synthesize graph context");
+        assert!(synth3.contains("Penguin Logistics -> Лидер/Командир: Emperor"), "got: {synth3}");
     }
 }

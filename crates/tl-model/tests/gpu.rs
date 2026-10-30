@@ -18,6 +18,9 @@ fn cfg(copy_head: bool) -> Config {
         norm_eps: 1e-5,
         copy_head,
         qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
     }
 }
 

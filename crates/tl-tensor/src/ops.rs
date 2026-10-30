@@ -269,6 +269,14 @@ impl Tensor {
         self.unary(f32::tanh, Op::Tanh(self.clone()))
     }
 
+    /// Мягкое ограничение логитов: cap * tanh(self / cap) (Gemma 2 style logit soft-capping).
+    pub fn soft_cap(&self, cap: f32) -> Tensor {
+        if cap <= 0.0 {
+            return self.clone();
+        }
+        self.mul_scalar(1.0 / cap).tanh().mul_scalar(cap)
+    }
+
     pub fn relu(&self) -> Tensor {
         self.unary(|x| if x > 0.0 { x } else { 0.0 }, Op::Relu(self.clone()))
     }

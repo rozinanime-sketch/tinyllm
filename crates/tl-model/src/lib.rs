@@ -16,6 +16,7 @@ mod batch;
 mod checkpoint;
 mod copy;
 pub mod lookup;
+pub mod quantized;
 
 use tl_nn::{Embedding, Linear, Module, RMSNorm, Rope, SwiGLU};
 use tl_tensor::{Rng, Tensor};
@@ -24,6 +25,8 @@ pub use checkpoint::CheckpointError;
 pub use batch::{greedy_no_repeat, LOOP_MAX_PERIOD};
 pub use copy::CopyHead;
 pub use lookup::PromptLookup;
+pub use quantized::QuantizedModel;
+pub use tl_nn::RopeScaling;
 use copy::CopyCache;
 
 const INIT_STD: f32 = 0.02;
@@ -48,6 +51,12 @@ pub struct Config {
     pub copy_head: bool,
     /// Смещения (bias) в проекциях внимания Q, K, V (как в Qwen 2.5).
     pub qkv_bias: bool,
+    /// Мягкое ограничение логитов внимания: cap * tanh(scores / cap) (как в Gemma 2).
+    pub attn_logit_soft_cap: Option<f32>,
+    /// Мягкое ограничение финальных логитов модели: cap * tanh(logits / cap).
+    pub final_logit_soft_cap: Option<f32>,
+    /// Масштабирование позиций RoPE для расширения контекста (Linear или YaRN).
+    pub rope_scaling: Option<RopeScaling>,
 }
 
 impl Config {
@@ -65,6 +74,9 @@ impl Config {
             norm_eps: 1e-5,
             copy_head: false,
             qkv_bias: false,
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
+            rope_scaling: None,
         }
     }
 
@@ -83,6 +95,9 @@ impl Config {
             norm_eps: 1e-5,
             copy_head: false,
             qkv_bias: false,
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
+            rope_scaling: None,
         }
     }
 
@@ -100,6 +115,9 @@ impl Config {
             norm_eps: 1e-5,
             copy_head: false,
             qkv_bias: false,
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
+            rope_scaling: None,
         }
     }
 
@@ -118,6 +136,9 @@ impl Config {
             norm_eps: 1e-5,
             copy_head: false,
             qkv_bias: false,
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
+            rope_scaling: None,
         }
     }
 
@@ -135,6 +156,9 @@ impl Config {
             norm_eps: 1e-5,
             copy_head: false,
             qkv_bias: false,
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
+            rope_scaling: None,
         }
     }
 
@@ -153,6 +177,9 @@ impl Config {
             norm_eps: 1e-5,
             copy_head: false,
             qkv_bias: false,
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
+            rope_scaling: None,
         }
     }
 
@@ -203,6 +230,7 @@ pub struct Attention {
     pub wo: Linear,
     n_heads: usize,
     n_kv_heads: usize,
+    attn_logit_soft_cap: Option<f32>,
 }
 
 impl Attention {
@@ -220,6 +248,7 @@ impl Attention {
             wo: lin(d, d, false, out_std, rng),
             n_heads: cfg.n_heads,
             n_kv_heads: cfg.n_kv_heads,
+            attn_logit_soft_cap: cfg.attn_logit_soft_cap,
         }
     }
 
@@ -240,8 +269,15 @@ impl Attention {
         };
 
         // [B, H, T, T]: насколько токен i «смотрит» на токен j; будущее закрыто маской.
-        // Масштаб, маска и softmax — одна операция: матрицы [B, H, T, T] самые большие в модели
-        let attn = q.matmul(&k.transpose()).causal_softmax(1.0 / (dh as f32).sqrt());
+        // Мягкое ограничение логитов cap * tanh(scores / cap) предотвращает взрыв градиентов при обучении
+        let scale = 1.0 / (dh as f32).sqrt();
+        let attn = match self.attn_logit_soft_cap {
+            Some(cap) if cap > 0.0 => {
+                let scores = q.matmul(&k.transpose()).mul_scalar(scale).soft_cap(cap);
+                scores.causal_softmax(1.0)
+            }
+            _ => q.matmul(&k.transpose()).causal_softmax(scale),
+        };
         let out = attn.matmul(&v); // [B, H, T, Dh]
         let merged = out.permute(&[0, 2, 1, 3]).reshape(&[b, t, d]);
         self.wo.forward(&merged)
@@ -273,7 +309,12 @@ impl Attention {
             .map(|idx| if idx % total > start + idx / total { f32::NEG_INFINITY } else { 0.0 })
             .collect();
         let mask = Tensor::from_vec(mask, &[t, total]);
-        let scores = &q.matmul(&keys.transpose()).mul_scalar(1.0 / (dh as f32).sqrt()) + &mask;
+        let scale = 1.0 / (dh as f32).sqrt();
+        let scores = &q.matmul(&keys.transpose()).mul_scalar(scale) + &mask;
+        let scores = match self.attn_logit_soft_cap {
+            Some(cap) if cap > 0.0 => scores.soft_cap(cap),
+            _ => scores,
+        };
         let out = scores.softmax().matmul(&values);
         self.wo.forward(&out.permute(&[0, 2, 1, 3]).reshape(&[1, t, d]))
     }
@@ -285,16 +326,16 @@ impl Attention {
 
 /// Ключи и значения одного слоя для уже обработанных токенов, отдельно по головам.
 pub struct LayerCache {
-    heads: usize,
-    head_dim: usize,
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
-    len: usize,
+    pub(crate) heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) k: Vec<Vec<f32>>,
+    pub(crate) v: Vec<Vec<f32>>,
+    pub(crate) len: usize,
 }
 
 impl LayerCache {
     /// `k`, `v` — данные формы [1, H, t, Dh].
-    fn append(&mut self, k: &[f32], v: &[f32], t: usize) {
+    pub(crate) fn append(&mut self, k: &[f32], v: &[f32], t: usize) {
         let block = t * self.head_dim;
         for h in 0..self.heads {
             self.k[h].extend_from_slice(&k[h * block..(h + 1) * block]);
@@ -323,7 +364,7 @@ impl LayerCache {
 
 /// KV-кэш всей модели: генерация нового токена не пересчитывает весь контекст.
 pub struct KvCache {
-    layers: Vec<LayerCache>,
+    pub(crate) layers: Vec<LayerCache>,
     copy: CopyCache,
 }
 
@@ -442,14 +483,22 @@ impl Model {
         let tok_emb = Embedding::new(cfg.vocab_size, cfg.d_model, rng);
         // голова создаётся последней: веса остальных частей при том же сиде не меняются
         let copy = cfg.copy_head.then(|| CopyHead::new(&cfg, rng));
+        let mut rope = Rope::new(cfg.head_dim(), cfg.rope_base);
+        rope.scaling = cfg.rope_scaling;
         Model {
             tok_emb,
             blocks,
             norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
             copy,
-            rope: Rope::new(cfg.head_dim(), cfg.rope_base),
+            rope,
             cfg,
         }
+    }
+
+    /// Устанавливает динамическое масштабирование контекста RoPE (Linear или YaRN).
+    pub fn set_rope_scaling(&mut self, scaling: Option<RopeScaling>) {
+        self.cfg.rope_scaling = scaling;
+        self.rope.scaling = scaling;
     }
 
     /// Переносит параметры на видеокарту: дальше прямой и обратный проходы и шаг
@@ -488,7 +537,12 @@ impl Model {
         }
         // выход использует ту же матрицу, что и вход: токен, похожий на вектор x, получает высокий логит
         let h = self.norm.forward(&x);
-        let logits = h.matmul(&self.tok_emb.weight.transpose());
+        let mut logits = h.matmul(&self.tok_emb.weight.transpose());
+        if let Some(cap) = self.cfg.final_logit_soft_cap {
+            if cap > 0.0 {
+                logits = logits.soft_cap(cap);
+            }
+        }
         match &self.copy {
             Some(copy) => copy.forward(&h, &logits, ids),
             None => logits,
@@ -534,6 +588,13 @@ impl Model {
             let hv = h_last.to_vec();
             let mut logits = vec![0.0f32; self.cfg.vocab_size];
             tl_tensor::gemm(&hv, false, &self.tok_emb.weight.data(), true, &mut logits, 1, d, self.cfg.vocab_size);
+            if let Some(cap) = self.cfg.final_logit_soft_cap {
+                if cap > 0.0 {
+                    for l in &mut logits {
+                        *l = cap * (*l / cap).tanh();
+                    }
+                }
+            }
             match &self.copy {
                 Some(copy) => {
                     copy.append(&self.norm.forward(&x), ids, &mut cache.copy);
@@ -574,6 +635,13 @@ impl Model {
         let d = self.cfg.d_model;
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
         tl_tensor::gemm(hv, false, &self.tok_emb.weight.data(), true, &mut logits, 1, d, self.cfg.vocab_size);
+        if let Some(cap) = self.cfg.final_logit_soft_cap {
+            if cap > 0.0 {
+                for l in &mut logits {
+                    *l = cap * (*l / cap).tanh();
+                }
+            }
+        }
         match &self.copy {
             Some(copy) => {
                 let h_pos = Tensor::from_vec(hv.to_vec(), &[1, d]);

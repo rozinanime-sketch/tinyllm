@@ -78,8 +78,12 @@ pub fn select_sources(
     hits: &[Hit],
 ) -> (Vec<String>, Vec<Hit>) {
     let mut used: Vec<Hit> = hits.iter().take(n_sources).cloned().collect();
+    let graph_fact = crate::graph::CANONICAL_GRAPH.synthesize_relation_paths(question);
     loop {
-        let sources: Vec<String> = used.iter().map(|h| compress(query, &h.text, source_words)).collect();
+        let mut sources: Vec<String> = used.iter().map(|h| compress(query, &h.text, source_words)).collect();
+        if let Some(fact) = &graph_fact {
+            sources.insert(0, fact.clone());
+        }
         let fits = tok.encode(&format_prompt(&sources, question)).len() + ANSWER_RESERVE <= ctx;
         if fits || used.len() <= 1 {
             return (sources, used);
@@ -152,5 +156,19 @@ mod tests {
         assert!(model.tok.encode(&prompt).len() + ANSWER_RESERVE <= 220);
         // ответ генерируется (модель случайная, важно лишь, что цепочка работает)
         assert!(model.complete(&prompt).is_ok());
+    }
+
+    #[test]
+    fn graph_rag_prepends_relation_facts_into_sources() {
+        let hits = [hit("Operator file: Fang", "[Role] Vanguard\nLeader of Reserve Op Team A1")];
+        let model = own(4096);
+        let q = "Who is the leader of the squad Kroos belongs to?";
+        let (prompt, used) = model.prompt(q, q, &hits);
+
+        assert_eq!(used.len(), 1);
+        // [1] содержит связи графа
+        assert!(prompt.contains("Kroos -> Отряд: Reserve Op Team A1 -> Командир: Fang"), "got: {prompt}");
+        // [2] содержит текстовый фрагмент
+        assert!(prompt.contains("[2] Operator file: Fang"), "got: {prompt}");
     }
 }

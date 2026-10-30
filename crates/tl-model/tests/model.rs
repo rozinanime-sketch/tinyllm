@@ -16,6 +16,9 @@ fn tiny() -> Config {
         norm_eps: 1e-5,
         copy_head: false,
         qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
     }
 }
 
@@ -331,5 +334,52 @@ fn save_and_load_roundtrip_with_gqa_and_qkv_bias() {
     assert!(loaded.cfg.qkv_bias);
     let ids = [1, 3, 2];
     assert_eq!(model.forward(&ids, 1).to_vec(), loaded.forward(&ids, 1).to_vec());
+}
+
+#[test]
+fn logit_soft_capping_bounds_values_and_matches_cache() {
+    let cfg = Config {
+        attn_logit_soft_cap: Some(5.0),
+        final_logit_soft_cap: Some(3.0),
+        ..tiny()
+    };
+    let model = Model::new(cfg, &mut Rng::new(77));
+    let ids = [1, 3, 2, 4];
+    let logits = model.forward(&ids, 1).to_vec();
+
+    // Все выходные логиты строго ограничены [-3.0, +3.0]
+    for &l in &logits {
+        assert!(l.abs() <= 3.0, "logit {l} exceeds soft cap 3.0");
+    }
+
+    // Проверяем совпадение с KV-кэшем
+    let full = model.next_token_logits(&ids);
+    let mut cache = tl_model::KvCache::new(&model.cfg);
+    let cached = model.forward_cached(&ids, &mut cache);
+    for (a, b) in cached.iter().zip(&full) {
+        assert!((a - b).abs() < 1e-4, "cached {a} vs full {b}");
+    }
+}
+
+#[test]
+fn save_and_load_roundtrip_with_yarn_rope_scaling() {
+    let cfg = Config {
+        rope_scaling: Some(tl_model::RopeScaling::yarn(4.0, 16)),
+        ..tiny()
+    };
+    let model = Model::new(cfg, &mut Rng::new(88));
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("yarn_rope.tlm");
+    model.save(&path).unwrap();
+    let loaded = Model::load(&path).unwrap();
+    assert_eq!(loaded.cfg, model.cfg);
+    assert!(matches!(loaded.cfg.rope_scaling, Some(tl_model::RopeScaling::Yarn { factor, .. }) if (factor - 4.0).abs() < 1e-5));
+
+    let ids = [1, 4, 3, 2];
+    let full = loaded.next_token_logits(&ids);
+    let mut cache = tl_model::KvCache::new(&loaded.cfg);
+    let cached = loaded.forward_cached(&ids, &mut cache);
+    for (a, b) in cached.iter().zip(&full) {
+        assert!((a - b).abs() < 1e-4, "cached {a} vs full {b}");
+    }
 }
 

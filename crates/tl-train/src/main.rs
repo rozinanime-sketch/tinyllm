@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use tl_model::{Config, Model, Session};
+use tl_model::{Config, Model, QuantizedModel, Session};
 use tl_nn::Module;
 use tl_tensor::Rng;
 use tl_tokenizer::Tokenizer;
@@ -30,9 +30,10 @@ const USAGE: &str = "usage:
   tl-train sft --init <model.tlm> --tokenizer <tok.bpe> [--data DIR (data/sft)] [--eval-qa N (100)]
       same training options; defaults: --steps 2000 --batch 8 --lr 3e-4 --warmup 50 --eval-every 250
       --pad fixed|longest (fixed on GPU): pad every batch to the longest example of the data, or of the batch
+  tl-train orpo --init <model.tlm> --tokenizer <tok.bpe> --data <prefs.jsonl> [--lambda F (0.1)] [--steps N (500)] [--lr F (1e-4)] [--out <out.tlm>]
   tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)] [--gpu true]
   tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
-      [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N] [--speculative]
+      [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N] [--speculative] [--q4]
   tl-train quantize <model.tlm> <out-q8.tlm>   quantize FP32 weights into Q8_0 blocks (~3.5x compression)
   tl-train quantize-q4 <model.tlm> <out-q4.tlm> quantize weights into Q4_0 4-bit blocks (~6.4x compression)";
 
@@ -206,6 +207,60 @@ fn run(args: Vec<String>) -> Result<()> {
                 |m: &Model| if qa_n == 0 { String::new() } else { eval_qa(m, &tok, &eval_ex, qa_n, 0).report() };
             train(&model, &tok, &tr, &va, &cfg, &mut on_eval)?;
         }
+        ["orpo"] => {
+            let data_file = a.opt("data").ok_or("--data <preferences.jsonl> is required")?;
+            let tok = Tokenizer::load(a.opt("tokenizer").ok_or("--tokenizer is required")?)?;
+            let model = model_from_args(&mut a, &tok)?;
+            let lambda = a.get("lambda", 0.1f32)?;
+            let steps = a.get("steps", 500usize)?;
+            let lr = a.get("lr", 1e-4f32)?;
+            let log_every = a.get("log-every", 10usize)?;
+            let out_file = a.opt("out").unwrap_or_else(|| "data/models/orpo.tlm".to_string());
+            a.finish()?;
+
+            let examples = tl_train::load_preference_jsonl(&data_file)?;
+            let mut dataset = Vec::new();
+            for ex in &examples {
+                if let Some(item) = tl_train::TokenizedPreference::from_example(ex, &tok, model.cfg.max_seq_len) {
+                    dataset.push(item);
+                }
+            }
+            println!("loaded {} valid preference pairs from {}", dataset.len(), data_file);
+            if dataset.is_empty() {
+                return Err("no valid preference pairs found".into());
+            }
+
+            let mut opt = tl_nn::AdamW::new(
+                model.parameters(),
+                tl_nn::AdamWConfig {
+                    lr,
+                    weight_decay: 0.01,
+                    ..tl_nn::AdamWConfig::default()
+                },
+            );
+
+            println!("training ORPO for {} steps (lambda={:.2}, lr={:e})...", steps, lambda, lr);
+            let mut rng = tl_tensor::Rng::new(42);
+            for step in 1..=steps {
+                let idx = rng.gen_range(dataset.len());
+                let item = &dataset[idx];
+
+                opt.zero_grad();
+                let (loss, sft, or) = tl_train::orpo_forward(&model, item, lambda);
+                loss.backward();
+                tl_nn::clip_grad_norm(&model.parameters(), 1.0);
+                opt.step();
+
+                if step % log_every == 0 || step == steps {
+                    println!("step {:4}/{}: loss {:.4} (SFT: {:.4}, OR: {:.4})", step, steps, loss.item(), sft, or);
+                }
+            }
+            if let Some(parent) = std::path::Path::new(&out_file).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            model.save(&out_file)?;
+            println!("saved ORPO aligned model to {}", out_file);
+        }
         ["eval-qa", model_path, tok_path, file] => {
             let n = a.get("n", 200usize)?;
             let show = a.get("show", 5usize)?;
@@ -234,8 +289,8 @@ fn run(args: Vec<String>) -> Result<()> {
             };
             let seed = a.get("seed", Rng::new(0).next_u64() ^ now_nanos())?;
             let speculative = a.flag("speculative");
+            let quant_q4 = a.flag("q4") || a.flag("quant");
             a.finish()?;
-            let model = Model::load(model_path)?;
             let tok = Tokenizer::load(tok_path)?;
 
             let mut prompt_ids: Vec<usize> = tok.encode(&prompt).into_iter().map(|t| t as usize).collect();
@@ -247,7 +302,24 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
             let mut out = Utf8Stream::default();
-            if speculative {
+            if quant_q4 {
+                let qmodel = QuantizedModel::load(model_path)?;
+                let t0 = std::time::Instant::now();
+                let generated = qmodel.generate(&prompt_ids, max_new, eot);
+                for &id in &generated {
+                    out.push(tok.token_bytes(id as u32));
+                }
+                out.flush();
+                println!();
+                let elapsed = t0.elapsed().as_secs_f32();
+                eprintln!(
+                    "[Q4_0 in-place inference: generated {} tokens in {:.2}s ({:.1} tok/s)]",
+                    generated.len(),
+                    elapsed,
+                    generated.len() as f32 / elapsed.max(0.001)
+                );
+            } else if speculative {
+                let model = Model::load(model_path)?;
                 let mut session = Session::new(&model);
                 session.feed(&prompt_ids);
                 let (tokens, steps) = session.generate_with_lookup_cb(max_new, eot, 3, 5, |id| {
@@ -262,6 +334,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     tokens.len() as f64 / steps.max(1) as f64
                 );
             } else {
+                let model = Model::load(model_path)?;
                 generate(&model, &prompt_ids, max_new, &sampler, eot, &mut Rng::new(seed), |id| {
                     out.push(tok.token_bytes(id as u32));
                 });

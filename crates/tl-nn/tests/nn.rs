@@ -278,3 +278,52 @@ fn rope_gradients() {
     let x = Tensor::randn(&[2, 3, 4], 1.0, &mut Rng::new(14)).into_param();
     gradcheck("rope", &[x.clone()], || probe_loss(&rope.apply(&x, 2), 7));
 }
+
+#[test]
+fn rope_linear_scaling_scales_angles() {
+    let rope_orig = Rope::new(8, 10000.0);
+    let rope_scaled = Rope::with_scaling(8, 10000.0, tl_nn::RopeScaling::linear(2.0));
+
+    let (c1, s1) = rope_orig.tables(10, 1);
+    let (c2, s2) = rope_scaled.tables(20, 1);
+
+    for (a, b) in c1.to_vec().iter().zip(c2.to_vec().iter()) {
+        assert!((a - b).abs() < 1e-5, "cos mismatch: {a} vs {b}");
+    }
+    for (a, b) in s1.to_vec().iter().zip(s2.to_vec().iter()) {
+        assert!((a - b).abs() < 1e-5, "sin mismatch: {a} vs {b}");
+    }
+}
+
+#[test]
+fn rope_yarn_scaling_blends_frequencies() {
+    let factor = 4.0;
+    let orig_len = 256;
+    let yarn = tl_nn::RopeScaling::yarn(factor, orig_len);
+    let rope = Rope::with_scaling(16, 10000.0, yarn);
+
+    // j = 0: самая высокая частота (freq = 1.0) -> r = 256 * 1.0 / (2pi) ~ 40.74 > beta_fast(32) -> gamma = 1.0 -> freq не меняется
+    let (eff_freq0, mscale0) = rope.freq_and_mscale(0);
+    assert_eq!(eff_freq0, 1.0);
+    assert!((mscale0 - (0.1 * factor.ln() + 1.0)).abs() < 1e-5);
+
+    // j = 7: самая низкая частота -> freq = 10000^(-2*7/16) = 10000^(-0.875) ~ 0.000316 -> r ~ 0.0129 < beta_slow(1.0) -> gamma = 0.0 -> freq делится на factor
+    let (eff_freq7, _) = rope.freq_and_mscale(7);
+    let orig_freq7 = 10000.0f32.powf(-2.0 * 7.0 / 16.0);
+    assert!((eff_freq7 - orig_freq7 / factor).abs() < 1e-6);
+}
+
+#[test]
+fn rope_apply_to_slice_matches_apply() {
+    let rope = Rope::with_scaling(8, 10000.0, tl_nn::RopeScaling::yarn(2.0, 128));
+    let mut rng = Rng::new(55);
+    let x = Tensor::randn(&[1, 8], 1.0, &mut rng);
+    let rotated_tensor = rope.apply(&x, 15);
+
+    let mut slice = x.to_vec();
+    rope.apply_to_slice(&mut slice, 15, 1);
+
+    for (a, b) in rotated_tensor.to_vec().iter().zip(&slice) {
+        assert!((a - b).abs() < 1e-5, "slice mismatch: {a} vs {b}");
+    }
+}

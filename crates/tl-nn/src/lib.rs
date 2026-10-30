@@ -21,4 +21,4 @@ mod rope;
 
 pub use layers::{Embedding, LayerNorm, Linear, Module, RMSNorm, SwiGLU};
 pub use optim::{clip_grad_norm, cosine_lr, AdamW, AdamWConfig};
-pub use rope::Rope;
+pub use rope::{Rope, RopeScaling};

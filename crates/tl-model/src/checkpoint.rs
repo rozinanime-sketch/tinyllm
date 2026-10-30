@@ -51,8 +51,19 @@ fn bad(msg: impl Into<String>) -> CheckpointError {
 
 impl Config {
     fn to_header(&self) -> String {
+        let rope_scale_str = match &self.rope_scaling {
+            None => "none".to_string(),
+            Some(tl_nn::RopeScaling::Linear { factor }) => format!("linear:{factor}"),
+            Some(tl_nn::RopeScaling::Yarn {
+                factor,
+                original_max_seq_len,
+                beta_fast,
+                beta_slow,
+                mscale,
+            }) => format!("yarn:{factor}:{original_max_seq_len}:{beta_fast}:{beta_slow}:{mscale}"),
+        };
         format!(
-            "vocab_size={}\nd_model={}\nn_layers={}\nn_heads={}\nn_kv_heads={}\nd_ff={}\nmax_seq_len={}\nrope_base={}\nnorm_eps={}\ncopy_head={}\nqkv_bias={}\n",
+            "vocab_size={}\nd_model={}\nn_layers={}\nn_heads={}\nn_kv_heads={}\nd_ff={}\nmax_seq_len={}\nrope_base={}\nnorm_eps={}\ncopy_head={}\nqkv_bias={}\nattn_logit_soft_cap={}\nfinal_logit_soft_cap={}\nrope_scaling={}\n",
             self.vocab_size,
             self.d_model,
             self.n_layers,
@@ -64,6 +75,9 @@ impl Config {
             self.norm_eps,
             self.copy_head as u8,
             self.qkv_bias as u8,
+            self.attn_logit_soft_cap.unwrap_or(0.0),
+            self.final_logit_soft_cap.unwrap_or(0.0),
+            rope_scale_str,
         )
     }
 
@@ -82,6 +96,33 @@ impl Config {
             "1" => Ok(true),
             _ => Err(bad("bad 'qkv_bias'")),
         })?;
+        let attn_logit_soft_cap = get("attn_logit_soft_cap").ok().and_then(|v| v.parse().ok()).filter(|&c: &f32| c > 0.0);
+        let final_logit_soft_cap = get("final_logit_soft_cap").ok().and_then(|v| v.parse().ok()).filter(|&c: &f32| c > 0.0);
+        let rope_scaling = get("rope_scaling").ok().and_then(|v| {
+            if v == "none" || v.is_empty() {
+                None
+            } else if let Some(rest) = v.strip_prefix("linear:") {
+                rest.parse::<f32>().ok().map(tl_nn::RopeScaling::linear)
+            } else if let Some(rest) = v.strip_prefix("yarn:") {
+                let parts: Vec<&str> = rest.split(':').collect();
+                if parts.len() == 2 {
+                    let factor = parts[0].parse::<f32>().ok()?;
+                    let orig = parts[1].parse::<usize>().ok()?;
+                    Some(tl_nn::RopeScaling::yarn(factor, orig))
+                } else if parts.len() == 5 {
+                    let factor = parts[0].parse::<f32>().ok()?;
+                    let orig = parts[1].parse::<usize>().ok()?;
+                    let fast = parts[2].parse::<f32>().ok()?;
+                    let slow = parts[3].parse::<f32>().ok()?;
+                    let mscale = parts[4].parse::<f32>().ok()?;
+                    Some(tl_nn::RopeScaling::yarn_with_params(factor, orig, fast, slow, mscale))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
         Ok(Config {
             vocab_size: int("vocab_size")?,
             d_model: int("d_model")?,
@@ -99,6 +140,9 @@ impl Config {
                 _ => Err(bad("bad 'copy_head'")),
             })?,
             qkv_bias,
+            attn_logit_soft_cap,
+            final_logit_soft_cap,
+            rope_scaling,
         })
     }
 }

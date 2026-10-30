@@ -1,4 +1,4 @@
-//! Rotary Position Embedding (RoPE), как в Llama.
+//! Rotary Position Embedding (RoPE), как в Llama, с поддержкой динамического масштабирования контекста (YaRN и Linear).
 //!
 //! Вместо того чтобы прибавлять к токену вектор позиции, RoPE поворачивает
 //! векторы запросов и ключей на угол, зависящий от позиции. Тогда скалярное
@@ -12,15 +12,122 @@
 
 use tl_tensor::Tensor;
 
+/// Метод масштабирования позиционных частот RoPE для расширения контекста.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RopeScaling {
+    /// Линейное растяжение позиций: freq' = freq / factor.
+    Linear { factor: f32 },
+    /// YaRN (Yet another RoPE extensioN): гладкая частотная интерполяция с сохранением
+    /// высокого разрешения для ближних токенов и температурным масштабированием mscale.
+    Yarn {
+        factor: f32,
+        original_max_seq_len: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+        mscale: f32,
+    },
+}
+
+impl RopeScaling {
+    /// Линейное масштабирование с заданным коэффициентом растяжения.
+    pub fn linear(factor: f32) -> Self {
+        assert!(factor > 0.0, "RoPE linear scaling factor must be positive");
+        RopeScaling::Linear { factor }
+    }
+
+    /// YaRN масштабирование со стандартными параметрами (beta_fast=32, beta_slow=1).
+    pub fn yarn(factor: f32, original_max_seq_len: usize) -> Self {
+        assert!(factor > 0.0, "RoPE YaRN factor must be positive");
+        assert!(original_max_seq_len > 0, "RoPE YaRN original_max_seq_len must be positive");
+        let mscale = if factor > 1.0 {
+            0.1 * factor.ln() + 1.0
+        } else {
+            1.0
+        };
+        RopeScaling::Yarn {
+            factor,
+            original_max_seq_len,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            mscale,
+        }
+    }
+
+    /// YaRN масштабирование с явными параметрами частотных границ и mscale.
+    pub fn yarn_with_params(
+        factor: f32,
+        original_max_seq_len: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+        mscale: f32,
+    ) -> Self {
+        RopeScaling::Yarn {
+            factor,
+            original_max_seq_len,
+            beta_fast,
+            beta_slow,
+            mscale,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rope {
     pub head_dim: usize,
     pub base: f32,
+    pub scaling: Option<RopeScaling>,
 }
 
 impl Rope {
     pub fn new(head_dim: usize, base: f32) -> Rope {
         assert!(head_dim.is_multiple_of(2), "RoPE needs an even head dimension, got {head_dim}");
-        Rope { head_dim, base }
+        Rope {
+            head_dim,
+            base,
+            scaling: None,
+        }
+    }
+
+    pub fn with_scaling(head_dim: usize, base: f32, scaling: RopeScaling) -> Rope {
+        assert!(head_dim.is_multiple_of(2), "RoPE needs an even head dimension, got {head_dim}");
+        Rope {
+            head_dim,
+            base,
+            scaling: Some(scaling),
+        }
+    }
+
+    pub fn set_scaling(&mut self, scaling: Option<RopeScaling>) {
+        self.scaling = scaling;
+    }
+
+    /// Вычисляет эффективную частоту и температурный множитель mscale для j-го измерения (0..head_dim/2).
+    pub fn freq_and_mscale(&self, j: usize) -> (f32, f32) {
+        let (d, h) = (self.head_dim, self.head_dim / 2);
+        let i = (j % h) as f32;
+        let freq = self.base.powf(-2.0 * i / d as f32);
+        match self.scaling {
+            None => (freq, 1.0),
+            Some(RopeScaling::Linear { factor }) => (freq / factor, 1.0),
+            Some(RopeScaling::Yarn {
+                factor,
+                original_max_seq_len,
+                beta_fast,
+                beta_slow,
+                mscale,
+            }) => {
+                let r = (original_max_seq_len as f32) * freq / (2.0 * std::f32::consts::PI);
+                let gamma = if r >= beta_fast {
+                    1.0
+                } else if r <= beta_slow {
+                    0.0
+                } else {
+                    (r - beta_slow) / (beta_fast - beta_slow)
+                };
+                let eff_freq = (1.0 - gamma) * (freq / factor) + gamma * freq;
+                (eff_freq, mscale)
+            }
+        }
     }
 
     /// cos и sin углов позиции `pos` (D чисел каждый) — дописываются в `cos`, `sin`.
@@ -28,10 +135,35 @@ impl Rope {
         let (d, h) = (self.head_dim, self.head_dim / 2);
         // обе половины вектора используют одни и те же частоты
         for j in 0..d {
-            let freq = self.base.powf(-2.0 * (j % h) as f32 / d as f32);
+            let (freq, mscale) = self.freq_and_mscale(j % h);
             let angle = pos as f32 * freq;
-            cos.push(angle.cos());
-            sin.push(angle.sin());
+            cos.push(mscale * angle.cos());
+            sin.push(mscale * angle.sin());
+        }
+    }
+
+    /// Поворачивает срез `x` формы `[n_heads, head_dim]` in-place для одной позиции `pos`.
+    pub fn apply_to_slice(&self, x: &mut [f32], pos: usize, n_heads: usize) {
+        let (d, h) = (self.head_dim, self.head_dim / 2);
+        assert_eq!(
+            x.len(),
+            n_heads * d,
+            "RoPE apply_to_slice: length mismatch (got {}, expected {})",
+            x.len(),
+            n_heads * d
+        );
+        for j in 0..h {
+            let (freq, mscale) = self.freq_and_mscale(j);
+            let angle = pos as f32 * freq;
+            let c = mscale * angle.cos();
+            let s = mscale * angle.sin();
+            for head in 0..n_heads {
+                let off = head * d;
+                let v0 = x[off + j];
+                let v1 = x[off + j + h];
+                x[off + j] = v0 * c - v1 * s;
+                x[off + j + h] = v0 * s + v1 * c;
+            }
         }
     }
 
