@@ -113,9 +113,18 @@ fn message(m: ChatMessage) -> impl IntoView {
     });
     view! {
         <article class="message">
-            <div class="question">{m.question.clone()}</div>
-            {rewritten.map(|q| view! { <div class="muted">{format!("понято как: {q}")}</div> })}
-            <div class="answer">{answer_with_links(id, &m.answer)}</div>
+            <div class="user-row">
+                <div class="user-avatar-badge" title="Доктор">"👨‍⚕️"</div>
+                <div class="question">{m.question.clone()}</div>
+            </div>
+            {rewritten.map(|q| view! { <div class="muted small" style="margin-left: 42px;">{format!("понято как: {q}")}</div> })}
+            <div class="assistant-row">
+                <img class="assistant-avatar" src="/avatars/Amiya.png" alt="Amiya" title="Амия · Rhodes Island" />
+                <div class="answer-wrapper">
+                    <div class="assistant-name">"Амия · Rhodes Island"</div>
+                    <div class="answer">{answer_with_links(id, &m.answer)}</div>
+                </div>
+            </div>
             {status}
             {graph_view}
             <div class="sources">{sources}</div>

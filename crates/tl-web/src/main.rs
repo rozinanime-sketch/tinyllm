@@ -117,6 +117,8 @@ async fn main() {
         .route("/api/data/stats", get(data_stats))
         .route("/api/data/search", get(data_search))
         .route("/api/data/aliases", get(data_aliases))
+        .nest_service("/avatars", ServeDir::new("data/avatars"))
+        .nest_service("/lore-images", ServeDir::new("data/lore_images"))
         .fallback_service(ui)
         .with_state(app);
 
