@@ -21,9 +21,10 @@ const USAGE: &str = "usage:
   tl-data aliases [collection]       Russian names from arknights.wiki.gg/ru, checked against our data
   tl-data aliases-cn <gamedata root with cn/ and en/>   Chinese names by game ids (operators, factions, enemies, skills, modules)
   tl-data wiki-characters [preview.txt]   NPC biographies from the English arknights.wiki.gg (trust 3)
+  tl-data wiki-lore [preview.txt]         Factions and locations lore from arknights.wiki.gg (trust 3)
   tl-data stats
   tl-data search <collection> <query...>
-  tl-data export <collection> <out.txt>";
+  tl-data export <collection> <out.txt> [lang]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -127,6 +128,19 @@ fn run(args: &[String]) -> Result<()> {
             let chars: usize = docs.iter().map(|d| d.body.chars().count()).sum();
             println!("saved {n} character documents ({chars} characters), text in {preview}");
         }
+        ["wiki-lore", rest @ ..] if rest.len() <= 1 => {
+            let preview = rest.first().copied().unwrap_or("data/wiki-lore.txt");
+            println!("fetching world lore from {} ...", wiki::EN_WIKI_API);
+            let docs = tl_data::characters::fetch_world_lore(|kind, n| println!("  {kind}: {n} pages"))?;
+            let mut w = BufWriter::new(File::create(preview)?);
+            for d in &docs {
+                writeln!(w, "{}\n{}\n", d.body, "-".repeat(60))?;
+            }
+            w.flush()?;
+            let n = store()?.upsert(&docs)?;
+            let chars: usize = docs.iter().map(|d| d.body.chars().count()).sum();
+            println!("saved {n} world lore documents ({chars} characters), text in {preview}");
+        }
         ["stats"] => {
             println!("{:<12} {:<10} {:>9} {:>14}", "collection", "source", "documents", "characters");
             for s in store()?.stats() {
@@ -142,6 +156,11 @@ fn run(args: &[String]) -> Result<()> {
             let mut w = BufWriter::new(File::create(out)?);
             let n = store()?.export_corpus(collection, &mut w)?;
             println!("wrote {n} documents to {out}");
+        }
+        ["export", collection, out, lang] => {
+            let mut w = BufWriter::new(File::create(out)?);
+            let n = store()?.export_corpus_filtered(collection, Some(lang), &mut w)?;
+            println!("wrote {n} ({lang}) documents to {out}");
         }
         _ => return Err(USAGE.into()),
     }

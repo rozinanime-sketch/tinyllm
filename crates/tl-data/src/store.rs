@@ -141,16 +141,16 @@ impl Store {
         write_lines(&self.dir.join(ALIASES), self.aliases.iter().map(alias_to))
     }
 
-    /// Вставляет документы или обновляет уже существующие (по коллекции и `external_id`,
+    /// Вставляет документы или обновляет уже существующие (по коллекции, языку и `external_id`,
     /// на прежнем месте). Возвращает число переданных документов.
     pub fn upsert(&mut self, docs: &[Document]) -> Result<usize> {
-        let mut at: std::collections::HashMap<(String, String), usize> =
-            self.docs.iter().enumerate().map(|(i, d)| ((d.collection.clone(), d.external_id.clone()), i)).collect();
+        let mut at: std::collections::HashMap<(String, String, String), usize> =
+            self.docs.iter().enumerate().map(|(i, d)| ((d.collection.clone(), d.lang.clone(), d.external_id.clone()), i)).collect();
         for d in docs {
-            match at.get(&(d.collection.clone(), d.external_id.clone())) {
+            match at.get(&(d.collection.clone(), d.lang.clone(), d.external_id.clone())) {
                 Some(&i) => self.docs[i] = d.clone(),
                 None => {
-                    at.insert((d.collection.clone(), d.external_id.clone()), self.docs.len());
+                    at.insert((d.collection.clone(), d.lang.clone(), d.external_id.clone()), self.docs.len());
                     self.docs.push(d.clone());
                 }
             }
@@ -259,8 +259,15 @@ impl Store {
     /// Выгружает тексты коллекции одним файлом: корпус для обучения токенизатора и модели.
     /// После каждого документа стоит спецтокен `<|endoftext|>`. Возвращает число документов.
     pub fn export_corpus(&self, collection: &str, out: &mut impl Write) -> Result<usize> {
-        let mut docs: Vec<&Document> = self.documents(collection).filter(|d| d.canon).collect();
-        docs.sort_by(|a, b| (&a.source, &a.external_id).cmp(&(&b.source, &b.external_id)));
+        self.export_corpus_filtered(collection, None, out)
+    }
+
+    /// Выгружает тексты коллекции с фильтрацией по языку (например Some("zh") или Some("en")).
+    pub fn export_corpus_filtered(&self, collection: &str, lang: Option<&str>, out: &mut impl Write) -> Result<usize> {
+        let mut docs: Vec<&Document> = self.documents(collection)
+            .filter(|d| d.canon && lang.map_or(true, |l| d.lang == l))
+            .collect();
+        docs.sort_by(|a, b| (&a.source, &a.lang, &a.external_id).cmp(&(&b.source, &b.lang, &b.external_id)));
         for d in &docs {
             out.write_all(d.body.as_bytes())?;
             out.write_all(b"<|endoftext|>")?;

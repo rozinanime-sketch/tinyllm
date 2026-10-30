@@ -25,6 +25,34 @@ const FIELDS: &[(&str, &str)] = &[
 /// Разделы статьи, которые не о персонаже: картинки, мелочи, ссылки.
 const SKIP_SECTIONS: &[&str] = &["Gallery", "Trivia", "References", "Navigation", "Other media", "See also", "Notes", "Footnotes"];
 
+const FACTION_FIELDS: &[(&str, &str)] = &[
+    ("name", "Name"),
+    ("cnname", "Chinese Name"),
+    ("type", "Type"),
+    ("demonym", "Demonym"),
+    ("headofstate", "Head of State"),
+    ("leader", "Leader"),
+    ("capital", "Capital"),
+    ("part", "Part of"),
+    ("military", "Military"),
+    ("race", "Race"),
+    ("language", "Language"),
+    ("currency", "Currency"),
+    ("status", "Status"),
+];
+
+const LOCATION_FIELDS: &[(&str, &str)] = &[
+    ("name", "Name"),
+    ("cnname", "Chinese Name"),
+    ("type", "Type"),
+    ("nation", "Nation"),
+    ("affiliation", "Affiliation"),
+    ("capital", "Capital"),
+    ("major_cities", "Major Cities"),
+    ("races", "Races"),
+    ("government", "Government"),
+];
+
 /// Шаблоны, от которых остаётся первый параметр (`{{C|Blaze}}` -> Blaze); остальные убираются.
 const KEEP_FIRST: &[&str] = &["c", "character", "op", "operator", "spoiler", "nowrap", "tooltip", "lang", "w", "color", "quote", "s"];
 
@@ -91,6 +119,85 @@ pub fn document(page: &str, text: &str) -> Option<Document> {
         metadata: json!({ "kind": "character", "name": name, "page": page, "trust": crate::trust::WIKI }),
         body: body.trim_end().to_string(),
     })
+}
+
+/// Документ фракции, страны или локации из викитекста страницы `page`.
+pub fn lore_document(page: &str, text: &str) -> Option<Document> {
+    let (infobox_tag, fields, kind): (&str, &[(&str, &str)], &str) = if text.contains("{{Faction infobox") {
+        ("{{Faction infobox", FACTION_FIELDS, "faction")
+    } else if text.contains("{{Location infobox") {
+        ("{{Location infobox", LOCATION_FIELDS, "location")
+    } else {
+        return None;
+    };
+
+    let start = text.find(infobox_tag)?;
+    let end = start + template_end(&text[start..])?;
+    let infobox = &text[start..end - 2];
+    let name = page.strip_suffix("/Lore").unwrap_or(page).to_string();
+    let title = format!("Lore: {name}");
+    let mut body = format!("{title}\n\n[Basic Info]\n");
+
+    for (key, label) in fields {
+        if let Some(v) = field(infobox, key) {
+            body.push_str(&format!("[{label}] {v}\n"));
+        }
+    }
+
+    let after = &text[end..];
+    let first = after.find("\n==").unwrap_or(after.len());
+    let lead = plain(&after[..first]);
+    if !lead.is_empty() {
+        body.push_str(&format!("[Overview]\n{lead}\n"));
+    }
+
+    for (heading, sub, content) in sections(&after[first..]) {
+        if SKIP_SECTIONS.contains(&heading.as_str()) {
+            continue;
+        }
+        let content = plain(&content);
+        if content.is_empty() {
+            continue;
+        }
+        let label = match sub {
+            Some(s) => format!("{heading}: {s}"),
+            None => heading,
+        };
+        body.push_str(&format!("[{label}]\n{content}\n"));
+    }
+
+    Some(Document {
+        collection: "arknights".into(),
+        source: "wiki-en".into(),
+        external_id: format!("wiki-en:lore:{page}"),
+        title,
+        url: Some(format!("https://arknights.wiki.gg/wiki/{}", page.replace(' ', "_"))),
+        canon: true,
+        lang: "en".into(),
+        metadata: json!({ "kind": kind, "name": name, "page": page, "trust": crate::trust::WIKI }),
+        body: body.trim_end().to_string(),
+    })
+}
+
+/// Скачивает статьи фракций и локаций с английской вики.
+pub fn fetch_world_lore(progress: impl Fn(&str, usize)) -> Result<Vec<Document>> {
+    let factions = pages_with_template(EN_WIKI_API, "Template:Faction infobox")?;
+    progress("factions", factions.len());
+    let locations = pages_with_template(EN_WIKI_API, "Template:Location infobox")?;
+    progress("locations", locations.len());
+
+    let mut all_titles: Vec<String> = factions
+        .into_iter()
+        .chain(locations)
+        .filter(|t| !t.contains('/') || t.ends_with("/Lore"))
+        .collect();
+    all_titles.sort();
+    all_titles.dedup();
+
+    Ok(wikitexts(EN_WIKI_API, &all_titles)?
+        .into_iter()
+        .filter_map(|(page, text)| lore_document(&page, &text))
+        .collect())
 }
 
 /// Длина шаблона, который начинается в начале `s` (`{{…}}` с вложенными), или None.
