@@ -90,6 +90,11 @@ fn gemm_threads(
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(out.len(), m * n);
 
+    if m == 1 {
+        gemv_1x(a, b, b_trans, out, k, n, max_threads);
+        return;
+    }
+
     if b_trans {
         // Скалярные произведения строк (единственный накопитель) компилятор не векторизует,
         // поэтому дешевле один раз транспонировать B (O(k·n)) и пойти по быстрой ветке.
@@ -115,6 +120,101 @@ fn gemm_threads(
             s.spawn(move || gemm_rows(a, a_trans, b, block, i0, i1, k, n));
         }
     });
+}
+
+/// Специализированное умножение вектора на матрицу (m=1): out[j] += sum_k a[k] * B(k, j).
+/// При m=1 (генерация токенов по одному) деление по строкам даёт всего 1 поток.
+/// Здесь параллелим по столбцам `out` (размер n = d_model, d_ff или vocab_size).
+fn gemv_1x(
+    a: &[f32],
+    b: &[f32],
+    b_trans: bool,
+    out: &mut [f32],
+    k: usize,
+    n: usize,
+    max_threads: usize,
+) {
+    let threads = max_threads.min(n.div_ceil(16)).min((k * n / MIN_WORK_PER_THREAD).max(1));
+    if threads <= 1 {
+        gemv_1x_chunk(a, b, b_trans, out, 0, n, k);
+        return;
+    }
+    let cols_per = n.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (t, block) in out.chunks_mut(cols_per).enumerate() {
+            let j0 = t * cols_per;
+            let j1 = j0 + block.len();
+            s.spawn(move || gemv_1x_chunk(a, b, b_trans, block, j0, j1, k));
+        }
+    });
+}
+
+fn gemv_1x_chunk(a: &[f32], b: &[f32], b_trans: bool, out: &mut [f32], j0: usize, j1: usize, k: usize) {
+    if b_trans {
+        // B хранится как [n, k]: для каждого j строка B лежит подряд в памяти — скалярное произведение!
+        for (idx, j) in (j0..j1).enumerate() {
+            let b_row = &b[j * k..(j + 1) * k];
+            let mut sum0 = 0.0f32;
+            let mut sum1 = 0.0f32;
+            let mut sum2 = 0.0f32;
+            let mut sum3 = 0.0f32;
+            let chunks = k / 16;
+            for c in 0..chunks {
+                let off = c * 16;
+                let a16: &[f32; 16] = a[off..off + 16].try_into().unwrap();
+                let b16: &[f32; 16] = b_row[off..off + 16].try_into().unwrap();
+                sum0 = a16[0].mul_add(b16[0], sum0);
+                sum1 = a16[1].mul_add(b16[1], sum1);
+                sum2 = a16[2].mul_add(b16[2], sum2);
+                sum3 = a16[3].mul_add(b16[3], sum3);
+                sum0 = a16[4].mul_add(b16[4], sum0);
+                sum1 = a16[5].mul_add(b16[5], sum1);
+                sum2 = a16[6].mul_add(b16[6], sum2);
+                sum3 = a16[7].mul_add(b16[7], sum3);
+                sum0 = a16[8].mul_add(b16[8], sum0);
+                sum1 = a16[9].mul_add(b16[9], sum1);
+                sum2 = a16[10].mul_add(b16[10], sum2);
+                sum3 = a16[11].mul_add(b16[11], sum3);
+                sum0 = a16[12].mul_add(b16[12], sum0);
+                sum1 = a16[13].mul_add(b16[13], sum1);
+                sum2 = a16[14].mul_add(b16[14], sum2);
+                sum3 = a16[15].mul_add(b16[15], sum3);
+            }
+            let mut dot = (sum0 + sum1) + (sum2 + sum3);
+            for kk in chunks * 16..k {
+                dot = a[kk].mul_add(b_row[kk], dot);
+            }
+            out[idx] += dot;
+        }
+    } else {
+        // B хранится как [k, n]: out[j] += sum_kk a[kk] * b[kk * n + j]
+        let total_n = b.len() / k;
+        for k0 in (0..k).step_by(KC) {
+            let kc = (k0 + KC).min(k) - k0;
+            for kk in k0..k0 + kc {
+                let av = a[kk];
+                let b_slice = &b[kk * total_n + j0..kk * total_n + j1];
+                let len = j1 - j0;
+                let chunks = len / 8;
+                for c in 0..chunks {
+                    let off = c * 8;
+                    let o8: &mut [f32; 8] = (&mut out[off..off + 8]).try_into().unwrap();
+                    let b8: &[f32; 8] = b_slice[off..off + 8].try_into().unwrap();
+                    o8[0] = av.mul_add(b8[0], o8[0]);
+                    o8[1] = av.mul_add(b8[1], o8[1]);
+                    o8[2] = av.mul_add(b8[2], o8[2]);
+                    o8[3] = av.mul_add(b8[3], o8[3]);
+                    o8[4] = av.mul_add(b8[4], o8[4]);
+                    o8[5] = av.mul_add(b8[5], o8[5]);
+                    o8[6] = av.mul_add(b8[6], o8[6]);
+                    o8[7] = av.mul_add(b8[7], o8[7]);
+                }
+                for j in chunks * 8..len {
+                    out[j] = av.mul_add(b_slice[j], out[j]);
+                }
+            }
+        }
+    }
 }
 
 /// Ширина плитки по столбцам и высота по k: плитка B (KC × NC × 4 байта = 256 КБ)

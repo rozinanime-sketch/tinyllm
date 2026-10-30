@@ -560,23 +560,31 @@ impl Tensor {
     }
 
     /// Внимание одного нового токена на строку по KV-кэшу, без градиента: self — запросы
-    /// [B, H, 1, D], `k` и `v` — кэш [B, H, T, D]; строка b видит позиции 0..=pos[b].
-    /// Результат [B, H, 1, D] = softmax(scale · q · kᵀ) · v по видимым позициям.
+    /// [B, H_q, 1, D], `k` и `v` — кэш [B, H_kv, T, D]; строка b видит позиции 0..=pos[b].
+    /// Результат [B, H_q, 1, D] = softmax(scale · q · kᵀ) · v по видимым позициям.
+    /// Поддерживает как MHA (H_q == H_kv), так и GQA (H_q % H_kv == 0).
     pub fn attn_decode(&self, k: &Tensor, v: &Tensor, pos: &[usize], scale: f32) -> Tensor {
         let ks = k.shape();
-        assert!(ks.len() == 4 && v.shape() == ks, "attn_decode: cache must be [B, H, T, D]");
-        let (b, h, t, d) = (ks[0], ks[1], ks[2], ks[3]);
-        assert_eq!(self.shape(), [b, h, 1, d], "attn_decode: queries must be [B, H, 1, D]");
+        assert!(ks.len() == 4 && v.shape() == ks, "attn_decode: cache must be [B, H_kv, T, D]");
+        let (b, h_kv, t, d) = (ks[0], ks[1], ks[2], ks[3]);
+        let qs = self.shape();
+        assert!(qs.len() == 4 && qs[0] == b && qs[2] == 1 && qs[3] == d, "attn_decode: queries must be [B, H_q, 1, D]");
+        let h_q = qs[1];
+        assert!(h_q.is_multiple_of(h_kv), "h_q {h_q} must be a multiple of h_kv {h_kv}");
+        let groups = h_q / h_kv;
         assert_eq!(pos.len(), b, "attn_decode: one position per row");
         assert!(pos.iter().all(|&p| p < t), "attn_decode: position out of the cache");
         if crate::gpu::any(&[self, k, v]) {
             return crate::gpu::attn_decode(self, k, v, pos, scale);
         }
         let (q, kd, vd) = (self.data(), k.data(), v.data());
-        let mut out = vec![0.0f32; b * h * d];
-        for row in 0..b * h {
-            let n = pos[row / h] + 1;
-            let (qr, base) = (&q[row * d..(row + 1) * d], row * t * d);
+        let mut out = vec![0.0f32; b * h_q * d];
+        for row in 0..b * h_q {
+            let bi = row / h_q;
+            let hi = row % h_q;
+            let hkv_i = hi / groups;
+            let n = pos[bi] + 1;
+            let (qr, base) = (&q[row * d..(row + 1) * d], (bi * h_kv + hkv_i) * t * d);
             let mut sc: Vec<f32> = (0..n)
                 .map(|j| qr.iter().zip(&kd[base + j * d..base + (j + 1) * d]).map(|(a, b)| a * b).sum::<f32>() * scale)
                 .collect();
@@ -594,7 +602,37 @@ impl Tensor {
             }
             o.iter_mut().for_each(|x| *x /= sum);
         }
-        Tensor::from_vec(out, &[b, h, 1, d])
+        Tensor::from_vec(out, &[b, h_q, 1, d])
+    }
+
+    /// Повторение KV-голов по оси 1: self [B, H_kv, T, D] -> [B, H_kv * groups, T, D].
+    /// Используется в Grouped-Query Attention (GQA), когда H_q > H_kv.
+    pub fn repeat_kv(&self, groups: usize) -> Tensor {
+        if groups == 1 {
+            return self.clone();
+        }
+        assert!(groups > 0, "repeat_kv: groups must be > 0");
+        let s = self.shape();
+        assert_eq!(s.len(), 4, "repeat_kv expects [B, H_kv, T, D]");
+        let (b, h_kv, t, d) = (s[0], s[1], s[2], s[3]);
+        let out_shape = vec![b, h_kv * groups, t, d];
+        if self.is_gpu() {
+            return crate::gpu::repeat_kv(self, groups);
+        }
+        let block = t * d;
+        let mut out = vec![0.0f32; b * h_kv * groups * block];
+        let src = self.data();
+        for bi in 0..b {
+            for hi in 0..h_kv {
+                let src_offset = (bi * h_kv + hi) * block;
+                let slice = &src[src_offset..src_offset + block];
+                for gi in 0..groups {
+                    let dst_offset = ((bi * h_kv + hi) * groups + gi) * block;
+                    out[dst_offset..dst_offset + block].copy_from_slice(slice);
+                }
+            }
+        }
+        Tensor::from_op(out, out_shape, Op::RepeatKv(self.clone(), groups))
     }
 
     /// Запись на место, без градиента (для KV-кэша при генерации): для каждого i
@@ -1067,6 +1105,29 @@ impl Tensor {
                         }
                     }
                     w.accum_grad(&gw);
+                }
+            }
+            Op::RepeatKv(xt, groups) => {
+                if xt.requires_grad() {
+                    let s = xt.shape();
+                    let (b, h_kv, t, d) = (s[0], s[1], s[2], s[3]);
+                    let block = t * d;
+                    let groups = *groups;
+                    let mut dxt = vec![0.0f32; xt.numel()];
+                    for bi in 0..b {
+                        for hi in 0..h_kv {
+                            let dst_offset = (bi * h_kv + hi) * block;
+                            let dst_slice = &mut dxt[dst_offset..dst_offset + block];
+                            for gi in 0..groups {
+                                let src_offset = ((bi * h_kv + hi) * groups + gi) * block;
+                                let src_slice = &g[src_offset..src_offset + block];
+                                for i in 0..block {
+                                    dst_slice[i] += src_slice[i];
+                                }
+                            }
+                        }
+                    }
+                    xt.accum_grad(&dxt);
                 }
             }
         }

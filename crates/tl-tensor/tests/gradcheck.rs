@@ -298,3 +298,27 @@ fn fused_ops_equal_their_unfused_versions() {
     let (a, b) = (Tensor::randn(&[4, 3], 1.0, &mut rng), Tensor::randn(&[4, 3], 1.0, &mut rng));
     assert!(close(&a.silu_mul(&b), &(&a.silu() * &b)));
 }
+
+#[test]
+fn repeat_kv_forward_and_grad() {
+    let mut rng = Rng::new(13);
+    // [B=2, H_kv=2, T=3, D=4] повтор в 3 группы -> [2, 6, 3, 4]
+    check("repeat_kv", &[&[2, 2, 3, 4]], false, |x| x[0].repeat_kv(3));
+
+    // Проверка совпадения значений
+    let x = Tensor::randn(&[2, 2, 3, 4], 1.0, &mut rng);
+    let r = x.repeat_kv(2);
+    assert_eq!(r.shape(), &[2, 4, 3, 4]);
+    let xv = x.to_vec();
+    let rv = r.to_vec();
+    let block = 3 * 4;
+    for bi in 0..2 {
+        for hi in 0..2 {
+            let src = &xv[(bi * 2 + hi) * block..(bi * 2 + hi + 1) * block];
+            for gi in 0..2 {
+                let dst = &rv[((bi * 2 + hi) * 2 + gi) * block..((bi * 2 + hi) * 2 + gi + 1) * block];
+                assert_eq!(src, dst);
+            }
+        }
+    }
+}

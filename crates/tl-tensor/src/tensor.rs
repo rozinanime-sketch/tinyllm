@@ -112,6 +112,8 @@ pub(crate) enum Op {
     Rope(Tensor, Tensor, Tensor, bool),
     /// silu(a) · b (SwiGLU) одной операцией.
     SiluMul(Tensor, Tensor),
+    /// Повторение KV-голов: x [B, H_kv, T, D] -> [B, H_kv * groups, T, D] (Grouped-Query Attention).
+    RepeatKv(Tensor, usize),
 }
 
 impl Op {
@@ -148,6 +150,7 @@ impl Op {
             Op::RmsNorm(..) => "rms_norm",
             Op::Rope(..) => "rope",
             Op::SiluMul(..) => "silu_mul",
+            Op::RepeatKv(..) => "repeat_kv",
         }
     }
 
@@ -161,6 +164,7 @@ impl Op {
             Op::RmsNorm(x, gamma, _) => vec![x, gamma],
             Op::Rope(x, _, _, _) => vec![x],
             Op::SiluMul(a, b) => vec![a, b],
+            Op::RepeatKv(a, _) => vec![a],
             Op::Neg(a)
             | Op::MulScalar(a, _)
             | Op::AddScalar(a)

@@ -63,7 +63,10 @@ impl Translator {
         let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
         let mut out: Vec<String> = questions.iter().map(|q| q.to_string()).collect();
         let answers = tl_train::sft::answer_batch(&self.model, &self.tok, &refs, MAX_TOKENS);
-        for (((i, _), (_, spans)), t) in todo.into_iter().zip(&protected).zip(answers) {
+        for ((((i, _), (_, spans)), t), ref_prompt) in todo.into_iter().zip(&protected).zip(answers).zip(&refs) {
+            if std::env::var("TL_DEBUG_TRANSLATE").is_ok() {
+                eprintln!("[DEBUG_TR] input={:?} prompt={:?} -> raw_answer={:?}", questions[i], ref_prompt, t);
+            }
             // пустой перевод или потерянная метка — хуже исходного вопроса
             if let Some(t) = restore(&t, spans).filter(|t| !t.trim().is_empty()) {
                 let q_lower = questions[i].to_lowercase();
@@ -148,22 +151,38 @@ pub fn protect(q: &str) -> (String, Vec<String>) {
     (out, spans)
 }
 
-/// Метки перевода — обратно в куски. None — если какой-то метки в переводе нет (или лишняя).
+/// Метки перевода — обратно в куски.
+/// Если модель сгенерировала `#` без цифры (например, `#'s birthday` или `Where is # from?`),
+/// подставляем соответствующий кусок по порядку.
 pub fn restore(t: &str, spans: &[String]) -> Option<String> {
+    if spans.is_empty() {
+        return Some(t.to_string());
+    }
     let mut out = String::new();
     let mut seen = vec![false; spans.len()];
     let mut rest = t;
     while let Some(at) = rest.find('#') {
         out.push_str(&rest[..at]);
         let digits: String = rest[at + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        let k: usize = digits.parse().ok()?;
+        let k: usize = match digits.parse::<usize>() {
+            Ok(k) => k,
+            Err(_) if spans.len() == 1 => 1,
+            Err(_) => seen.iter().position(|&s| !s).map(|p| p + 1).unwrap_or(1),
+        };
         let span = spans.get(k.checked_sub(1)?)?;
         seen[k - 1] = true;
         out.push_str(span);
         rest = &rest[at + 1 + digits.len()..];
     }
     out.push_str(rest);
-    seen.iter().all(|&s| s).then_some(out)
+    // Если все метки подставлены, или если единственная метка уже содержится в переводе
+    if seen.iter().all(|&s| s) {
+        Some(out)
+    } else if spans.len() == 1 && t.contains(&spans[0]) {
+        Some(t.to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

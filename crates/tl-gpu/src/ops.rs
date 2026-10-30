@@ -433,18 +433,46 @@ impl Batch<'_> {
     /// Наибольшая длина кэша для [`Batch::attn_decode`] (оценки лежат в общей памяти группы).
     pub const ATTN_DECODE_MAX_T: usize = 2048;
 
-    /// Внимание нового токена по кэшу: o[b, h] = softmax(scale · q[b, h] · K[b, h, ..=pos[b]]ᵀ) · V[b, h, ..=pos[b]].
-    /// q и o [B, H, D], K и V [B, H, T, D], `pos` — B позиций из `upload_u32`.
+    /// Внимание нового токена по кэшу: o[b, h] = softmax(scale · q[b, h] · K[b, hkv, ..=pos[b]]ᵀ) · V[b, hkv, ..=pos[b]].
+    /// q и o [B, H_q, D], K и V [B, H_kv, T, D], `pos` — B позиций из `upload_u32`.
+    /// Поддерживает как MHA (H_q == H_kv), так и GQA (H_q кратно H_kv).
     #[allow(clippy::too_many_arguments)]
-    pub fn attn_decode(&mut self, q: &Buffer, k: &Buffer, v: &Buffer, pos: &Buffer, b: usize, h: usize, t: usize, d: usize, scale: f32, o: &Buffer) {
+    pub fn attn_decode(&mut self, q: &Buffer, k: &Buffer, v: &Buffer, pos: &Buffer, b: usize, h_q: usize, h_kv: usize, t: usize, d: usize, scale: f32, o: &Buffer) {
         assert!(t <= Self::ATTN_DECODE_MAX_T, "attn_decode: cache of {t} positions, at most {}", Self::ATTN_DECODE_MAX_T);
-        check(q, b * h * d, "attn_decode q");
-        check(k, b * h * t * d, "attn_decode k");
-        check(v, b * h * t * d, "attn_decode v");
+        check(q, b * h_q * d, "attn_decode q");
+        check(k, b * h_kv * t * d, "attn_decode k");
+        check(v, b * h_kv * t * d, "attn_decode v");
         check(pos, b, "attn_decode pos");
-        check(o, b * h * d, "attn_decode o");
-        let push = [b as u32, h as u32, t as u32, d as u32, scale.to_bits()];
-        self.run(&self.gpu.kernels.attn_decode, &[q, k, v, pos, o], &push, row_groups(b * h));
+        check(o, b * h_q * d, "attn_decode o");
+        let push = [b as u32, h_q as u32, h_kv as u32, t as u32, d as u32, scale.to_bits()];
+        self.run(&self.gpu.kernels.attn_decode, &[q, k, v, pos, o], &push, row_groups(b * h_q));
+    }
+
+    /// Повторение KV-голов: src [B, H_kv, T, D] -> out [B, H_kv * groups, T, D].
+    pub fn repeat_kv(&mut self, src: &Buffer, n: usize, block: usize, groups: usize, out: &Buffer) {
+        check(src, n / groups, "repeat_kv src");
+        check(out, n, "repeat_kv out");
+        let push = [n as u32, block as u32, groups as u32];
+        self.run(&self.gpu.kernels.repeat_kv, &[src, out], &push, flat_groups(n));
+    }
+
+    /// Обратный проход повторения KV-голов: g [B, H_kv * groups, T, D] -> dx [B, H_kv, T, D].
+    pub fn repeat_kv_grad(&mut self, g: &Buffer, n: usize, block: usize, groups: usize, dx: &Buffer, acc: bool) {
+        check(g, n * groups, "repeat_kv_grad g");
+        check(dx, n, "repeat_kv_grad dx");
+        let push = [n as u32, block as u32, groups as u32, acc as u32];
+        self.run(&self.gpu.kernels.repeat_kv_grad, &[g, dx], &push, flat_groups(n));
+    }
+
+    /// Causal FlashAttention: онлайн-софтмакс в shared memory без материализации матрицы T×T в глобальной памяти.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attn_causal(&mut self, q: &Buffer, k: &Buffer, v: &Buffer, b: usize, h_q: usize, h_kv: usize, t: usize, d: usize, scale: f32, o: &Buffer) {
+        check(q, b * h_q * t * d, "flash_attn_causal q");
+        check(k, b * h_kv * t * d, "flash_attn_causal k");
+        check(v, b * h_kv * t * d, "flash_attn_causal v");
+        check(o, b * h_q * t * d, "flash_attn_causal o");
+        let push = [b as u32, h_q as u32, h_kv as u32, t as u32, d as u32, scale.to_bits()];
+        self.run(&self.gpu.kernels.flash_attn_causal, &[q, k, v, o], &push, row_groups(b * h_q * t));
     }
 
     /// Запись на место: dst[rows[i], :, starts[i] + j, :] = src[i, :, j, :] для dst [N, H, dst_t, d]

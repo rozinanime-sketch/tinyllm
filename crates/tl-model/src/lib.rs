@@ -35,6 +35,9 @@ pub struct Config {
     pub d_model: usize,
     pub n_layers: usize,
     pub n_heads: usize,
+    /// Число голов ключей и значений (Grouped-Query Attention, GQA).
+    /// Если равно `n_heads`, модель использует стандартное Multi-Head Attention (MHA).
+    pub n_kv_heads: usize,
     /// Скрытый размер SwiGLU.
     pub d_ff: usize,
     /// Максимальная длина контекста в токенах.
@@ -43,6 +46,8 @@ pub struct Config {
     pub norm_eps: f32,
     /// Копирующая голова поверх выхода (см. [`CopyHead`]).
     pub copy_head: bool,
+    /// Смещения (bias) в проекциях внимания Q, K, V (как в Qwen 2.5).
+    pub qkv_bias: bool,
 }
 
 impl Config {
@@ -53,11 +58,13 @@ impl Config {
             d_model: 128,
             n_layers: 2,
             n_heads: 4,
+            n_kv_heads: 4,
             d_ff: 352,
             max_seq_len: 64,
             rope_base: 10000.0,
             norm_eps: 1e-5,
             copy_head: false,
+            qkv_bias: false,
         }
     }
 
@@ -68,12 +75,14 @@ impl Config {
             d_model: 256,
             n_layers: 4,
             n_heads: 4,
+            n_kv_heads: 4,
             // ≈ 8/3 · D, округлено до кратного 32: столько же параметров, сколько у обычного MLP 4D
             d_ff: 704,
             max_seq_len: 256,
             rope_base: 10000.0,
             norm_eps: 1e-5,
             copy_head: false,
+            qkv_bias: false,
         }
     }
 
@@ -84,11 +93,13 @@ impl Config {
             d_model: 512,
             n_layers: 8,
             n_heads: 8,
+            n_kv_heads: 8,
             d_ff: 1376, // ≈ 8/3 · D, кратно 32
             max_seq_len: 512,
             rope_base: 10000.0,
             norm_eps: 1e-5,
             copy_head: false,
+            qkv_bias: false,
         }
     }
 
@@ -100,11 +111,13 @@ impl Config {
             d_model: 768,
             n_layers: 12,
             n_heads: 12,
+            n_kv_heads: 12,
             d_ff: 2048, // ≈ 8/3 · D, кратно 32
             max_seq_len: 512,
             rope_base: 10000.0,
             norm_eps: 1e-5,
             copy_head: false,
+            qkv_bias: false,
         }
     }
 
@@ -115,11 +128,13 @@ impl Config {
             d_model: 1280,
             n_layers: 24,
             n_heads: 16,
+            n_kv_heads: 16,
             d_ff: 3456, // ≈ 8/3 · D, кратно 32
             max_seq_len: 512,
             rope_base: 10000.0,
             norm_eps: 1e-5,
             copy_head: false,
+            qkv_bias: false,
         }
     }
 
@@ -131,11 +146,13 @@ impl Config {
             d_model: 2048,
             n_layers: 20,
             n_heads: 16,
+            n_kv_heads: 16,
             d_ff: 5504, // ≈ 8/3 · D, кратно 32
             max_seq_len: 1024,
             rope_base: 10000.0,
             norm_eps: 1e-5,
             copy_head: false,
+            qkv_bias: false,
         }
     }
 
@@ -146,18 +163,30 @@ impl Config {
     /// Число параметров модели с этим конфигом (без её создания).
     pub fn num_params(&self) -> usize {
         let (v, d, f) = (self.vocab_size, self.d_model, self.d_ff);
-        let per_block = 4 * d * d + 3 * d * f + 2 * d;
+        let dh = self.head_dim();
+        let n_kv = if self.n_kv_heads == 0 || self.n_kv_heads > self.n_heads { self.n_heads } else { self.n_kv_heads };
+        let kv_dim = n_kv * dh;
+        let attn_weights = d * d + 2 * d * kv_dim + d * d;
+        let bias_weights = if self.qkv_bias { d + 2 * kv_dim } else { 0 };
+        let per_block = attn_weights + bias_weights + 3 * d * f + 2 * d;
         let copy = if self.copy_head { CopyHead::num_params(self) } else { 0 };
         v * d + self.n_layers * per_block + d + copy
     }
 
     pub fn validate(&self) {
         assert!(self.vocab_size > 0 && self.n_layers > 0, "empty model config: {self:?}");
+        let n_kv = if self.n_kv_heads == 0 || self.n_kv_heads > self.n_heads { self.n_heads } else { self.n_kv_heads };
         assert!(
             self.d_model.is_multiple_of(self.n_heads),
             "d_model {} is not divisible by n_heads {}",
             self.d_model,
             self.n_heads
+        );
+        assert!(
+            self.n_heads.is_multiple_of(n_kv),
+            "n_heads {} is not divisible by n_kv_heads {}",
+            self.n_heads,
+            n_kv
         );
         assert!(self.head_dim().is_multiple_of(2), "head_dim must be even for RoPE");
     }
@@ -173,18 +202,24 @@ pub struct Attention {
     pub wv: Linear,
     pub wo: Linear,
     n_heads: usize,
+    n_kv_heads: usize,
 }
 
 impl Attention {
     fn new(cfg: &Config, out_std: f32, rng: &mut Rng) -> Attention {
         let d = cfg.d_model;
-        let lin = |std: f32, rng: &mut Rng| Linear::with_init(d, d, false, std, rng);
+        let dh = cfg.head_dim();
+        let kv_dim = cfg.n_kv_heads * dh;
+        let lin = |in_dim: usize, out_dim: usize, bias: bool, std: f32, rng: &mut Rng| {
+            Linear::with_init(in_dim, out_dim, bias, std, rng)
+        };
         Attention {
-            wq: lin(INIT_STD, rng),
-            wk: lin(INIT_STD, rng),
-            wv: lin(INIT_STD, rng),
-            wo: lin(out_std, rng),
+            wq: lin(d, d, cfg.qkv_bias, INIT_STD, rng),
+            wk: lin(d, kv_dim, cfg.qkv_bias, INIT_STD, rng),
+            wv: lin(d, kv_dim, cfg.qkv_bias, INIT_STD, rng),
+            wo: lin(d, d, false, out_std, rng),
             n_heads: cfg.n_heads,
+            n_kv_heads: cfg.n_kv_heads,
         }
     }
 
@@ -192,12 +227,17 @@ impl Attention {
     fn forward(&self, x: &Tensor, rope: &Rope) -> Tensor {
         let (b, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         let (h, dh) = (self.n_heads, d / self.n_heads);
-        // [B, T, D] -> [B, T, H, Dh] -> [B, H, T, Dh]: каждая голова смотрит на свою часть вектора
-        let heads = |y: Tensor| y.reshape(&[b, t, h, dh]).permute(&[0, 2, 1, 3]);
-        // у q и k перестановка голов — внутри поворота
+        let h_kv = self.n_kv_heads;
         let q = rope.apply_heads(&self.wq.forward(x).reshape(&[b, t, h, dh]));
-        let k = rope.apply_heads(&self.wk.forward(x).reshape(&[b, t, h, dh]));
-        let v = heads(self.wv.forward(x));
+        let k_raw = rope.apply_heads(&self.wk.forward(x).reshape(&[b, t, h_kv, dh]));
+        let v_raw = self.wv.forward(x).reshape(&[b, t, h_kv, dh]).permute(&[0, 2, 1, 3]);
+
+        let (k, v) = if h_kv == h {
+            (k_raw, v_raw)
+        } else {
+            let groups = h / h_kv;
+            (k_raw.repeat_kv(groups), v_raw.repeat_kv(groups))
+        };
 
         // [B, H, T, T]: насколько токен i «смотрит» на токен j; будущее закрыто маской.
         // Масштаб, маска и softmax — одна операция: матрицы [B, H, T, T] самые большие в модели
@@ -212,14 +252,21 @@ impl Attention {
     fn forward_cached(&self, x: &Tensor, rope: &Rope, cache: &mut LayerCache) -> Tensor {
         let (t, d) = (x.shape()[1], x.shape()[2]);
         let (h, dh) = (self.n_heads, d / self.n_heads);
+        let h_kv = self.n_kv_heads;
         let start = cache.len;
-        let heads = |y: Tensor| y.reshape(&[1, t, h, dh]).permute(&[0, 2, 1, 3]);
-        let q = rope.apply(&heads(self.wq.forward(x)), start);
-        let k = rope.apply(&heads(self.wk.forward(x)), start);
-        let v = heads(self.wv.forward(x));
+        let q = rope.apply(&self.wq.forward(x).reshape(&[1, t, h, dh]).permute(&[0, 2, 1, 3]), start);
+        let k = rope.apply(&self.wk.forward(x).reshape(&[1, t, h_kv, dh]).permute(&[0, 2, 1, 3]), start);
+        let v = self.wv.forward(x).reshape(&[1, t, h_kv, dh]).permute(&[0, 2, 1, 3]);
         cache.append(&k.data(), &v.data(), t);
-        let (keys, values) = cache.tensors();
+        let (keys_kv, values_kv) = cache.tensors();
         let total = cache.len;
+
+        let (keys, values) = if h_kv == h {
+            (keys_kv, values_kv)
+        } else {
+            let groups = h / h_kv;
+            (keys_kv.repeat_kv(groups), values_kv.repeat_kv(groups))
+        };
 
         // новый токен i стоит на позиции start + i и видит ключи 0..=start + i
         let mask: Vec<f32> = (0..t * total)
@@ -283,10 +330,10 @@ pub struct KvCache {
 impl KvCache {
     pub fn new(cfg: &Config) -> KvCache {
         let layer = || LayerCache {
-            heads: cfg.n_heads,
+            heads: cfg.n_kv_heads,
             head_dim: cfg.head_dim(),
-            k: vec![Vec::new(); cfg.n_heads],
-            v: vec![Vec::new(); cfg.n_heads],
+            k: vec![Vec::new(); cfg.n_kv_heads],
+            v: vec![Vec::new(); cfg.n_kv_heads],
             len: 0,
         };
         KvCache { layers: (0..cfg.n_layers).map(|_| layer()).collect(), copy: CopyCache::default() }
@@ -348,7 +395,7 @@ impl Block {
 
     fn named_parameters(&self, prefix: &str) -> Vec<(String, Tensor)> {
         let p = |name: &str, t: &Tensor| (format!("{prefix}.{name}"), t.clone());
-        vec![
+        let mut list = vec![
             p("attn_norm.gamma", &self.attn_norm.gamma),
             p("attn.wq", &self.attn.wq.weight),
             p("attn.wk", &self.attn.wk.weight),
@@ -358,7 +405,11 @@ impl Block {
             p("ffn.w1", &self.ffn.w1.weight),
             p("ffn.w3", &self.ffn.w3.weight),
             p("ffn.w2", &self.ffn.w2.weight),
-        ]
+        ];
+        if let Some(b) = &self.attn.wq.bias { list.push(p("attn.bq", b)); }
+        if let Some(b) = &self.attn.wk.bias { list.push(p("attn.bk", b)); }
+        if let Some(b) = &self.attn.wv.bias { list.push(p("attn.bv", b)); }
+        list
     }
 }
 
@@ -372,7 +423,10 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(cfg: Config, rng: &mut Rng) -> Model {
+    pub fn new(mut cfg: Config, rng: &mut Rng) -> Model {
+        if cfg.n_kv_heads == 0 || cfg.n_kv_heads > cfg.n_heads {
+            cfg.n_kv_heads = cfg.n_heads;
+        }
         cfg.validate();
         // выходные проекции блоков пишут в общий residual-поток; уменьшаем их разброс,
         // чтобы сумма вкладов 2·N слоёв не разрасталась (как в GPT-2)
@@ -478,8 +532,8 @@ impl Model {
             let last = Tensor::from_vec(x.data()[(t - 1) * d..].to_vec(), &[1, d]);
             let h_last = self.norm.forward(&last);
             let hv = h_last.to_vec();
-            let logits: Vec<f32> =
-                self.tok_emb.weight.data().chunks(d).map(|row| row.iter().zip(&hv).map(|(a, b)| a * b).sum()).collect();
+            let mut logits = vec![0.0f32; self.cfg.vocab_size];
+            tl_tensor::gemm(&hv, false, &self.tok_emb.weight.data(), true, &mut logits, 1, d, self.cfg.vocab_size);
             match &self.copy {
                 Some(copy) => {
                     copy.append(&self.norm.forward(&x), ids, &mut cache.copy);
@@ -518,11 +572,8 @@ impl Model {
     /// Вычисляет логиты для вектора скрытого состояния `hv` [D] на позиции `pos`.
     pub fn logits_for_h(&self, hv: &[f32], cache: &KvCache, pos: usize) -> Vec<f32> {
         let d = self.cfg.d_model;
-        let emb = self.tok_emb.weight.data();
-        let logits: Vec<f32> = emb
-            .chunks(d)
-            .map(|row| row.iter().zip(hv).map(|(a, b)| a * b).sum())
-            .collect();
+        let mut logits = vec![0.0f32; self.cfg.vocab_size];
+        tl_tensor::gemm(hv, false, &self.tok_emb.weight.data(), true, &mut logits, 1, d, self.cfg.vocab_size);
         match &self.copy {
             Some(copy) => {
                 let h_pos = Tensor::from_vec(hv.to_vec(), &[1, d]);
@@ -542,6 +593,30 @@ impl Model {
                 self.logits_for_h(hv, cache, start + p)
             })
             .collect()
+    }
+
+    /// Плотное семантическое векторное представление (dense semantic embedding) токенов:
+    /// среднее пулирование (mean-pooling) скрытых состояний последнего слоя с L2-нормализацией.
+    pub fn embed_tokens(&self, ids: &[usize]) -> Vec<f32> {
+        if ids.is_empty() {
+            return vec![0.0f32; self.cfg.d_model];
+        }
+        let t = ids.len().min(self.cfg.max_seq_len);
+        let ctx = &ids[ids.len() - t..];
+        let d = self.cfg.d_model;
+        let mut cache = KvCache::new(&self.cfg);
+        let (hidden, _) = self.forward_cached_hidden(ctx, &mut cache);
+        let mut emb = vec![0.0f32; d];
+        for step in 0..t {
+            for j in 0..d {
+                emb[j] += hidden[step * d + j];
+            }
+        }
+        let norm = (emb.iter().map(|&x| x * x).sum::<f32>()).sqrt().max(1e-12);
+        for x in &mut emb {
+            *x /= norm;
+        }
+        emb
     }
 }
 

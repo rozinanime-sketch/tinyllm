@@ -91,6 +91,14 @@ for s in $STAGES; do
                 log "Квантование успешно завершено: $(ls -lh "$OUT_ROOT/1b-sft/best-q8.tlm")"
             fi
             ;;
+        quantize-q4)
+            log "Квантование чекпоинта 1B в 4-бит Q4_0 (4.1 ГБ -> ~640 МБ)..."
+            if [ -f "$OUT_ROOT/1b-sft/best.tlm" ]; then
+                cargo run --release -p tl-train -- quantize-q4 \
+                    "$OUT_ROOT/1b-sft/best.tlm" "$OUT_ROOT/1b-sft/best-q4.tlm"
+                log "Квантование Q4_0 успешно завершено: $(ls -lh "$OUT_ROOT/1b-sft/best-q4.tlm")"
+            fi
+            ;;
         *)
             echo "Неизвестный этап: $s"; exit 1
             ;;
@@ -104,6 +112,7 @@ for d in "$OUT_ROOT"/*/; do
     n=$(basename "$d")
     [ -f "$d/best.tlm" ] && ln -f "$d/best.tlm" "$UP/$n-best.tlm"
     [ -f "$d/best-q8.tlm" ] && ln -f "$d/best-q8.tlm" "$UP/$n-best-q8.tlm"
+    [ -f "$d/best-q4.tlm" ] && ln -f "$d/best-q4.tlm" "$UP/$n-best-q4.tlm"
     [ -f "$d/train.log" ] && cp "$d/train.log" "$UP/$n-train.log"
 done
 printf '{"title": "tinyllm-1b-out", "id": "%s/tinyllm-1b-out", "licenses": [{"name": "other"}]}\n' "$KAGGLE_USERNAME" > "$UP/dataset-metadata.json"

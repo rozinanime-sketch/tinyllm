@@ -471,11 +471,22 @@ pub(crate) fn silu_mul(a: &Tensor, b: &Tensor) -> Tensor {
 
 /// См. [`Tensor::attn_decode`].
 pub(crate) fn attn_decode(q: &Tensor, k: &Tensor, v: &Tensor, pos: &[usize], scale: f32) -> Tensor {
-    let (b, h, t, d) = (k.shape()[0], k.shape()[1], k.shape()[2], k.shape()[3]);
+    let (b, h_kv, t, d) = (k.shape()[0], k.shape()[1], k.shape()[2], k.shape()[3]);
+    let h_q = q.shape()[1];
     let p: Vec<u32> = pos.iter().map(|&p| p as u32).collect();
-    let (bq, bk, bv, bp, out) = (buf(q), buf(k), buf(v), upload_u32(&p), alloc(b * h * d));
-    record(|r| r.attn_decode(&bq, &bk, &bv, &bp, b, h, t, d, scale, &out));
+    let (bq, bk, bv, bp, out) = (buf(q), buf(k), buf(v), upload_u32(&p), alloc(b * h_q * d));
+    record(|r| r.attn_decode(&bq, &bk, &bv, &bp, b, h_q, h_kv, t, d, scale, &out));
     Tensor::from_gpu_op(out, q.shape().to_vec(), Op::Leaf)
+}
+
+/// См. [`Tensor::repeat_kv`].
+pub(crate) fn repeat_kv(x: &Tensor, groups: usize) -> Tensor {
+    let (b, h_kv, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3]);
+    let (bx, out) = (buf(x), alloc(b * h_kv * groups * t * d));
+    let block = t * d;
+    let n = b * h_kv * groups * block;
+    record(|r| r.repeat_kv(&bx, n, block, groups, &out));
+    Tensor::from_gpu_op(out, vec![b, h_kv * groups, t, d], Op::RepeatKv(x.clone(), groups))
 }
 
 /// См. [`Tensor::write_rows`]: dst [N, H, T, D] на видеокарте, src [n, H, t, D].
@@ -729,6 +740,16 @@ pub(crate) fn backward_step(t: &Tensor) {
                 let v = t.shape()[2];
                 let bi = upload_ids(ids);
                 record(|r| r.scatter_cols_grad(&g, &bi, b, tt, ss, v, &s.buf, s.acc));
+                s.done();
+            }
+        }
+        Op::RepeatKv(a, groups) => {
+            if let Some(s) = slot(a) {
+                let (_b, _h_kv, t, d) = (a.shape()[0], a.shape()[1], a.shape()[2], a.shape()[3]);
+                let block = t * d;
+                let n = a.numel();
+                let groups = *groups;
+                record(|r| r.repeat_kv_grad(&g, n, block, groups, &s.buf, s.acc));
                 s.done();
             }
         }

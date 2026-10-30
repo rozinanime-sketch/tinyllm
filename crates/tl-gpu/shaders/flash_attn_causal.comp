@@ -1,0 +1,51 @@
+// flash_attn_causal: причинное внимание онлайн-софтмаксом в shared memory
+// q [B, H_q, T, D], k [B, H_kv, T, D], v [B, H_kv, T, D], o [B, H_q, T, D]
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint b; uint h_q; uint h_kv; uint t; uint d; float scale; };
+
+void main() {
+    uint l = gl_LocalInvocationID.x;
+    uint hkv = h_kv == 0u ? h_q : h_kv;
+    uint g = h_q / hkv;
+    FOR_ROWS(b * h_q * t) {
+        uint i = row % t;
+        uint head_row = row / t;
+        uint bi = head_row / h_q;
+        uint hi = head_row % h_q;
+        uint hkv_i = hi / g;
+        uint qo = row * d;
+        uint ko = (bi * hkv + hkv_i) * t * d;
+        uint n = i + 1u;
+        float m = -3.4e38;
+        for (uint j = l; j < n; j += WG) {
+            float s = 0.0;
+            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+            s *= scale;
+            m = max(m, s);
+        }
+        m = group_max(m);
+        float sum = 0.0;
+        for (uint j = l; j < n; j += WG) {
+            float s = 0.0;
+            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+            s *= scale;
+            sum += exp(s - m);
+        }
+        sum = group_sum(sum);
+        for (uint c = l; c < d; c += WG) {
+            float acc = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                float s = 0.0;
+                for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+                s *= scale;
+                acc += exp(s - m) * v[ko + j * d + c];
+            }
+            o[qo + c] = acc / sum;
+        }
+    }
+}

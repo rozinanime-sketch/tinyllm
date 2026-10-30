@@ -9,11 +9,13 @@ fn tiny() -> Config {
         d_model: 8,
         n_layers: 2,
         n_heads: 2,
+        n_kv_heads: 2,
         d_ff: 12,
         max_seq_len: 6,
         rope_base: 10000.0,
         norm_eps: 1e-5,
         copy_head: false,
+        qkv_bias: false,
     }
 }
 
@@ -198,6 +200,25 @@ fn save_and_load_quantized_roundtrip() {
 }
 
 #[test]
+fn save_and_load_quantized_q4_roundtrip() {
+    let cfg = tiny();
+    let model = Model::new(cfg, &mut Rng::new(42));
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("roundtrip-q4.tlm");
+    model.save_quantized_q4(&path).unwrap();
+
+    let loaded = Model::load(&path).unwrap();
+    assert_eq!(loaded.cfg, model.cfg);
+    assert_eq!(Model::read_config(&path).unwrap(), model.cfg);
+
+    let ids = [1, 2, 3, 4];
+    let orig = model.forward(&ids, 1).to_vec();
+    let q4 = loaded.forward(&ids, 1).to_vec();
+    for (a, b) in orig.iter().zip(q4.iter()) {
+        assert!((a - b).abs() < 0.35, "expected ~{a}, got {b}");
+    }
+}
+
+#[test]
 fn config_large_and_xl_sizes() {
     let large = Config::large(8192);
     let xl = Config::xl(8192);
@@ -268,5 +289,47 @@ fn copy_head_is_added_to_a_trained_model() {
     let after = model.forward(&[1, 2, 3], 1).softmax().to_vec();
     let max_diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     assert!(max_diff < 0.15, "max diff {max_diff}");
+}
+
+#[test]
+fn gqa_forward_and_cache_match_full_context() {
+    // 4 query heads, 2 KV heads (2:1 GQA)
+    let cfg = Config {
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_model: 16,
+        d_ff: 24,
+        qkv_bias: true,
+        ..tiny()
+    };
+    let model = Model::new(cfg, &mut Rng::new(42));
+    let ids = [2, 5, 1, 4, 3];
+    let full = model.next_token_logits(&ids);
+    let mut cache = tl_model::KvCache::new(&model.cfg);
+    let cached = model.forward_cached(&ids, &mut cache);
+    for (a, b) in cached.iter().zip(&full) {
+        assert!((a - b).abs() < 1e-4, "cached {a} vs full {b}");
+    }
+}
+
+#[test]
+fn save_and_load_roundtrip_with_gqa_and_qkv_bias() {
+    let cfg = Config {
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_model: 16,
+        d_ff: 24,
+        qkv_bias: true,
+        ..tiny()
+    };
+    let model = Model::new(cfg, &mut Rng::new(99));
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("gqa_qkv.tlm");
+    model.save(&path).unwrap();
+    let loaded = Model::load(&path).unwrap();
+    assert_eq!(loaded.cfg, model.cfg);
+    assert_eq!(loaded.cfg.n_kv_heads, 2);
+    assert!(loaded.cfg.qkv_bias);
+    let ids = [1, 3, 2];
+    assert_eq!(model.forward(&ids, 1).to_vec(), loaded.forward(&ids, 1).to_vec());
 }
 

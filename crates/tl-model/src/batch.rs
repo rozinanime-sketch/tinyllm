@@ -124,11 +124,11 @@ impl Model {
             }
             z
         };
-        let (h, dh) = (self.cfg.n_heads, self.cfg.head_dim());
+        let (h_kv, dh) = (self.cfg.n_kv_heads, self.cfg.head_dim());
         let layers = self.cfg.n_layers;
         Caches {
-            k: (0..layers).map(|_| zeros(&[b, h, t, dh])).collect(),
-            v: (0..layers).map(|_| zeros(&[b, h, t, dh])).collect(),
+            k: (0..layers).map(|_| zeros(&[b, h_kv, t, dh])).collect(),
+            v: (0..layers).map(|_| zeros(&[b, h_kv, t, dh])).collect(),
             copy_k: self.copy.as_ref().map(|_| zeros(&[b, 1, t, dh])),
             ids: vec![PAD; b * t],
             t,
@@ -219,13 +219,20 @@ impl Attention {
     fn prefill(&self, x: &Tensor, rope: &tl_nn::Rope, kc: &Tensor, vc: &Tensor) -> Tensor {
         let (b, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         let (h, dh) = (self.n_heads, d / self.n_heads);
-        let heads = |y: Tensor| y.reshape(&[b, t, h, dh]).permute(&[0, 2, 1, 3]);
+        let h_kv = self.n_kv_heads;
+        let heads_kv = |y: Tensor| y.reshape(&[b, t, h_kv, dh]).permute(&[0, 2, 1, 3]);
         let q = rope.apply_heads(&self.wq.forward(x).reshape(&[b, t, h, dh]));
-        let k = rope.apply_heads(&self.wk.forward(x).reshape(&[b, t, h, dh]));
-        let v = heads(self.wv.forward(x));
+        let k_raw = rope.apply_heads(&self.wk.forward(x).reshape(&[b, t, h_kv, dh]));
+        let v_raw = heads_kv(self.wv.forward(x));
         let rows: Vec<usize> = (0..b).collect();
-        kc.write_rows(&k, &rows, &vec![0; b]);
-        vc.write_rows(&v, &rows, &vec![0; b]);
+        kc.write_rows(&k_raw, &rows, &vec![0; b]);
+        vc.write_rows(&v_raw, &rows, &vec![0; b]);
+        let (k, v) = if h_kv == h {
+            (k_raw, v_raw)
+        } else {
+            let groups = h / h_kv;
+            (k_raw.repeat_kv(groups), v_raw.repeat_kv(groups))
+        };
         let attn = q.matmul(&k.transpose()).causal_softmax(1.0 / (dh as f32).sqrt());
         let out = attn.matmul(&v);
         self.wo.forward(&out.permute(&[0, 2, 1, 3]).reshape(&[b, t, d]))
@@ -236,10 +243,12 @@ impl Attention {
     fn decode(&self, x: &Tensor, rope: &tl_nn::Rope, kc: &Tensor, vc: &Tensor, pos: &[usize]) -> Tensor {
         let (b, d) = (x.shape()[0], x.shape()[2]);
         let (h, dh) = (self.n_heads, d / self.n_heads);
-        let heads = |y: Tensor| y.reshape(&[b, 1, h, dh]).permute(&[0, 2, 1, 3]);
-        let q = rope.apply_at(&heads(self.wq.forward(x)), pos);
-        let k = rope.apply_at(&heads(self.wk.forward(x)), pos);
-        let v = heads(self.wv.forward(x));
+        let h_kv = self.n_kv_heads;
+        let heads_q = |y: Tensor| y.reshape(&[b, 1, h, dh]).permute(&[0, 2, 1, 3]);
+        let heads_kv = |y: Tensor| y.reshape(&[b, 1, h_kv, dh]).permute(&[0, 2, 1, 3]);
+        let q = rope.apply_at(&heads_q(self.wq.forward(x)), pos);
+        let k = rope.apply_at(&heads_kv(self.wk.forward(x)), pos);
+        let v = heads_kv(self.wv.forward(x));
         let rows: Vec<usize> = (0..b).collect();
         kc.write_rows(&k, &rows, pos);
         vc.write_rows(&v, &rows, pos);

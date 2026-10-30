@@ -33,7 +33,8 @@ const USAGE: &str = "usage:
   tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)] [--gpu true]
   tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
       [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N] [--speculative]
-  tl-train quantize <model.tlm> <out-q8.tlm>   quantize FP32 weights into Q8_0 blocks (~3.5x compression)";
+  tl-train quantize <model.tlm> <out-q8.tlm>   quantize FP32 weights into Q8_0 blocks (~3.5x compression)
+  tl-train quantize-q4 <model.tlm> <out-q4.tlm> quantize weights into Q4_0 4-bit blocks (~6.4x compression)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -275,6 +276,23 @@ fn run(args: Vec<String>) -> Result<()> {
             let model = Model::load(in_path)?;
             println!("quantizing weights into Q8_0 blocks and saving to {out_path}...");
             model.save_quantized(out_path)?;
+            let orig_size = std::fs::metadata(in_path)?.len();
+            let new_size = std::fs::metadata(out_path)?.len();
+            println!(
+                "done in {:.2}s: {:.1} MB -> {:.1} MB ({:.2}x compression)",
+                t0.elapsed().as_secs_f32(),
+                orig_size as f64 / (1024.0 * 1024.0),
+                new_size as f64 / (1024.0 * 1024.0),
+                orig_size as f64 / new_size.max(1) as f64
+            );
+        }
+        ["quantize-q4", in_path, out_path] => {
+            a.finish()?;
+            let t0 = std::time::Instant::now();
+            println!("loading model from {in_path}...");
+            let model = Model::load(in_path)?;
+            println!("quantizing weights into Q4_0 blocks (4-bit, ~6.4x compression) and saving to {out_path}...");
+            model.save_quantized_q4(out_path)?;
             let orig_size = std::fs::metadata(in_path)?.len();
             let new_size = std::fs::metadata(out_path)?.len();
             println!(

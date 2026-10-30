@@ -358,11 +358,15 @@ impl LoreGraph {
         let asks_team = q_lower.contains("squad")
             || q_lower.contains("team")
             || q_lower.contains("teammate")
-            || q_lower.contains("faction")
             || q_lower.contains("отряд")
             || q_lower.contains("напарник")
-            || q_lower.contains("команд")
-            || q_lower.contains("фракци");
+            || q_lower.contains("сослужив");
+
+        let asks_faction = q_lower.contains("faction")
+            || q_lower.contains("organization")
+            || q_lower.contains("organisation")
+            || q_lower.contains("фракци")
+            || q_lower.contains("организаци");
 
         let asks_family = q_lower.contains("sister")
             || q_lower.contains("brother")
@@ -399,14 +403,20 @@ impl LoreGraph {
                 }
             }
 
-            if asks_team {
+            if asks_team || asks_faction {
                 let teams = self.get_targets(entity, Relation::MemberOf);
                 for t in teams {
                     additions.push(t.clone());
-                    let mates = self.get_targets(&t, Relation::HasMember);
-                    for m in mates {
-                        if m != *entity {
-                            additions.push(m);
+                    // Напарников подмешиваем только для небольших тактических отрядов (squad <= 6 человек).
+                    // Для больших фракций (Rhodes Island, Laterano) сотни имен операторов не забивают поисковый запрос!
+                    if asks_team && !asks_faction {
+                        let mates = self.get_targets(&t, Relation::HasMember);
+                        if mates.len() <= 6 {
+                            for m in mates {
+                                if m != *entity {
+                                    additions.push(m);
+                                }
+                            }
                         }
                     }
                 }

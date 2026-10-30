@@ -21,7 +21,7 @@ pub mod translate;
 
 pub use chunk::{chunk_document, ChunkConfig};
 pub use graph::{LoreGraph, Relation, CANONICAL_GRAPH};
-pub use index::{Hit, Index};
+pub use index::{Hit, Index, SemanticIndex};
 pub use llm::{Generator, OpenAiCompatible};
 pub use names::Names;
 pub use own::OwnModel;

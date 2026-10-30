@@ -10,6 +10,7 @@
 //! есть почти везде, редкие и важные слова вроде «Babel» не тонут.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,6 +55,80 @@ struct Term {
     postings: Vec<(u32, u32)>,
 }
 
+/// Векторный семантический индекс фрагментов: плотные L2-нормализованные эмбеддинги.
+#[derive(Clone, Debug, Default)]
+pub struct SemanticIndex {
+    pub dim: usize,
+    pub vectors: Vec<f32>,
+}
+
+impl SemanticIndex {
+    pub fn new(dim: usize, vectors: Vec<f32>) -> Self {
+        assert!(dim > 0 && vectors.len() % dim == 0, "vectors length {} not divisible by dim {dim}", vectors.len());
+        Self { dim, vectors }
+    }
+
+    pub fn num_chunks(&self) -> usize {
+        if self.dim == 0 { 0 } else { self.vectors.len() / self.dim }
+    }
+
+    /// Косинусная близость (скалярное произведение L2-нормализованных векторов) между запросом и фрагментом.
+    pub fn score(&self, query_vec: &[f32], chunk_id: usize) -> f32 {
+        if chunk_id >= self.num_chunks() || query_vec.len() != self.dim {
+            return 0.0;
+        }
+        let base = chunk_id * self.dim;
+        let v = &self.vectors[base..base + self.dim];
+        query_vec.iter().zip(v).map(|(&a, &b)| a * b).sum()
+    }
+
+    /// Поиск top-K фрагментов по плотной косинусной близости.
+    pub fn search(&self, query_vec: &[f32], limit: usize) -> Vec<(usize, f32)> {
+        if query_vec.len() != self.dim || self.num_chunks() == 0 {
+            return Vec::new();
+        }
+        let mut scores: Vec<(usize, f32)> = (0..self.num_chunks())
+            .map(|id| (id, self.score(query_vec, id)))
+            .collect();
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scores.truncate(limit);
+        scores
+    }
+
+    /// Сохранение в бинарный файл .tlsv
+    pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+        w.write_all(b"TLSV")?;
+        w.write_all(&(self.dim as u32).to_le_bytes())?;
+        w.write_all(&(self.num_chunks() as u32).to_le_bytes())?;
+        for &x in &self.vectors {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        w.flush()
+    }
+
+    /// Загрузка из бинарного файла .tlsv
+    pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != b"TLSV" {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad TLSV magic"));
+        }
+        let mut b4 = [0u8; 4];
+        r.read_exact(&mut b4)?;
+        let dim = u32::from_le_bytes(b4) as usize;
+        r.read_exact(&mut b4)?;
+        let num_chunks = u32::from_le_bytes(b4) as usize;
+        let mut vectors = vec![0.0f32; num_chunks * dim];
+        for v in &mut vectors {
+            r.read_exact(&mut b4)?;
+            *v = f32::from_le_bytes(b4);
+        }
+        Ok(Self { dim, vectors })
+    }
+}
+
 /// Проиндексированная коллекция. Только для чтения: её можно делить между потоками.
 pub struct Collection {
     docs: Vec<DocInfo>,
@@ -65,6 +140,7 @@ pub struct Collection {
     /// Полные названия сцен «Событие — Сцена» в порядке `external_id`.
     scenes: Vec<String>,
     by_title: HashMap<String, Vec<usize>>,
+    pub semantic: Option<Arc<SemanticIndex>>,
 }
 
 impl Collection {
@@ -146,7 +222,16 @@ impl Collection {
             operators,
             scenes: story.into_iter().map(|(_, t)| t).collect(),
             by_title,
+            semantic: None,
         }
+    }
+
+    pub fn set_semantic(&mut self, semantic: Option<SemanticIndex>) {
+        self.semantic = semantic.map(Arc::new);
+    }
+
+    pub fn chunk_texts(&self) -> Vec<&str> {
+        self.chunks.iter().map(|c| c.text.as_str()).collect()
     }
 
     pub fn n_docs(&self) -> usize {
@@ -200,6 +285,45 @@ impl Collection {
         let Some(reranker) = reranker else { return self.search_bm25(query, limit) };
         let candidates = self.search_bm25(query, limit.max(RERANK_CANDIDATES as usize));
         let mut hits = reranker.rerank(query, &self.operators, candidates);
+        hits.truncate(limit);
+        self.summary_first(&mut hits);
+        hits
+    }
+
+    /// Гибридный поиск (Neural Hybrid RAG): слияние BM25 и плотного векторного поиска через RRF (Reciprocal Rank Fusion).
+    pub fn search_hybrid(&self, query: &str, query_vec: Option<&[f32]>, limit: usize, reranker: Option<&Reranker>) -> Vec<Hit> {
+        let Some(sem) = &self.semantic else {
+            return self.search(query, limit, reranker);
+        };
+        let Some(q_vec) = query_vec else {
+            return self.search(query, limit, reranker);
+        };
+        let pool = limit.max(RERANK_CANDIDATES as usize * 2);
+        let bm25_hits = self.search_bm25(query, pool);
+        let dense_hits = sem.search(q_vec, pool);
+
+        const RRF_K: f32 = 60.0;
+        let mut rrf: HashMap<usize, f32> = HashMap::new();
+        for (rank, h) in bm25_hits.iter().enumerate() {
+            *rrf.entry(h.chunk_id as usize).or_default() += 1.0 / (RRF_K + rank as f32);
+        }
+        for (rank, &(cid, _)) in dense_hits.iter().enumerate() {
+            *rrf.entry(cid).or_default() += 1.0 / (RRF_K + rank as f32);
+        }
+
+        let mut fused: Vec<(usize, f32)> = rrf.into_iter().collect();
+        fused.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let candidates: Vec<Hit> = fused
+            .into_iter()
+            .take(limit.max(RERANK_CANDIDATES as usize))
+            .map(|(cid, s)| self.hit(cid, s))
+            .collect();
+
+        let mut hits = if let Some(reranker) = reranker {
+            reranker.rerank(query, &self.operators, candidates)
+        } else {
+            candidates
+        };
         hits.truncate(limit);
         self.summary_first(&mut hits);
         hits
@@ -353,6 +477,12 @@ impl Index {
     pub fn search(&mut self, collection: &str, query: &str, limit: i64) -> Result<Vec<Hit>> {
         let c = self.collection(collection);
         Ok(c.search(query, limit.max(0) as usize, self.reranker.as_ref()))
+    }
+
+    /// Гибридный поиск: BM25 + плотный семантический поиск через RRF.
+    pub fn search_hybrid(&mut self, collection: &str, query: &str, query_vec: Option<&[f32]>, limit: i64) -> Result<Vec<Hit>> {
+        let c = self.collection(collection);
+        Ok(c.search_hybrid(query, query_vec, limit.max(0) as usize, self.reranker.as_ref()))
     }
 
     /// Чистый BM25 (с подсказками по сценам, именам и цитатам), без переранжирования.
@@ -517,5 +647,36 @@ mod tests {
         // не вопрос о сцене: только полное название
         assert!(match_scenes("Who is Azure?", &titles).is_empty());
         assert!(match_scenes("Where was 0-1 recorded?", &titles).is_empty());
+    }
+
+    #[test]
+    fn semantic_index_scores_and_roundtrips() {
+        let dim = 4;
+        // 3 вектора размерности 4
+        let v0 = vec![1.0, 0.0, 0.0, 0.0];
+        let v1 = vec![0.0, 1.0, 0.0, 0.0];
+        let v2 = vec![0.5, 0.5, 0.5, 0.5];
+        let mut all = Vec::new();
+        all.extend_from_slice(&v0);
+        all.extend_from_slice(&v1);
+        all.extend_from_slice(&v2);
+
+        let sem = SemanticIndex::new(dim, all);
+        assert_eq!(sem.num_chunks(), 3);
+
+        let q = vec![1.0, 0.0, 0.0, 0.0];
+        let scores = sem.search(&q, 3);
+        assert_eq!(scores[0].0, 0); // chunk 0 has score 1.0
+        assert!((scores[0].1 - 1.0).abs() < 1e-6);
+        assert_eq!(scores[1].0, 2); // chunk 2 has score 0.5
+        assert!((scores[1].1 - 0.5).abs() < 1e-6);
+
+        // Тест сохранения и загрузки
+        let tmp = std::env::temp_dir().join("test_semantic.tlsv");
+        sem.save(&tmp).unwrap();
+        let loaded = SemanticIndex::load(&tmp).unwrap();
+        assert_eq!(loaded.dim, sem.dim);
+        assert_eq!(loaded.vectors, sem.vectors);
+        let _ = std::fs::remove_file(tmp);
     }
 }

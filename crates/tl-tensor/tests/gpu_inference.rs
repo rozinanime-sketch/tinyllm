@@ -86,6 +86,30 @@ fn attn_decode_matches_cpu_and_masked_softmax() {
     close(&cpu.to_vec(), &scores.softmax().matmul(&v).to_vec());
 }
 
+#[test]
+fn attn_decode_gqa_matches_cpu_and_expanded_softmax() {
+    if !gpu_ok() {
+        return;
+    }
+    let mut rng = Rng::new(4);
+    // GQA: 6 голов запросов, 2 головы KV (3 группы)
+    let (b, h_q, h_kv, t, d) = (2, 6, 2, 200, 16);
+    let (q, gq) = pair(&[b, h_q, 1, d], &mut rng);
+    let (k, gk) = pair(&[b, h_kv, t, d], &mut rng);
+    let (v, gv) = pair(&[b, h_kv, t, d], &mut rng);
+    let pos = [50, 180];
+    let cpu = q.attn_decode(&k, &v, &pos, 0.25);
+    close(&no_grad(|| gq.attn_decode(&gk, &gv, &pos, 0.25)).to_vec(), &cpu.to_vec());
+
+    // Проверяем, что совпадает с явным повторением голов
+    let k_rep = k.repeat_kv(h_q / h_kv);
+    let v_rep = v.repeat_kv(h_q / h_kv);
+    let mask: Vec<f32> =
+        pos.iter().flat_map(|&p| (0..h_q).flat_map(move |_| (0..t).map(move |j| if j <= p { 0.0 } else { f32::NEG_INFINITY }))).collect();
+    let scores = &q.matmul(&k_rep.transpose()).mul_scalar(0.25) + &Tensor::from_vec(mask, &[b, h_q, 1, t]);
+    close(&cpu.to_vec(), &scores.softmax().matmul(&v_rep).to_vec());
+}
+
 /// Слитые операции на видеокарте: значения и градиенты как на процессоре.
 #[test]
 fn fused_ops_match_cpu_forward_and_backward() {

@@ -20,6 +20,7 @@ use crate::{Config, Model};
 const MAGIC: &[u8; 4] = b"TLLM";
 const VERSION: u32 = 1;
 const VERSION_Q8: u32 = 2;
+const VERSION_Q4: u32 = 3;
 
 #[derive(Debug)]
 pub enum CheckpointError {
@@ -51,16 +52,18 @@ fn bad(msg: impl Into<String>) -> CheckpointError {
 impl Config {
     fn to_header(&self) -> String {
         format!(
-            "vocab_size={}\nd_model={}\nn_layers={}\nn_heads={}\nd_ff={}\nmax_seq_len={}\nrope_base={}\nnorm_eps={}\ncopy_head={}\n",
+            "vocab_size={}\nd_model={}\nn_layers={}\nn_heads={}\nn_kv_heads={}\nd_ff={}\nmax_seq_len={}\nrope_base={}\nnorm_eps={}\ncopy_head={}\nqkv_bias={}\n",
             self.vocab_size,
             self.d_model,
             self.n_layers,
             self.n_heads,
+            self.n_kv_heads,
             self.d_ff,
             self.max_seq_len,
             self.rope_base,
             self.norm_eps,
-            self.copy_head as u8
+            self.copy_head as u8,
+            self.qkv_bias as u8,
         )
     }
 
@@ -72,11 +75,19 @@ impl Config {
         };
         let int = |key: &str| get(key)?.parse::<usize>().map_err(|_| bad(format!("bad '{key}'")));
         let float = |key: &str| get(key)?.parse::<f32>().map_err(|_| bad(format!("bad '{key}'")));
+        let n_heads = int("n_heads")?;
+        let n_kv_heads = get("n_kv_heads").map_or(Ok(n_heads), |v| v.parse::<usize>().map_err(|_| bad("bad 'n_kv_heads'")))?;
+        let qkv_bias = get("qkv_bias").map_or(Ok(false), |v| match v {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(bad("bad 'qkv_bias'")),
+        })?;
         Ok(Config {
             vocab_size: int("vocab_size")?,
             d_model: int("d_model")?,
             n_layers: int("n_layers")?,
-            n_heads: int("n_heads")?,
+            n_heads,
+            n_kv_heads,
             d_ff: int("d_ff")?,
             max_seq_len: int("max_seq_len")?,
             rope_base: float("rope_base")?,
@@ -87,6 +98,7 @@ impl Config {
                 "1" => Ok(true),
                 _ => Err(bad("bad 'copy_head'")),
             })?,
+            qkv_bias,
         })
     }
 }
@@ -118,7 +130,7 @@ fn read_header(r: &mut impl Read) -> Result<(Config, u32), CheckpointError> {
         return Err(bad("not a tinyllm checkpoint"));
     }
     let version = read_u32(r)?;
-    if version != VERSION && version != VERSION_Q8 {
+    if version != VERSION && version != VERSION_Q8 && version != VERSION_Q4 {
         return Err(bad(format!("unsupported version {version}")));
     }
     let cfg = Config::from_header(&read_string(r, 1 << 16)?)?;
@@ -197,6 +209,48 @@ impl Model {
         Ok(())
     }
 
+    /// Сохраняет модель в ультракомпактном квантованном формате Q4_0 (сжатие весов ~6.4x).
+    pub fn save_quantized_q4(&self, path: impl AsRef<Path>) -> Result<(), CheckpointError> {
+        let mut w = BufWriter::new(File::create(path)?);
+        w.write_all(MAGIC)?;
+        write_u32(&mut w, VERSION_Q4)?;
+        let mut header = self.cfg.to_header();
+        header.push_str("quant=q4_0\n");
+        write_u32(&mut w, header.len() as u32)?;
+        w.write_all(header.as_bytes())?;
+
+        let params = self.named_parameters();
+        write_u32(&mut w, params.len() as u32)?;
+        for (name, t) in &params {
+            write_u32(&mut w, name.len() as u32)?;
+            w.write_all(name.as_bytes())?;
+            write_u32(&mut w, t.ndim() as u32)?;
+            for &d in t.shape() {
+                write_u32(&mut w, d as u32)?;
+            }
+            let data = t.data();
+            if data.len() >= tl_tensor::Q4_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
+                // тип 2: Q4_0
+                write_u32(&mut w, 2)?;
+                let num_blocks = data.len() / tl_tensor::Q4_BLOCK_SIZE;
+                let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
+                tl_tensor::quantize_q4(&data, &mut blocks);
+                for b in &blocks {
+                    w.write_all(&b.d.to_le_bytes())?;
+                    w.write_all(&b.qs)?;
+                }
+            } else {
+                // тип 0: FP32
+                write_u32(&mut w, 0)?;
+                for v in data.iter() {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+            }
+        }
+        w.flush()?;
+        Ok(())
+    }
+
     /// Только конфиг из заголовка, без загрузки весов (для списков моделей).
     pub fn read_config(path: impl AsRef<Path>) -> Result<Config, CheckpointError> {
         read_header(&mut BufReader::new(File::open(path)?)).map(|(cfg, _)| cfg)
@@ -223,7 +277,7 @@ impl Model {
             if shape != t.shape() {
                 return Err(bad(format!("'{name}': shape {shape:?}, expected {:?}", t.shape())));
             }
-            if version == VERSION_Q8 {
+            if version == VERSION_Q8 || version == VERSION_Q4 {
                 let dtype = read_u32(&mut r)?;
                 if dtype == 1 {
                     let num_blocks = t.numel() / tl_tensor::Q8_BLOCK_SIZE;
@@ -238,6 +292,18 @@ impl Model {
                     }
                     let mut floats = vec![0.0f32; t.numel()];
                     tl_tensor::dequantize_q8(&blocks, &mut floats);
+                    t.set_data(floats);
+                } else if dtype == 2 {
+                    let num_blocks = t.numel() / tl_tensor::Q4_BLOCK_SIZE;
+                    let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
+                    let mut b_buf = [0u8; 4 + 16];
+                    for b in &mut blocks {
+                        r.read_exact(&mut b_buf)?;
+                        b.d = f32::from_le_bytes([b_buf[0], b_buf[1], b_buf[2], b_buf[3]]);
+                        b.qs.copy_from_slice(&b_buf[4..20]);
+                    }
+                    let mut floats = vec![0.0f32; t.numel()];
+                    tl_tensor::dequantize_q4(&blocks, &mut floats);
                     t.set_data(floats);
                 } else if dtype == 0 {
                     let mut bytes = vec![0u8; t.numel() * 4];

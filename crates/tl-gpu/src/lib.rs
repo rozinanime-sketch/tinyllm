@@ -615,7 +615,10 @@ kernels! {
     silu_mul: "silu_mul", 4, 3;
     silu_mul_grad: "silu_mul_grad", 5, 3;
     write_rows: "write_rows", 3, 5;
-    attn_decode: "attn_decode", 5, 5;
+    attn_decode: "attn_decode", 5, 6;
+    repeat_kv: "repeat_kv", 2, 3;
+    repeat_kv_grad: "repeat_kv_grad", 2, 4;
+    flash_attn_causal: "flash_attn_causal", 4, 6;
 }
 
 /// Функция CUDA и её блок для ядра `name`: у всех вариантов умножения — одно ядро `gemm`

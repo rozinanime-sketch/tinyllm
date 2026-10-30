@@ -11,11 +11,13 @@ fn cfg(copy_head: bool) -> Config {
         d_model: 32,
         n_layers: 2,
         n_heads: 4,
+        n_kv_heads: 4,
         d_ff: 48,
         max_seq_len: 24,
         rope_base: 10000.0,
         norm_eps: 1e-5,
         copy_head,
+        qkv_bias: false,
     }
 }
 

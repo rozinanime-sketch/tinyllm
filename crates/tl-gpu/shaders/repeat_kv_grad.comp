@@ -1,0 +1,20 @@
+// repeat_kv_grad: обратный проход повторения KV-голов (сумма по группе)
+// g [B, H_kv * groups, T, D], dx [B, H_kv, T, D]
+#version 450
+#include "common.glsl"
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) buffer Dx { float dx[]; };
+layout(push_constant) uniform P { uint n; uint block; uint groups; uint acc; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    uint e = i % block;
+    uint b_in = i / block;
+    uint b_out_base = b_in * groups;
+    float sum = 0.0;
+    for (uint gi = 0u; gi < groups; gi++) {
+        sum += g[(b_out_base + gi) * block + e];
+    }
+    dx[i] = acc != 0u ? dx[i] + sum : sum;
+}

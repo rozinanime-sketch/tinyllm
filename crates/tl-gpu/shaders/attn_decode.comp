@@ -1,8 +1,7 @@
-// Внимание одного нового токена по KV-кэшу: для строки (b, h)
+// Внимание одного нового токена по KV-кэшу: для строки (b, h_q)
 // o = softmax(scale · q · K[0..=pos[b]]ᵀ) · V[0..=pos[b]].
-// q [B, H, D], K и V [B, H, T, D], pos [B], o [B, H, D]. Одна группа на (b, h).
-// Через обычное умножение матриц это строка на матрицу: плитка 128×128 считала бы
-// 127 строк впустую, а маска по невидимым позициям — лишние ключи.
+// q [B, H_q, D], K и V [B, H_kv, T, D], pos [B], o [B, H_q, D]. Одна группа на (b, h_q).
+// Поддерживает как MHA (H_q == H_kv), так и GQA (H_q % H_kv == 0).
 #version 450
 #include "common.glsl"
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
@@ -10,16 +9,22 @@ layout(std430, binding = 1) readonly buffer K { float k[]; };
 layout(std430, binding = 2) readonly buffer V { float v[]; };
 layout(std430, binding = 3) readonly buffer Pos { uint pos[]; };
 layout(std430, binding = 4) writeonly buffer O { float o[]; };
-layout(push_constant) uniform P { uint b; uint h; uint t; uint d; float scale; };
+layout(push_constant) uniform P { uint b; uint h_q; uint h_kv; uint t; uint d; float scale; };
 
 #define MAX_T 2048u
 shared float sc[MAX_T];
 
 void main() {
     uint l = gl_LocalInvocationID.x;
-    FOR_ROWS(b * h) {
-        uint n = min(pos[row / h] + 1u, t);
-        uint qo = row * d, ko = row * t * d;
+    uint hkv = h_kv == 0u ? h_q : h_kv;
+    uint g = h_q / hkv;
+    FOR_ROWS(b * h_q) {
+        uint bi = row / h_q;
+        uint hi = row % h_q;
+        uint hkv_i = hi / g;
+        uint n = min(pos[bi] + 1u, t);
+        uint qo = row * d;
+        uint ko = (bi * hkv + hkv_i) * t * d;
         float m = -3.4e38;
         for (uint j = l; j < n; j += WG) {
             float s = 0.0;

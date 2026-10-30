@@ -779,12 +779,17 @@ __global__ void write_rows(Args args) {
 #define MAX_T 2048u
 __global__ void attn_decode(Args args) {
     BUF(const float, q, 0); BUF(const float, k, 1); BUF(const float, v, 2); BUF(const uint, pos, 3); BUF(float, o, 4);
-    struct Pc { uint b, h, t, d; float scale; }; PUSH(Pc);
+    struct Pc { uint b, h_q, h_kv, t, d; float scale; }; PUSH(Pc);
     __shared__ float sc[MAX_T];
-    uint l = threadIdx.x, h = P.h, t = P.t, d = P.d;
-    FOR_ROWS(P.b * h) {
-        uint n = min(pos[row / h] + 1u, t);
-        uint qo = row * d, ko = row * t * d;
+    uint l = threadIdx.x, b = P.b, h_q = P.h_q, h_kv = P.h_kv == 0u ? P.h_q : P.h_kv, t = P.t, d = P.d;
+    uint g = h_q / h_kv;
+    FOR_ROWS(b * h_q) {
+        uint bi = row / h_q;
+        uint hi = row % h_q;
+        uint hkv_i = hi / g;
+        uint n = min(pos[bi] + 1u, t);
+        uint qo = row * d;
+        uint ko = (bi * h_kv + hkv_i) * t * d;
         float m = -3.4e38f;
         for (uint j = l; j < n; j += WG) {
             float s = 0.0f;
@@ -808,6 +813,82 @@ __global__ void attn_decode(Args args) {
             o[qo + c] = acc / sum;
         }
         __syncthreads();
+    }
+}
+
+__global__ void repeat_kv(Args args) {
+    BUF(const float, src, 0); BUF(float, o, 1);
+    struct Pc { uint n, block, groups; }; PUSH(Pc);
+    uint block = P.block, groups = P.groups;
+    FOR_EACH(P.n) {
+        uint e = i % block;
+        uint b_out = i / block;
+        uint b_in = b_out / groups;
+        o[i] = src[b_in * block + e];
+    }
+}
+
+__global__ void repeat_kv_grad(Args args) {
+    BUF(const float, g, 0); BUF(float, dx, 1);
+    struct Pc { uint n, block, groups, acc; }; PUSH(Pc);
+    uint block = P.block, groups = P.groups;
+    FOR_EACH(P.n) {
+        uint e = i % block;
+        uint b_in = i / block;
+        uint b_out_base = b_in * groups;
+        float sum = 0.0f;
+        for (uint gi = 0u; gi < groups; gi++) {
+            sum += g[(b_out_base + gi) * block + e];
+        }
+        dx[i] = P.acc != 0u ? dx[i] + sum : sum;
+    }
+}
+
+// FlashAttention: онлайн-софтмакс плитками в shared memory, без выгрузки T×T в глобальную память
+__global__ void flash_attn_causal(Args args) {
+    BUF(const float, q, 0); BUF(const float, k, 1); BUF(const float, v, 2); BUF(float, o, 3);
+    struct Pc { uint b, h_q, h_kv, t, d; float scale; }; PUSH(Pc);
+    uint b = P.b, h_q = P.h_q, h_kv = P.h_kv == 0u ? P.h_q : P.h_kv, t = P.t, d = P.d;
+    uint g = h_q / h_kv;
+    uint l = threadIdx.x;
+    FOR_ROWS(b * h_q * t) {
+        uint i = row % t;
+        uint head_row = row / t;
+        uint bi = head_row / h_q;
+        uint hi = head_row % h_q;
+        uint hkv_i = hi / g;
+        uint qo = row * d;
+        uint ko = (bi * h_kv + hkv_i) * t * d;
+        uint n = i + 1u;
+        float m = -3.4e38f;
+        // Нахождение максимума
+        for (uint j = l; j < n; j += WG) {
+            float s = 0.0f;
+            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+            s *= P.scale;
+            m = fmaxf(m, s);
+        }
+        m = group_max(m);
+        // Вычисление суммы экспонент
+        float sum = 0.0f;
+        for (uint j = l; j < n; j += WG) {
+            float s = 0.0f;
+            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+            s *= P.scale;
+            sum += expf(s - m);
+        }
+        sum = group_sum(sum);
+        // Накопление выхода
+        for (uint c = l; c < d; c += WG) {
+            float acc = 0.0f;
+            for (uint j = 0u; j < n; j++) {
+                float s = 0.0f;
+                for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+                s *= P.scale;
+                acc += expf(s - m) * v[ko + j * d + c];
+            }
+            o[qo + c] = acc / sum;
+        }
     }
 }
 

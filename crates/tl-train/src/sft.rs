@@ -199,7 +199,35 @@ pub const QA_BATCH: usize = 32;
 /// по [`QA_BATCH`]; на процессоре по одному: там внимание пачки по всему кэшу не окупается.
 pub fn answer_batch(model: &Model, tok: &Tokenizer, prompts: &[&str], max_new: usize) -> Vec<String> {
     if !model.tok_emb.weight.is_gpu() {
-        return prompts.iter().map(|p| answer(model, tok, p, max_new)).collect();
+        let total = prompts.len();
+        let t0 = std::time::Instant::now();
+        let out: Vec<String> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ans = answer(model, tok, p, max_new);
+                let elapsed = t0.elapsed().as_secs_f64();
+                let per = elapsed / (i + 1) as f64;
+                let rem = total.saturating_sub(i + 1);
+                let eta_sec = (per * rem as f64) as u64;
+                eprint!(
+                    "\r[eval {}/{} ({:.0}%)] elapsed {:.0}s, ETA {:02}m{:02}s...   ",
+                    i + 1,
+                    total,
+                    (i + 1) as f32 / total as f32 * 100.0,
+                    elapsed,
+                    eta_sec / 60,
+                    eta_sec % 60
+                );
+                use std::io::Write;
+                let _ = std::io::stderr().flush();
+                ans
+            })
+            .collect();
+        if total > 0 {
+            eprintln!();
+        }
+        return out;
     }
     let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
     let ids: Vec<Vec<usize>> = prompts.iter().map(|p| tok.encode(p).into_iter().map(|t| t as usize).collect()).collect();
