@@ -1,4 +1,4 @@
-use tl_model::{paged_attention_decode_step, BlockPool, PagedLayerCache};
+use tl_model::{paged_attention_decode_step, BlockPool, Config, Model, PagedLayerCache, PagedSession};
 use tl_tensor::Rng;
 
 #[test]
@@ -120,4 +120,59 @@ fn paged_attention_decode_matches_standard_attention_calculation() {
             "mismatch at {i}: got {got}, want {want}"
         );
     }
+}
+
+#[test]
+fn paged_session_matches_standard_model_forward_cached() {
+    let mut rng = tl_tensor::Rng::new(42);
+    let cfg = Config {
+        vocab_size: 32,
+        d_model: 64,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 128,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: Some(15.0),
+        final_logit_soft_cap: Some(15.0),
+        qkv_bias: false,
+        copy_head: false,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg.clone(), &mut rng);
+    let prompt = vec![3, 7, 12, 19, 25];
+
+    // 1. Стандартный KvCache и forward_cached
+    let mut standard_cache = tl_model::KvCache::new(&cfg);
+    let mut standard_logits = Vec::new();
+    for &tok in &prompt {
+        standard_logits = model.forward_cached(&[tok], &mut standard_cache);
+    }
+
+    // 2. PagedSession и forward_paged_step
+    let mut pool = BlockPool::new(16, 4, cfg.n_kv_heads, cfg.head_dim());
+    let mut paged_session = PagedSession::new(&model, 4);
+    let paged_logits = paged_session.prefill(&mut pool, &prompt);
+
+    assert_eq!(paged_session.tokens, prompt);
+    assert_eq!(paged_logits.len(), standard_logits.len());
+    for (i, (&p, &s)) in paged_logits.iter().zip(&standard_logits).enumerate() {
+        assert!((p - s).abs() < 1e-4, "mismatch at logit {i}: paged {p} vs standard {s}");
+    }
+
+    // 3. Шаг декодирования следующего токена
+    let next_tok = 15;
+    let next_std = model.forward_cached(&[next_tok], &mut standard_cache);
+    let next_paged = paged_session.step(&mut pool, next_tok);
+
+    for (i, (&p, &s)) in next_paged.iter().zip(&next_std).enumerate() {
+        assert!((p - s).abs() < 1e-4, "next token mismatch at logit {i}: paged {p} vs standard {s}");
+    }
+
+    // 4. Освобождение страниц обратно в пул
+    let initial_free = pool.num_free();
+    paged_session.release(&mut pool);
+    assert!(pool.num_free() >= initial_free);
 }

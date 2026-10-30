@@ -89,7 +89,7 @@ async fn main() {
     });
 
     let (events, _) = broadcast::channel(4096);
-    let chat = Arc::new(Chat { history: Mutex::new(Vec::new()), events, model_path: Mutex::new(None) });
+    let chat = Arc::new(Chat::new(events));
     let (jobs_tx, jobs_rx) = mpsc::channel();
     {
         let (chat, index) = (chat.clone(), index.clone());
@@ -105,6 +105,8 @@ async fn main() {
         .route("/api/chat/events", get(chat_events))
         .route("/api/chat/ask", post(chat_ask))
         .route("/api/chat/clear", post(chat_clear))
+        .route("/api/chat/cancel/{id}", post(chat_cancel))
+        .route("/api/chat/stats", get(chat_stats))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{name}/points", get(run_points))
         .route("/api/runs/{name}/log", get(run_log))
@@ -169,10 +171,31 @@ async fn chat_ask(State(app): Shared, Json(req): Json<AskRequest>) -> Result<Jso
 }
 
 async fn chat_clear(State(app): Shared) -> Json<()> {
-    app.chat.history.lock().unwrap().retain(|m| !m.done); // незаконченные ответы ещё идут
+    let _ = app.jobs.lock().unwrap().send(Job::CancelAll);
+    app.chat.history.lock().unwrap().clear();
     let _ = app.chat.events.send(ChatEvent::Cleared);
-    let _ = app.chat.events.send(ChatEvent::Snapshot(app.chat.history.lock().unwrap().clone()));
+    let _ = app.chat.events.send(ChatEvent::Snapshot(Vec::new()));
     Json(())
+}
+
+async fn chat_cancel(State(app): Shared, UrlPath(id): UrlPath<u64>) -> Json<()> {
+    let _ = app.jobs.lock().unwrap().send(Job::Cancel { id });
+    Json(())
+}
+
+#[derive(serde::Serialize)]
+struct ServerChatStats {
+    active_requests: usize,
+    total_tokens: u64,
+    model: Option<String>,
+}
+
+async fn chat_stats(State(app): Shared) -> Json<ServerChatStats> {
+    Json(ServerChatStats {
+        active_requests: app.chat.active_count.load(Ordering::Relaxed),
+        total_tokens: app.chat.total_tokens.load(Ordering::Relaxed),
+        model: app.chat.model_path.lock().unwrap().clone(),
+    })
 }
 
 // ---------------------------------------------------------------------------

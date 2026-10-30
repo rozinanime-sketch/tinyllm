@@ -26,7 +26,7 @@ pub use checkpoint::CheckpointError;
 pub use batch::{greedy_no_repeat, LOOP_MAX_PERIOD};
 pub use copy::CopyHead;
 pub use lookup::PromptLookup;
-pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, DEFAULT_BLOCK_SIZE};
+pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, PagedSession, DEFAULT_BLOCK_SIZE};
 pub use quantized::QuantizedModel;
 pub use tl_nn::RopeScaling;
 use copy::CopyCache;
@@ -320,6 +320,44 @@ impl Attention {
         let out = scores.softmax().matmul(&values);
         self.wo.forward(&out.permute(&[0, 2, 1, 3]).reshape(&[1, t, d]))
     }
+
+    fn forward_paged(
+        &self,
+        x: &Tensor,
+        rope: &Rope,
+        layer_cache: &mut PagedLayerCache,
+        pool: &mut BlockPool,
+    ) -> Tensor {
+        let (t, d) = (x.shape()[1], x.shape()[2]);
+        assert_eq!(t, 1, "PagedAttention forward_paged supports single-token decode steps");
+        let (h, dh) = (self.n_heads, d / self.n_heads);
+        let h_kv = self.n_kv_heads;
+        let pos = layer_cache.len;
+
+        let mut q_vec = self.wq.forward(x).to_vec();
+        let mut k_vec = self.wk.forward(x).to_vec();
+        let v_vec = self.wv.forward(x).to_vec();
+
+        rope.apply_to_slice(&mut q_vec, pos, h);
+        rope.apply_to_slice(&mut k_vec, pos, h_kv);
+
+        layer_cache.append_token(pool, &k_vec, &v_vec);
+
+        let mut attn_out = vec![0.0f32; d];
+        paged_attention_decode_step(
+            &q_vec,
+            layer_cache,
+            pool,
+            h,
+            h_kv,
+            dh,
+            self.attn_logit_soft_cap,
+            &mut attn_out,
+        );
+
+        let out_t = Tensor::from_vec(attn_out, &[1, 1, d]);
+        self.wo.forward(&out_t)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +471,17 @@ impl Block {
 
     fn forward_cached(&self, x: &Tensor, rope: &Rope, cache: &mut LayerCache) -> Tensor {
         let x = x + &self.attn.forward_cached(&self.attn_norm.forward(x), rope, cache);
+        &x + &self.ffn.forward(&self.ffn_norm.forward(&x))
+    }
+
+    fn forward_paged(
+        &self,
+        x: &Tensor,
+        rope: &Rope,
+        layer_cache: &mut PagedLayerCache,
+        pool: &mut BlockPool,
+    ) -> Tensor {
+        let x = x + &self.attn.forward_paged(&self.attn_norm.forward(x), rope, layer_cache, pool);
         &x + &self.ffn.forward(&self.ffn_norm.forward(&x))
     }
 
@@ -687,6 +736,33 @@ impl Model {
             *x /= norm;
         }
         emb
+    }
+
+    /// Выполняет один шаг декодирования с использованием PagedKvCache и BlockPool.
+    pub fn forward_paged_step(
+        &self,
+        tok: usize,
+        cache: &mut PagedKvCache,
+        pool: &mut BlockPool,
+    ) -> Vec<f32> {
+        let d = self.cfg.d_model;
+        let (t, _v) = (1, self.cfg.vocab_size);
+        tl_tensor::no_grad(|| {
+            let mut x = self.tok_emb.forward(&[tok]).reshape(&[1, t, d]);
+            for (block, layer) in self.blocks.iter().zip(&mut cache.layers) {
+                x = block.forward_paged(&x, &self.rope, layer, pool);
+            }
+            let h = self.norm.forward(&x);
+            let mut logits = h.matmul(&self.tok_emb.weight.transpose()).to_vec();
+            if let Some(cap) = self.cfg.final_logit_soft_cap {
+                if cap > 0.0 {
+                    for l in &mut logits {
+                        *l = cap * (*l / cap).tanh();
+                    }
+                }
+            }
+            logits
+        })
     }
 }
 

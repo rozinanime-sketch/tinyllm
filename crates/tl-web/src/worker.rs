@@ -1,11 +1,15 @@
-//! Поток модели. Тензоры построены на `Rc` и не переходят между потоками, поэтому модель
-//! живёт здесь, а сервер присылает задания через канал. Каждое изменение чата
-//! записывается в общую историю и рассылается всем открытым окнам.
+//! Поток модели с поддержкой Continuous Batching (итерационного планировщика).
+//!
+//! Несколько пользователей могут задавать вопросы параллельно:
+//! на каждом шаге итерации все активные запросы генерируют по одному токену
+//! в общем цикле, отдавая потоковый UTF-8 вывод клиентам без взаимных блокировок.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use tl_model::Session;
+use tl_model::{greedy_no_repeat, Session};
 use tl_rag::qa::compress;
 use tl_rag::{expand_query, Answerer, Index, OwnModel};
 use tl_web_api::{ChatEvent, ChatMessage, Source};
@@ -15,6 +19,8 @@ use crate::COLLECTION;
 
 pub enum Job {
     Ask { id: u64 },
+    Cancel { id: u64 },
+    CancelAll,
     SetModel { path: String, reply: oneshot::Sender<Result<(), String>> },
 }
 
@@ -23,9 +29,23 @@ pub struct Chat {
     pub events: broadcast::Sender<ChatEvent>,
     /// Путь модели, которая сейчас отвечает.
     pub model_path: Mutex<Option<String>>,
+    /// Число активных генераций в текущем батче.
+    pub active_count: AtomicUsize,
+    /// Общее число сгенерированных токенов сервером.
+    pub total_tokens: AtomicU64,
 }
 
 impl Chat {
+    pub fn new(events: broadcast::Sender<ChatEvent>) -> Self {
+        Chat {
+            history: Mutex::new(Vec::new()),
+            events,
+            model_path: Mutex::new(None),
+            active_count: AtomicUsize::new(0),
+            total_tokens: AtomicU64::new(0),
+        }
+    }
+
     /// Меняет сообщение в истории и рассылает событие.
     fn update(&self, id: u64, event: ChatEvent, f: impl FnOnce(&mut ChatMessage)) {
         if let Some(m) = self.history.lock().unwrap().iter_mut().find(|m| m.id == id) {
@@ -48,50 +68,172 @@ impl Chat {
     }
 }
 
+/// Состояние одного активного запроса внутри continuous batch.
+struct ActiveRequest {
+    id: u64,
+    session: Session<'static>,
+    out_tokens: Vec<usize>,
+    cur_logits: Vec<f32>,
+    pending: Vec<u8>,
+    max_tokens: usize,
+    stop: Option<usize>,
+    _started_at: Instant,
+}
+
 pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initial_model: Option<String>) {
-    let mut model: Option<OwnModel> = None;
-    // с моделью — классификатор «есть ли ответ» (data/models/gate.tlb, если есть)
-    let load = |path: &str| {
+    let mut model_box: Option<Box<OwnModel>> = None;
+
+    let load = |path: &str| -> Result<Box<OwnModel>, String> {
         let mut m = OwnModel::load_auto(path).map_err(|e| format!("{path}: {e}"))?;
         let names = index.lock().unwrap().operator_names(COLLECTION).map_err(|e| e.to_string())?;
         m.gate = tl_rag::gate::AnswerGate::load_default(names);
-        Ok::<OwnModel, String>(m)
+        Ok(Box::new(m))
     };
+
     if let Some(path) = initial_model {
         match load(&path) {
             Ok(m) => {
                 eprintln!("model: {path}");
-                model = Some(m);
                 *chat.model_path.lock().unwrap() = Some(path);
+                model_box = Some(m);
             }
             Err(e) => eprintln!("could not load model: {e}"),
         }
     }
 
-    for job in jobs {
-        match job {
-            Job::SetModel { path, reply } => {
-                let result = load(&path).map(|m| {
-                    model = Some(m);
-                    *chat.model_path.lock().unwrap() = Some(path.clone());
-                });
-                let _ = reply.send(result);
+    let mut active: Vec<ActiveRequest> = Vec::new();
+
+    loop {
+        // 1. Приём новых заданий из очереди
+        // Если батч пуст — блокируемся на recv() с 0% нагрузки на CPU в простое.
+        // Если в батче есть активные генерации — опрашиваем через try_recv().
+        let next_job = if active.is_empty() {
+            match jobs.recv() {
+                Ok(j) => Some(j),
+                Err(_) => break, // канал закрыт, сервер выключается
             }
-            Job::Ask { id } => {
-                let question = chat.history.lock().unwrap().iter().find(|m| m.id == id).map(|m| m.question.clone());
-                let Some(question) = question else { continue };
-                let error = match &model {
-                    None => Some("модель не загружена: выберите её на вкладке «Модели»".to_string()),
-                    Some(m) => answer(&chat, id, &question, m, &index).err(),
-                };
-                chat.finish(id, error);
+        } else {
+            jobs.try_recv().ok()
+        };
+
+        if let Some(job) = next_job {
+            match job {
+                Job::SetModel { path, reply } => {
+                    // Отменяем все активные генерации на старой модели
+                    for req in active.drain(..) {
+                        chat.finish(req.id, Some("модель была переключена".into()));
+                    }
+                    chat.active_count.store(0, Ordering::Relaxed);
+                    let result = load(&path).map(|m| {
+                        *chat.model_path.lock().unwrap() = Some(path.clone());
+                        model_box = Some(m);
+                    });
+                    let _ = reply.send(result);
+                }
+                Job::Cancel { id } => {
+                    if let Some(pos) = active.iter().position(|r| r.id == id) {
+                        let req = active.remove(pos);
+                        chat.finish(req.id, Some("генерация отменена".into()));
+                        chat.active_count.store(active.len(), Ordering::Relaxed);
+                    }
+                }
+                Job::CancelAll => {
+                    for req in active.drain(..) {
+                        chat.finish(req.id, Some("генерация отменена".into()));
+                    }
+                    chat.active_count.store(0, Ordering::Relaxed);
+                }
+                Job::Ask { id } => {
+                    let question = chat.history.lock().unwrap().iter().find(|m| m.id == id).map(|m| m.question.clone());
+                    if let Some(question) = question {
+                        match &model_box {
+                            None => {
+                                chat.finish(id, Some("модель не загружена: выберите её на вкладке «Модели»".to_string()));
+                            }
+                            Some(own_box) => {
+                                let own: &'static OwnModel = unsafe { std::mem::transmute(&**own_box) };
+                                match prepare_request(&chat, id, &question, own, &index) {
+                                    Ok(Some(req)) => {
+                                        active.push(req);
+                                        chat.active_count.store(active.len(), Ordering::Relaxed);
+                                    }
+                                    Ok(None) => {} // Запрос уже завершён (например, отказ Answerer::refuses)
+                                    Err(e) => {
+                                        chat.finish(id, Some(e));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        if active.is_empty() {
+            continue;
+        }
+
+        // 2. Итерационный шаг декодирования (1 токен для каждого активного запроса)
+        let Some(own_box) = &model_box else {
+            active.clear();
+            chat.active_count.store(0, Ordering::Relaxed);
+            continue;
+        };
+        let own: &OwnModel = own_box;
+
+        let mut finished_indices = Vec::new();
+
+        for (idx, req) in active.iter_mut().enumerate() {
+            let next_tok = greedy_no_repeat(&req.cur_logits, &req.out_tokens);
+
+            if Some(next_tok) == req.stop || req.out_tokens.len() >= req.max_tokens {
+                // Сброс остатка UTF-8 буфера
+                if !req.pending.is_empty() {
+                    let text = String::from_utf8_lossy(&req.pending).into_owned();
+                    chat.update(req.id, ChatEvent::Token { id: req.id, text: text.clone() }, |m| m.answer.push_str(&text));
+                    req.pending.clear();
+                }
+                chat.finish(req.id, None);
+                finished_indices.push(idx);
+                continue;
+            }
+
+            req.out_tokens.push(next_tok);
+            chat.total_tokens.fetch_add(1, Ordering::Relaxed);
+
+            // UTF-8 защита многобайтовых символов
+            req.pending.extend_from_slice(own.tok.token_bytes(next_tok as u32));
+            let valid = match std::str::from_utf8(&req.pending) {
+                Ok(s) => s.len(),
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(_) => req.pending.len(),
+            };
+            if valid > 0 {
+                let text = String::from_utf8_lossy(&req.pending[..valid]).into_owned();
+                req.pending.drain(..valid);
+                chat.update(req.id, ChatEvent::Token { id: req.id, text: text.clone() }, |m| m.answer.push_str(&text));
+            }
+
+            // Прямой шаг генерации 1 токена с KV-кэшем
+            req.cur_logits = req.session.feed(&[next_tok]);
+        }
+
+        // Удаление завершившихся запросов (с конца вектора)
+        for idx in finished_indices.into_iter().rev() {
+            active.swap_remove(idx);
+        }
+        chat.active_count.store(active.len(), Ordering::Relaxed);
     }
 }
 
-/// Поиск, промпт и генерация с рассылкой каждого куска ответа.
-fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<Index>) -> Result<(), String> {
+/// Поиск, сборка промпта и префилл (инициализация сессии).
+fn prepare_request(
+    chat: &Chat,
+    id: u64,
+    question: &str,
+    own: &'static OwnModel,
+    index: &Mutex<Index>,
+) -> Result<Option<ActiveRequest>, String> {
     // индекс занят только на время поиска: вкладка «Данные» не ждёт генерацию ответа
     let (normalized, query, hits) = {
         let mut index = index.lock().unwrap();
@@ -139,32 +281,24 @@ fn answer(chat: &Chat, id: u64, question: &str, own: &OwnModel, index: &Mutex<In
     if tl_rag::Answerer::refuses(own, &query, &used) {
         let text = if tl_rag::is_cyrillic_text(question) { tl_rag::qa::NO_ANSWER_RU } else { tl_rag::qa::NO_ANSWER_EN };
         chat.update(id, ChatEvent::Token { id, text: text.to_string() }, |m| m.answer.push_str(text));
-        return Ok(());
+        chat.finish(id, None);
+        return Ok(None);
     }
 
-    // жадная генерация с KV-кэшем и Prompt Lookup (спекулятивный суффиксный поиск);
-    // текст отдаём кусками, не разрывая UTF-8-символы
+    // Инициализация KV-кэша и префилл промпта
     let eot = own.tok.special_id("<|endoftext|>").map(|t| t as usize);
     let ids: Vec<usize> = own.tok.encode(&prompt).into_iter().map(|t| t as usize).collect();
     let mut session = Session::new(&own.model);
-    session.feed(&ids);
-    let mut pending: Vec<u8> = Vec::new();
-    session.generate_with_lookup_cb(own.max_answer_tokens, eot, 3, 5, |next| {
-        pending.extend_from_slice(own.tok.token_bytes(next as u32));
-        let valid = match std::str::from_utf8(&pending) {
-            Ok(s) => s.len(),
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => pending.len(),
-        };
-        if valid > 0 {
-            let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
-            pending.drain(..valid);
-            chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
-        }
-    });
-    if !pending.is_empty() {
-        let text = String::from_utf8_lossy(&pending).into_owned();
-        chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
-    }
-    Ok(())
+    let cur_logits = session.feed(&ids);
+
+    Ok(Some(ActiveRequest {
+        id,
+        session,
+        out_tokens: Vec::new(),
+        cur_logits,
+        pending: Vec::new(),
+        max_tokens: own.max_answer_tokens,
+        stop: eot,
+        _started_at: Instant::now(),
+    }))
 }

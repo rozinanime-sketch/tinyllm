@@ -292,3 +292,48 @@ pub fn paged_attention_decode_step(
         }
     }
 }
+
+/// Сессия генерации на базе PagedAttention и общего пула страниц памяти.
+pub struct PagedSession<'m> {
+    pub model: &'m crate::Model,
+    pub cache: PagedKvCache,
+    pub tokens: Vec<usize>,
+    pub last_logits: Option<Vec<f32>>,
+}
+
+impl<'m> PagedSession<'m> {
+    pub fn new(model: &'m crate::Model, block_size: usize) -> Self {
+        PagedSession {
+            model,
+            cache: PagedKvCache::new(&model.cfg, block_size),
+            tokens: Vec::new(),
+            last_logits: None,
+        }
+    }
+
+    /// Префилл: пошагово прогоняет токены промпта через PagedAttention
+    pub fn prefill(&mut self, pool: &mut BlockPool, prompt: &[usize]) -> Vec<f32> {
+        let mut logits = Vec::new();
+        for &tok in prompt {
+            self.tokens.push(tok);
+            logits = self.model.forward_paged_step(tok, &mut self.cache, pool);
+        }
+        self.last_logits = Some(logits.clone());
+        logits
+    }
+
+    /// Один шаг генерации следующего токена
+    pub fn step(&mut self, pool: &mut BlockPool, next_tok: usize) -> Vec<f32> {
+        self.tokens.push(next_tok);
+        let logits = self.model.forward_paged_step(next_tok, &mut self.cache, pool);
+        self.last_logits = Some(logits.clone());
+        logits
+    }
+
+    /// Освобождает страницы памяти сессии обратно в общий пул
+    pub fn release(&mut self, pool: &mut BlockPool) {
+        self.cache.release(pool);
+        self.tokens.clear();
+        self.last_logits = None;
+    }
+}
