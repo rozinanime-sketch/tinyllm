@@ -8,6 +8,11 @@ layout(std430, binding = 2) readonly buffer V { float v[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
 layout(push_constant) uniform P { uint b; uint h_q; uint h_kv; uint t; uint d; float scale; };
 
+#define MAX_T 2048u
+#define MAX_DH 256u
+shared float sc[MAX_T];
+shared float q_smem[MAX_DH];
+
 void main() {
     uint l = gl_LocalInvocationID.x;
     uint hkv = h_kv == 0u ? h_q : h_kv;
@@ -21,31 +26,44 @@ void main() {
         uint qo = row * d;
         uint ko = (bi * hkv + hkv_i) * t * d;
         uint n = i + 1u;
+
+        // Коалесцированная загрузка вектора запроса q в shared memory
+        for (uint e = l; e < d; e += WG) {
+            q_smem[e] = q[qo + e];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        // Нахождение максимума и сохранение скалярных произведений в sc
         float m = -3.4e38;
         for (uint j = l; j < n; j += WG) {
             float s = 0.0;
-            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+            for (uint e = 0u; e < d; e++) s += q_smem[e] * k[ko + j * d + e];
             s *= scale;
+            sc[j] = s;
             m = max(m, s);
         }
         m = group_max(m);
+
+        // Вычисление весов экспонент в shared memory
         float sum = 0.0;
         for (uint j = l; j < n; j += WG) {
-            float s = 0.0;
-            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
-            s *= scale;
-            sum += exp(s - m);
+            float e = exp(sc[j] - m);
+            sc[j] = e;
+            sum += e;
         }
         sum = group_sum(sum);
+        memoryBarrierShared();
+        barrier();
+
+        // Накопление выхода из sc без повторного вычисления dot(q, k)
         for (uint c = l; c < d; c += WG) {
             float acc = 0.0;
             for (uint j = 0u; j < n; j++) {
-                float s = 0.0;
-                for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
-                s *= scale;
-                acc += exp(s - m) * v[ko + j * d + c];
+                acc += sc[j] * v[ko + j * d + c];
             }
             o[qo + c] = acc / sum;
         }
+        barrier();
     }
 }

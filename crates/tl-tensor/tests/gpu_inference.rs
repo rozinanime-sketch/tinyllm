@@ -173,3 +173,32 @@ fn grad_norm_of_long_gradients_matches_cpu() {
     let got = Tensor::grad_sq_sum_all(&gpu);
     assert!((got - want).abs() <= 1e-4 * want, "gpu {got}, cpu {want}");
 }
+
+#[test]
+fn flash_attn_causal_matches_cpu_and_standard_attention() {
+    let mut rng = Rng::new(42);
+    // GQA: 4 query heads, 2 KV heads (2 группы), seq_len 16, head_dim 8
+    let (b, h_q, h_kv, t, d) = (2, 4, 2, 16, 8);
+    let q = Tensor::randn(&[b, h_q, t, d], 1.0, &mut rng);
+    let k = Tensor::randn(&[b, h_kv, t, d], 1.0, &mut rng);
+    let v = Tensor::randn(&[b, h_kv, t, d], 1.0, &mut rng);
+    let scale = 1.0 / (d as f32).sqrt();
+
+    let flash_cpu = q.flash_attn_causal(&k, &v, scale);
+
+    // Эталонное вычисление через явный repeat_kv, causal_softmax и matmul
+    let k_rep = k.repeat_kv(h_q / h_kv);
+    let v_rep = v.repeat_kv(h_q / h_kv);
+    let ref_out = q.matmul(&k_rep.transpose()).causal_softmax(scale).matmul(&v_rep);
+
+    close(&flash_cpu.to_vec(), &ref_out.to_vec());
+
+    if gpu_ok() {
+        let (gq, gk, gv) = (q.clone(), k.clone(), v.clone());
+        gq.to_gpu();
+        gk.to_gpu();
+        gv.to_gpu();
+        let flash_gpu = no_grad(|| gq.flash_attn_causal(&gk, &gv, scale));
+        close(&flash_gpu.to_vec(), &flash_cpu.to_vec());
+    }
+}

@@ -605,6 +605,77 @@ impl Tensor {
         Tensor::from_vec(out, &[b, h_q, 1, d])
     }
 
+    /// Causal FlashAttention: причинное внимание онлайн-софтмаксом без материализации
+    /// матрицы [T, T] в глобальной памяти (O(1) доп. памяти по T).
+    /// Поддерживает как MHA (H_q == H_kv), так и GQA (H_q % H_kv == 0).
+    /// q [B, H_q, T, D], k [B, H_kv, T, D], v [B, H_kv, T, D] -> [B, H_q, T, D].
+    pub fn flash_attn_causal(&self, k: &Tensor, v: &Tensor, scale: f32) -> Tensor {
+        let qs = self.shape();
+        let ks = k.shape();
+        let vs = v.shape();
+        assert!(qs.len() == 4 && ks.len() == 4 && vs.len() == 4, "flash_attn_causal: 4D tensors needed [B, H, T, D]");
+        let (b, h_q, t, d) = (qs[0], qs[1], qs[2], qs[3]);
+        let h_kv = ks[1];
+        assert_eq!(ks[0], b);
+        assert_eq!(ks[2], t);
+        assert_eq!(ks[3], d);
+        assert_eq!(vs, ks);
+        assert!(h_q.is_multiple_of(h_kv), "h_q {h_q} must be multiple of h_kv {h_kv}");
+        let groups = h_q / h_kv;
+
+        if crate::gpu::any(&[self, k, v]) {
+            return crate::gpu::flash_attn_causal(self, k, v, scale);
+        }
+
+        let q_data = self.data();
+        let k_data = k.data();
+        let v_data = v.data();
+        let mut out = vec![0.0f32; b * h_q * t * d];
+
+        for bi in 0..b {
+            for hq in 0..h_q {
+                let hkv = hq / groups;
+                for i in 0..t {
+                    let n = i + 1;
+                    let q_offset = ((bi * h_q + hq) * t + i) * d;
+                    let q_vec = &q_data[q_offset..q_offset + d];
+                    let k_base = (bi * h_kv + hkv) * t * d;
+
+                    let mut sc = Vec::with_capacity(n);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for j in 0..n {
+                        let kj = &k_data[k_base + j * d..k_base + (j + 1) * d];
+                        let s = q_vec.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        sc.push(s);
+                    }
+
+                    let mut sum_exp = 0.0f32;
+                    for s in &mut sc {
+                        *s = (*s - max_s).exp();
+                        sum_exp += *s;
+                    }
+
+                    let out_offset = ((bi * h_q + hq) * t + i) * d;
+                    let out_slice = &mut out[out_offset..out_offset + d];
+                    for (j, &weight) in sc.iter().enumerate() {
+                        let vj = &v_data[k_base + j * d..k_base + (j + 1) * d];
+                        for (o, &val) in out_slice.iter_mut().zip(vj) {
+                            *o += weight * val;
+                        }
+                    }
+                    for o in out_slice.iter_mut() {
+                        *o /= sum_exp;
+                    }
+                }
+            }
+        }
+
+        Tensor::from_vec(out, &[b, h_q, t, d])
+    }
+
     /// Повторение KV-голов по оси 1: self [B, H_kv, T, D] -> [B, H_kv * groups, T, D].
     /// Используется в Grouped-Query Attention (GQA), когда H_q > H_kv.
     pub fn repeat_kv(&self, groups: usize) -> Tensor {

@@ -845,9 +845,12 @@ __global__ void repeat_kv_grad(Args args) {
 }
 
 // FlashAttention: онлайн-софтмакс плитками в shared memory, без выгрузки T×T в глобальную память
+#define MAX_DH 256u
 __global__ void flash_attn_causal(Args args) {
     BUF(const float, q, 0); BUF(const float, k, 1); BUF(const float, v, 2); BUF(float, o, 3);
     struct Pc { uint b, h_q, h_kv, t, d; float scale; }; PUSH(Pc);
+    __shared__ float sc[MAX_T];
+    __shared__ float q_smem[MAX_DH];
     uint b = P.b, h_q = P.h_q, h_kv = P.h_kv == 0u ? P.h_q : P.h_kv, t = P.t, d = P.d;
     uint g = h_q / h_kv;
     uint l = threadIdx.x;
@@ -860,35 +863,43 @@ __global__ void flash_attn_causal(Args args) {
         uint qo = row * d;
         uint ko = (bi * h_kv + hkv_i) * t * d;
         uint n = i + 1u;
+
+        // Коалесцированная загрузка вектора запроса q в shared memory
+        for (uint e = l; e < d; e += WG) {
+            q_smem[e] = q[qo + e];
+        }
+        __syncthreads();
+
+        // Нахождение максимума и сохранение скалярных произведений в sc
         float m = -3.4e38f;
-        // Нахождение максимума
         for (uint j = l; j < n; j += WG) {
             float s = 0.0f;
-            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
+            for (uint e = 0u; e < d; e++) s += q_smem[e] * k[ko + j * d + e];
             s *= P.scale;
+            sc[j] = s;
             m = fmaxf(m, s);
         }
         m = group_max(m);
-        // Вычисление суммы экспонент
+
+        // Вычисление весов экспонент в shared memory
         float sum = 0.0f;
         for (uint j = l; j < n; j += WG) {
-            float s = 0.0f;
-            for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
-            s *= P.scale;
-            sum += expf(s - m);
+            float e = expf(sc[j] - m);
+            sc[j] = e;
+            sum += e;
         }
         sum = group_sum(sum);
-        // Накопление выхода
+        __syncthreads();
+
+        // Накопление выхода из sc без повторного вычисления dot(q, k)
         for (uint c = l; c < d; c += WG) {
             float acc = 0.0f;
             for (uint j = 0u; j < n; j++) {
-                float s = 0.0f;
-                for (uint e = 0u; e < d; e++) s += q[qo + e] * k[ko + j * d + e];
-                s *= P.scale;
-                acc += expf(s - m) * v[ko + j * d + c];
+                acc += sc[j] * v[ko + j * d + c];
             }
             o[qo + c] = acc / sum;
         }
+        __syncthreads();
     }
 }
 

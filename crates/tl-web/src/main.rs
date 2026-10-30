@@ -77,7 +77,9 @@ async fn main() {
     let index = Arc::new(Mutex::new(index));
     let model = flag("--model").or_else(|| {
         [
+            "data/models/molab/base-sft-best-q4.tlm",
             "data/models/molab/base-sft-best-q8.tlm",
+            "data/models/sft/best-q4.tlm",
             "data/models/sft/best.tlm",
             "data/models/small/best.tlm",
         ]

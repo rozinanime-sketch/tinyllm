@@ -479,6 +479,15 @@ pub(crate) fn attn_decode(q: &Tensor, k: &Tensor, v: &Tensor, pos: &[usize], sca
     Tensor::from_gpu_op(out, q.shape().to_vec(), Op::Leaf)
 }
 
+/// См. [`Tensor::flash_attn_causal`].
+pub(crate) fn flash_attn_causal(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Tensor {
+    let (b, h_q, t, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
+    let h_kv = k.shape()[1];
+    let (bq, bk, bv, out) = (buf(q), buf(k), buf(v), alloc(b * h_q * t * d));
+    record(|r| r.flash_attn_causal(&bq, &bk, &bv, b, h_q, h_kv, t, d, scale, &out));
+    Tensor::from_gpu_op(out, q.shape().to_vec(), Op::Leaf)
+}
+
 /// См. [`Tensor::repeat_kv`].
 pub(crate) fn repeat_kv(x: &Tensor, groups: usize) -> Tensor {
     let (b, h_kv, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3]);

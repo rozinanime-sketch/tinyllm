@@ -64,12 +64,12 @@ pub struct SemanticIndex {
 
 impl SemanticIndex {
     pub fn new(dim: usize, vectors: Vec<f32>) -> Self {
-        assert!(dim > 0 && vectors.len() % dim == 0, "vectors length {} not divisible by dim {dim}", vectors.len());
+        assert!(dim > 0 && vectors.len().is_multiple_of(dim), "vectors length {} not divisible by dim {dim}", vectors.len());
         Self { dim, vectors }
     }
 
     pub fn num_chunks(&self) -> usize {
-        if self.dim == 0 { 0 } else { self.vectors.len() / self.dim }
+        self.vectors.len().checked_div(self.dim).unwrap_or(0)
     }
 
     /// Косинусная близость (скалярное произведение L2-нормализованных векторов) между запросом и фрагментом.
@@ -430,9 +430,18 @@ impl Index {
         &self.store
     }
 
-    /// Строит индекс коллекции заново.
+    /// Строит индекс коллекции заново (и подгружает {collection}.tlsv при наличии).
     pub fn rebuild(&mut self, collection: &str, cfg: &ChunkConfig) -> Arc<Collection> {
-        let c = Arc::new(Collection::build(self.store.documents(collection), cfg));
+        let mut col = Collection::build(self.store.documents(collection), cfg);
+        let tlsv_path = self.dir.join(format!("{collection}.tlsv"));
+        if tlsv_path.exists() {
+            if let Ok(sem) = SemanticIndex::load(&tlsv_path) {
+                if sem.num_chunks() == col.n_chunks() {
+                    col.set_semantic(Some(sem));
+                }
+            }
+        }
+        let c = Arc::new(col);
         self.collections.insert(collection.to_string(), c.clone());
         c
     }

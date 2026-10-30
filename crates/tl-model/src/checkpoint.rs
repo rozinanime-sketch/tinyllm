@@ -183,7 +183,8 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            if data.len() >= tl_tensor::Q8_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q8_BLOCK_SIZE) {
+            // Квантуются 2D+ матрицы весов; 1D векторы (нормы, смещения) остаются в точном FP32
+            if t.ndim() > 1 && data.len() >= tl_tensor::Q8_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q8_BLOCK_SIZE) {
                 // тип 1: Q8_0
                 write_u32(&mut w, 1)?;
                 let num_blocks = data.len() / tl_tensor::Q8_BLOCK_SIZE;
@@ -229,7 +230,8 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            if data.len() >= tl_tensor::Q4_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
+            // Квантуются 2D+ матрицы весов; 1D векторы (нормы, смещения) остаются в точном FP32
+            if t.ndim() > 1 && data.len() >= tl_tensor::Q4_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
                 // тип 2: Q4_0
                 write_u32(&mut w, 2)?;
                 let num_blocks = data.len() / tl_tensor::Q4_BLOCK_SIZE;

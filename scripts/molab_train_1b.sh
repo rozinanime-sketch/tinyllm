@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 : "${KAGGLE_KEY:?нужен KAGGLE_KEY (или токен KGAT_…)}"
 
 case "$KAGGLE_KEY" in KGAT_*) export KAGGLE_API_TOKEN="$KAGGLE_KEY" ;; esac
-STAGES=${STAGES:-fw lore sft quantize}
+STAGES=${STAGES:-fw lore sft quantize quantize-q4}
 SFT=${SFT:-sft-v13}
 TRANSLATE=${TRANSLATE:-translate-v4}
 export DATA=${DATA:-/root/data}
