@@ -88,19 +88,24 @@ export TL_GPU_BACKEND=${TL_GPU_BACKEND:-cuda}
 log "Сборка релиза tl-train (backend $TL_GPU_BACKEND)..."
 cargo build --release -p tl-train
 
-log "== [ЭТАП 1] Претрейнинг 1.53B модели на трилингвальном корпусе..."
+BATCH=${BATCH:-1}
+ACCUM=${ACCUM:-32}
+CTX=${CTX:-1024}
+
+log "== [ЭТАП 1] Претрейнинг 1.53B модели на трилингвальном корпусе (batch $BATCH × accum $ACCUM, ctx $CTX)..."
 ./target/release/tl-train train \
     --config xxl \
     --tokenizer "$TOKENIZER" \
     --data "$TOKENS_DIR" \
     --gpu true \
-    --ctx 2048 \
-    --batch 4 \
-    --accum 8 \
+    --ctx "$CTX" \
+    --batch "$BATCH" \
+    --accum "$ACCUM" \
     --steps 3000 \
     --lr 3e-4 \
     --warmup 200 \
     --eval-every 250 \
+    --fp16 true \
     --out "$OUT_ROOT/pretrain-xxl"
 
 PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/model.tlm"
