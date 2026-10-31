@@ -92,29 +92,56 @@ BATCH=${BATCH:-1}
 ACCUM=${ACCUM:-32}
 CTX=${CTX:-1024}
 
-log "== [ЭТАП 1] Претрейнинг 1.53B модели на трилингвальном корпусе (batch $BATCH × accum $ACCUM, ctx $CTX)..."
-./target/release/tl-train train \
-    --config xxl \
-    --tokenizer "$TOKENIZER" \
-    --data "$TOKENS_DIR" \
-    --gpu true \
-    --ctx "$CTX" \
-    --batch "$BATCH" \
-    --accum "$ACCUM" \
-    --steps 3000 \
-    --lr 3e-4 \
-    --warmup 200 \
-    --eval-every 250 \
-    --fp16 true \
-    --out "$OUT_ROOT/pretrain-xxl"
+if [ -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
+    log "== [ЭТАП 1] Чекпоинт $OUT_ROOT/pretrain-xxl/best.tlm уже существует (обучение завершено), пропускаем повторный трейн!"
+else
+    log "== [ЭТАП 1] Претрейнинг 1.53B модели на трилингвальном корпусе (batch $BATCH × accum $ACCUM, ctx $CTX)..."
+    ./target/release/tl-train train \
+        --config xxl \
+        --tokenizer "$TOKENIZER" \
+        --data "$TOKENS_DIR" \
+        --gpu true \
+        --ctx "$CTX" \
+        --batch "$BATCH" \
+        --accum "$ACCUM" \
+        --steps 3000 \
+        --lr 3e-4 \
+        --warmup 200 \
+        --eval-every 250 \
+        --fp16 true \
+        --out "$OUT_ROOT/pretrain-xxl"
+fi
 
-PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/model.tlm"
+if [ -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
+    PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/best.tlm"
+elif [ -f "$OUT_ROOT/pretrain-xxl/last.tlm" ]; then
+    PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/last.tlm"
+else
+    PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/model.tlm"
+fi
 
-log "== [ЭТАП 2] Квантование модели (Q4_0)..."
+log "== [ЭТАП 2] Квантование модели в Q4_0 ($PRETRAIN_WEIGHTS)..."
 ./target/release/tl-train quantize-q4 "$PRETRAIN_WEIGHTS" "$OUT_ROOT/amiya-1.5b-q4.tlm"
 
 log "== [ЭТАП 3] Конвертация в SafeTensors..."
 cargo run --release -p tl-convert -- tlm-to-safetensors "$PRETRAIN_WEIGHTS" "$OUT_ROOT/amiya-1.5b.safetensors"
+
+log "== [ЭТАП 4] Загрузка готовой 1.53B модели в Kaggle..."
+if command -v kaggle >/dev/null 2>&1; then
+    KAGGLE_BUNDLE="$OUT_ROOT/kaggle-bundle"
+    mkdir -p "$KAGGLE_BUNDLE"
+    cp -v "$OUT_ROOT/amiya-1.5b-q4.tlm" "$KAGGLE_BUNDLE/" || true
+    cp -v "$OUT_ROOT/amiya-1.5b.safetensors" "$KAGGLE_BUNDLE/" || true
+    cat << EOF > "$KAGGLE_BUNDLE/dataset-metadata.json"
+{
+  "title": "tinyllm-1.5b-out",
+  "id": "$KAGGLE_USERNAME/tinyllm-1.5b-out",
+  "licenses": [{"name": "CC0-1.0"}]
+}
+EOF
+    log "Публикация датасета $KAGGLE_USERNAME/tinyllm-1.5b-out на Kaggle..."
+    kaggle datasets create -p "$KAGGLE_BUNDLE" -u || kaggle datasets version -p "$KAGGLE_BUNDLE" -m "Amiya 1.53B Q4 and SafeTensors" -q || true
+fi
 
 log "================================================================="
 log "Обучение и упаковка 1.53B модели завершены успешно!"
