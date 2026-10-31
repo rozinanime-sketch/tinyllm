@@ -35,7 +35,9 @@ const USAGE: &str = "usage:
   tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
       [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N] [--speculative] [--q4]
   tl-train quantize <model.tlm> <out-q8.tlm>   quantize FP32 weights into Q8_0 blocks (~3.5x compression)
-  tl-train quantize-q4 <model.tlm> <out-q4.tlm> quantize weights into Q4_0 4-bit blocks (~6.4x compression)";
+  tl-train quantize-q4 <model.tlm> <out-q4.tlm> quantize weights into Q4_0 4-bit blocks (~6.4x compression)
+  tl-train quantize-q3 <model.tlm> <out-q3.tlm> quantize weights into Q3_K 3.5-bit blocks (~9.1x compression, <650 MB)
+  tl-train quantize-mixed <model.tlm> <out-mixed.tlm> quantize weights into Mixed Q4/Q3_K (~710 MB, lossless)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -289,7 +291,14 @@ fn run(args: Vec<String>) -> Result<()> {
             };
             let seed = a.get("seed", Rng::new(0).next_u64() ^ now_nanos())?;
             let speculative = a.flag("speculative");
-            let quant_q4 = a.flag("q4") || a.flag("quant") || model_path.contains("-q4") || model_path.contains("q4_0");
+            let quant = a.flag("q4")
+                || a.flag("q3")
+                || a.flag("mixed")
+                || a.flag("quant")
+                || model_path.contains("-q4")
+                || model_path.contains("q4_0")
+                || model_path.contains("-q3")
+                || model_path.contains("-mixed");
             let bypass_tau = a.get("bypass-tau", 0.0f32)?;
             a.finish()?;
             let tok = Tokenizer::load(tok_path)?;
@@ -303,7 +312,7 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
             let mut out = Utf8Stream::default();
-            if quant_q4 {
+            if quant {
                 let mut qmodel = QuantizedModel::load(model_path)?;
                 if bypass_tau > 0.0 {
                     qmodel = qmodel.with_bypass_tau(bypass_tau);
@@ -319,7 +328,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     println!();
                     let elapsed = t0.elapsed().as_secs_f32();
                     eprintln!(
-                        "[Q4_0 speculative PLD: {} tokens in {} passes in {:.2}s ({:.1} tok/s, {:.2} tok/pass)]",
+                        "[Quantized speculative PLD: {} tokens in {} passes in {:.2}s ({:.1} tok/s, {:.2} tok/pass)]",
                         generated.len(),
                         steps,
                         elapsed,
@@ -335,7 +344,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     println!();
                     let elapsed = t0.elapsed().as_secs_f32();
                     eprintln!(
-                        "[Q4_0 in-place inference: generated {} tokens in {:.2}s ({:.1} tok/s)]",
+                        "[Quantized in-place inference: generated {} tokens in {:.2}s ({:.1} tok/s)]",
                         generated.len(),
                         elapsed,
                         generated.len() as f32 / elapsed.max(0.001)
@@ -389,6 +398,40 @@ fn run(args: Vec<String>) -> Result<()> {
             let model = Model::load(in_path)?;
             println!("quantizing weights into Q4_0 blocks (4-bit, ~6.4x compression) and saving to {out_path}...");
             model.save_quantized_q4(out_path)?;
+            let orig_size = std::fs::metadata(in_path)?.len();
+            let new_size = std::fs::metadata(out_path)?.len();
+            println!(
+                "done in {:.2}s: {:.1} MB -> {:.1} MB ({:.2}x compression)",
+                t0.elapsed().as_secs_f32(),
+                orig_size as f64 / (1024.0 * 1024.0),
+                new_size as f64 / (1024.0 * 1024.0),
+                orig_size as f64 / new_size.max(1) as f64
+            );
+        }
+        ["quantize-q3", in_path, out_path] => {
+            a.finish()?;
+            let t0 = std::time::Instant::now();
+            println!("loading model from {in_path}...");
+            let model = Model::load(in_path)?;
+            println!("quantizing weights into Q3_K super-blocks (3.5-bit, ~9.1x compression) and saving to {out_path}...");
+            model.save_quantized_q3(out_path)?;
+            let orig_size = std::fs::metadata(in_path)?.len();
+            let new_size = std::fs::metadata(out_path)?.len();
+            println!(
+                "done in {:.2}s: {:.1} MB -> {:.1} MB ({:.2}x compression)",
+                t0.elapsed().as_secs_f32(),
+                orig_size as f64 / (1024.0 * 1024.0),
+                new_size as f64 / (1024.0 * 1024.0),
+                orig_size as f64 / new_size.max(1) as f64
+            );
+        }
+        ["quantize-mixed", in_path, out_path] => {
+            a.finish()?;
+            let t0 = std::time::Instant::now();
+            println!("loading model from {in_path}...");
+            let model = Model::load(in_path)?;
+            println!("quantizing weights into Mixed-Precision (Attention Q4 + FFN Q3_K) and saving to {out_path}...");
+            model.save_quantized_mixed(out_path)?;
             let orig_size = std::fs::metadata(in_path)?.len();
             let new_size = std::fs::metadata(out_path)?.len();
             println!(

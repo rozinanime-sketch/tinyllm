@@ -229,18 +229,14 @@ impl QuantizedMatrixQ4 {
                 *out_val = vec_dot_q4(col_blocks, x);
             }
         } else {
-            let per = self.out_features.div_ceil(threads);
             let blocks = &self.blocks;
-            std::thread::scope(|s| {
-                for (t, chunk) in out.chunks_mut(per).enumerate() {
-                    let start_c = t * per;
-                    s.spawn(move || {
-                        for (i, out_val) in chunk.iter_mut().enumerate() {
-                            let c = start_c + i;
-                            let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                            *out_val = vec_dot_q4(col_blocks, x);
-                        }
-                    });
+            let out_ptr = out.as_mut_ptr() as usize;
+            let out_len = self.out_features;
+            crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
+                for c in start..end {
+                    let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                    out_slice[c] = vec_dot_q4(col_blocks, x);
                 }
             });
         }
@@ -834,18 +830,301 @@ impl QuantizedMatrixQ4_K {
                 *out_val = vec_dot_q4_k(col_blocks, x);
             }
         } else {
-            let per = self.out_features.div_ceil(threads);
             let blocks = &self.blocks;
-            std::thread::scope(|s| {
-                for (t, chunk) in out.chunks_mut(per).enumerate() {
-                    let start_c = t * per;
-                    s.spawn(move || {
-                        for (i, out_val) in chunk.iter_mut().enumerate() {
-                            let c = start_c + i;
-                            let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                            *out_val = vec_dot_q4_k(col_blocks, x);
-                        }
-                    });
+            let out_ptr = out.as_mut_ptr() as usize;
+            let out_len = self.out_features;
+            crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
+                for c in start..end {
+                    let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                    out_slice[c] = vec_dot_q4_k(col_blocks, x);
+                }
+            });
+        }
+    }
+}
+
+/// Суперблок из 256 квантованных значений (Q3_K в стиле llama.cpp).
+/// Разбит на 16 подблоков по 16 весов.
+/// Каждый вес квантуется в 3 бита (значения -4..+3):
+/// - 2 младших бита хранятся в `qs: [u8; 64]` (по 4 веса на байт).
+/// - 1 старший бит хранится в `hmask: [u8; 32]` (по 8 весов на байт).
+///
+/// Каждый подблок имеет собственный 6-битный масштаб в `scales: [u8; 12]`.
+/// Суперблок имеет базовый масштаб `d: f32`.
+///
+/// Размер структуры: 4 (d) + 12 (scales) + 32 (hmask) + 64 (qs) = 112 байт.
+/// Сжатие: ~3.5 бита на вес (вместо 32 бит в FP32, сжатие 9.14x!).
+/// Сокращает размер 1.5B модели с 903 МБ до ~640 МБ.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockQ3_K {
+    pub hmask: [u8; 32],
+    pub qs: [u8; 64],
+    pub scales: [u8; 12],
+    pub d: f32,
+}
+
+impl Default for BlockQ3_K {
+    fn default() -> Self {
+        BlockQ3_K {
+            hmask: [0; 32],
+            qs: [0; 64],
+            scales: [0; 12],
+            d: 0.0,
+        }
+    }
+}
+
+impl BlockQ3_K {
+    pub fn set_scales(&mut self, sc: &[u8; 16]) {
+        for g in 0..4 {
+            let p = pack_6bit_4([sc[g * 4], sc[g * 4 + 1], sc[g * 4 + 2], sc[g * 4 + 3]]);
+            self.scales[g * 3..(g + 1) * 3].copy_from_slice(&p);
+        }
+    }
+
+    pub fn get_scales(&self) -> [u8; 16] {
+        let mut sc = [0u8; 16];
+        for g in 0..4 {
+            let u = unpack_6bit_4([self.scales[g * 3], self.scales[g * 3 + 1], self.scales[g * 3 + 2]]);
+            sc[g * 4..(g + 1) * 4].copy_from_slice(&u);
+        }
+        sc
+    }
+}
+
+/// Квантует срез `f32` в суперблоки `BlockQ3_K`.
+pub fn quantize_q3_k(src: &[f32], dst: &mut [BlockQ3_K]) {
+    assert!(src.len().is_multiple_of(QK_K), "src len must be multiple of 256");
+    assert_eq!(src.len() / QK_K, dst.len(), "dst len mismatch");
+
+    for (chunk, block) in src.as_chunks::<QK_K>().0.iter().zip(dst.iter_mut()) {
+        let mut sub_scales = [0.0f32; 16];
+        for s in 0..16 {
+            let sub = &chunk[s * 16..(s + 1) * 16];
+            let mut amax = 0.0f32;
+            for &v in sub {
+                let av = v.abs();
+                if av > amax { amax = av; }
+            }
+            sub_scales[s] = amax / 4.0;
+        }
+
+        let mut max_sc = 0.0f32;
+        for &s in &sub_scales {
+            if s > max_sc { max_sc = s; }
+        }
+
+        let d = max_sc / 63.0;
+        let inv_d = if d > 0.0 { 63.0 / max_sc } else { 0.0 };
+
+        let mut sc_quant = [0u8; 16];
+        for (s, &sub_sc) in sub_scales.iter().enumerate() {
+            sc_quant[s] = (sub_sc * inv_d).round().clamp(0.0, 63.0) as u8;
+        }
+
+        block.d = d;
+        block.set_scales(&sc_quant);
+        block.hmask.fill(0);
+        block.qs.fill(0);
+
+        for s in 0..16 {
+            let eff_scale = d * (sc_quant[s] as f32);
+            let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
+
+            for i in 0..16 {
+                let w = s * 16 + i;
+                let val = chunk[w];
+                let q = if eff_scale > 0.0 {
+                    (val * inv_scale + 4.0).round().clamp(0.0, 7.0) as u8
+                } else {
+                    4
+                };
+                let low_2 = q & 0x03;
+                let high_1 = (q >> 2) & 0x01;
+
+                block.qs[w / 4] |= low_2 << ((w % 4) * 2);
+                block.hmask[w / 8] |= high_1 << (w % 8);
+            }
+        }
+    }
+}
+
+/// Восстанавливает `f32` значения из суперблоков `BlockQ3_K`.
+pub fn dequantize_q3_k(src: &[BlockQ3_K], dst: &mut [f32]) {
+    assert_eq!(src.len() * QK_K, dst.len(), "dst len mismatch");
+
+    for (block, chunk) in src.iter().zip(dst.as_chunks_mut::<QK_K>().0.iter_mut()) {
+        let sc = block.get_scales();
+        for s in 0..16 {
+            let eff_scale = block.d * (sc[s] as f32);
+            for i in 0..16 {
+                let w = s * 16 + i;
+                let low_2 = (block.qs[w / 4] >> ((w % 4) * 2)) & 0x03;
+                let high_1 = (block.hmask[w / 8] >> (w % 8)) & 0x01;
+                let q = (low_2 | (high_1 << 2)) as f32;
+                chunk[w] = eff_scale * (q - 4.0);
+            }
+        }
+    }
+}
+
+/// Скалярное произведение вектора на непрерывный срез квантованных блоков Q3_K.
+#[inline]
+pub fn vec_dot_q3_k(blocks: &[BlockQ3_K], x: &[f32]) -> f32 {
+    debug_assert_eq!(blocks.len() * QK_K, x.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q3_k_avx2(blocks, x) };
+        }
+    }
+    vec_dot_q3_k_scalar(blocks, x)
+}
+
+pub fn vec_dot_q3_k_scalar(blocks: &[BlockQ3_K], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (b, x_chunk) in blocks.iter().zip(x.as_chunks::<QK_K>().0.iter()) {
+        let sc = b.get_scales();
+        for s in 0..16 {
+            let eff_scale = b.d * (sc[s] as f32);
+            let mut dot = 0.0f32;
+            for i in 0..16 {
+                let w = s * 16 + i;
+                let low_2 = (b.qs[w / 4] >> ((w % 4) * 2)) & 0x03;
+                let high_1 = (b.hmask[w / 8] >> (w % 8)) & 0x01;
+                let q = (low_2 | (high_1 << 2)) as f32;
+                dot += (q - 4.0) * x_chunk[w];
+            }
+            sum += eff_scale * dot;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q3_k_avx2(blocks: &[BlockQ3_K], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    unsafe fn hsum_ps256(v: __m256) -> f32 {
+        let vlow = _mm256_castps256_ps128(v);
+        let vhigh = _mm256_extractf128_ps(v, 1);
+        let v128 = _mm_add_ps(vlow, vhigh);
+        let v64 = _mm_add_ps(v128, _mm_movehl_ps(v128, v128));
+        let v32 = _mm_add_ss(v64, _mm_shuffle_ps(v64, v64, 0x55));
+        _mm_cvtss_f32(v32)
+    }
+
+    let mut total_sum = 0.0f32;
+    let mut x_ptr = x.as_ptr();
+    let four = _mm256_set1_ps(4.0);
+
+    for b in blocks {
+        let sc = b.get_scales();
+        for s in 0..16 {
+            let eff_scale = b.d * (sc[s] as f32);
+
+            let mut q_arr = [0.0f32; 16];
+            for i in 0..16 {
+                let w = s * 16 + i;
+                let low_2 = (b.qs[w / 4] >> ((w % 4) * 2)) & 0x03;
+                let high_1 = (b.hmask[w / 8] >> (w % 8)) & 0x01;
+                q_arr[i] = (low_2 | (high_1 << 2)) as f32;
+            }
+
+            let q0 = _mm256_sub_ps(_mm256_loadu_ps(q_arr.as_ptr()), four);
+            let q1 = _mm256_sub_ps(_mm256_loadu_ps(q_arr.as_ptr().add(8)), four);
+
+            let x0 = _mm256_loadu_ps(x_ptr);
+            let x1 = _mm256_loadu_ps(x_ptr.add(8));
+
+            let dot0 = _mm256_mul_ps(q0, x0);
+            let dot1 = _mm256_fmadd_ps(q1, x1, dot0);
+
+            total_sum += eff_scale * hsum_ps256(dot1);
+            x_ptr = x_ptr.add(16);
+        }
+    }
+
+    total_sum
+}
+
+/// Квантованная матрица весов в формате Q3_K (256-весовые суперблоки, 3.5 бита/вес).
+#[allow(non_camel_case_types)]
+#[derive(Clone, Debug)]
+pub struct QuantizedMatrixQ3_K {
+    pub in_features: usize,
+    pub out_features: usize,
+    pub blocks: Vec<BlockQ3_K>,
+}
+
+impl QuantizedMatrixQ3_K {
+    pub fn from_f32(in_features: usize, out_features: usize, weights: &[f32]) -> Self {
+        assert_eq!(in_features * out_features, weights.len());
+        assert!(in_features.is_multiple_of(QK_K), "in_features must be multiple of 256");
+
+        let blocks_per_col = in_features / QK_K;
+        let mut blocks = vec![BlockQ3_K::default(); out_features * blocks_per_col];
+
+        let mut col_buf = vec![0.0f32; in_features];
+        for c in 0..out_features {
+            for r in 0..in_features {
+                col_buf[r] = weights[r * out_features + c];
+            }
+            let dst = &mut blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+            quantize_q3_k(&col_buf, dst);
+        }
+
+        QuantizedMatrixQ3_K {
+            in_features,
+            out_features,
+            blocks,
+        }
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.in_features * self.out_features];
+        let blocks_per_col = self.in_features / QK_K;
+        let mut col_buf = vec![0.0f32; self.in_features];
+
+        for c in 0..self.out_features {
+            let src = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+            dequantize_q3_k(src, &mut col_buf);
+            for r in 0..self.in_features {
+                out[r * self.out_features + c] = col_buf[r];
+            }
+        }
+        out
+    }
+
+    pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        assert_eq!(self.in_features, x.len());
+        assert_eq!(self.out_features, out.len());
+
+        let blocks_per_col = self.in_features / QK_K;
+        let work = self.in_features * self.out_features;
+        let threads = crate::gemm::num_threads()
+            .min(self.out_features)
+            .min((work / 65536).max(1));
+
+        if threads <= 1 {
+            for (c, out_val) in out.iter_mut().enumerate() {
+                let col_blocks = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                *out_val = vec_dot_q3_k(col_blocks, x);
+            }
+        } else {
+            let blocks = &self.blocks;
+            let out_ptr = out.as_mut_ptr() as usize;
+            let out_len = self.out_features;
+            crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
+                for c in start..end {
+                    let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                    out_slice[c] = vec_dot_q3_k(col_blocks, x);
                 }
             });
         }
@@ -1118,18 +1397,14 @@ impl QuantizedMatrixQ6_K {
                 *out_val = vec_dot_q6_k(col_blocks, x);
             }
         } else {
-            let per = self.out_features.div_ceil(threads);
             let blocks = &self.blocks;
-            std::thread::scope(|s| {
-                for (t, chunk) in out.chunks_mut(per).enumerate() {
-                    let start_c = t * per;
-                    s.spawn(move || {
-                        for (i, out_val) in chunk.iter_mut().enumerate() {
-                            let c = start_c + i;
-                            let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                            *out_val = vec_dot_q6_k(col_blocks, x);
-                        }
-                    });
+            let out_ptr = out.as_mut_ptr() as usize;
+            let out_len = self.out_features;
+            crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
+                for c in start..end {
+                    let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                    out_slice[c] = vec_dot_q6_k(col_blocks, x);
                 }
             });
         }
@@ -1413,6 +1688,82 @@ mod tests {
             let rel = diff / (expected[c].abs() + 1e-5);
             assert!(
                 diff < 0.2 || rel < 0.1,
+                "out[{c}] expected {}, got {}, diff {diff}",
+                expected[c],
+                got[c]
+            );
+        }
+    }
+
+    #[test]
+    fn quantize_and_dequantize_roundtrip_q3_k() {
+        let src: Vec<f32> = (0..256)
+            .map(|i| ((i as f32 % 37.0) - 18.0) * 0.1)
+            .collect();
+
+        let mut blocks = vec![BlockQ3_K::default(); 1];
+        quantize_q3_k(&src, &mut blocks);
+
+        let mut reconstructed = vec![0.0f32; 256];
+        dequantize_q3_k(&blocks, &mut reconstructed);
+
+        let mut max_err = 0.0f32;
+        for i in 0..256 {
+            let err = (src[i] - reconstructed[i]).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(max_err < 0.6, "Q3_K roundtrip max error too large: {max_err}");
+    }
+
+    #[test]
+    fn vec_dot_q3_k_scalar_matches_fast() {
+        let w: Vec<f32> = (0..256).map(|i| ((i as f32 % 23.0) - 11.0) * 0.15).collect();
+        let x: Vec<f32> = (0..256).map(|i| ((i as f32 % 19.0) - 9.0) * 0.1).collect();
+
+        let mut blocks = vec![BlockQ3_K::default(); 1];
+        quantize_q3_k(&w, &mut blocks);
+
+        let scalar = vec_dot_q3_k_scalar(&blocks, &x);
+        let fast = vec_dot_q3_k(&blocks, &x);
+
+        assert!(
+            (scalar - fast).abs() < 1e-3,
+            "scalar {scalar} vs fast {fast}, diff {}",
+            (scalar - fast).abs()
+        );
+    }
+
+    #[test]
+    fn quantized_matrix_matvec_matches_f32_q3_k() {
+        let in_dim = 256;
+        let out_dim = 32;
+
+        let weights: Vec<f32> = (0..in_dim * out_dim)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+
+        let qmat = QuantizedMatrixQ3_K::from_f32(in_dim, out_dim, &weights);
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+
+        let mut expected = vec![0.0f32; out_dim];
+        for c in 0..out_dim {
+            let mut sum = 0.0f32;
+            for r in 0..in_dim {
+                sum += x[r] * weights[r * out_dim + c];
+            }
+            expected[c] = sum;
+        }
+
+        let mut got = vec![0.0f32; out_dim];
+        qmat.matvec(&x, &mut got);
+
+        for c in 0..out_dim {
+            let diff = (expected[c] - got[c]).abs();
+            let rel = diff / (expected[c].abs() + 1e-5);
+            assert!(
+                diff < 0.5 || rel < 0.2,
                 "out[{c}] expected {}, got {}, diff {diff}",
                 expected[c],
                 got[c]

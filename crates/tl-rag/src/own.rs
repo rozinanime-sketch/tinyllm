@@ -43,7 +43,13 @@ impl OwnModel {
 
     /// Загружает модель и автоматически подбирает совместимый токенизатор по размеру словаря.
     pub fn load_auto(model_path: &str) -> Result<OwnModel> {
-        let (backend, vocab_size) = if model_path.contains("-q4") || model_path.contains("q4_0") {
+        let is_quant = model_path.contains("-q4")
+            || model_path.contains("q4_0")
+            || model_path.contains("-q3")
+            || model_path.contains("q3_k")
+            || model_path.contains("-mixed")
+            || model_path.contains("quant");
+        let (backend, vocab_size) = if is_quant {
             let qm = QuantizedModel::load(model_path).map_err(|e| format!("{model_path}: {e}"))?;
             let v = qm.cfg.vocab_size;
             (ModelBackend::Quant(qm), v)

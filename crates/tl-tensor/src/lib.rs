@@ -13,6 +13,7 @@ pub mod gpu;
 mod ops;
 pub use ops::IGNORE;
 mod par;
+pub mod pool;
 mod profile;
 pub mod quant;
 mod rng;
@@ -20,11 +21,13 @@ mod shape;
 mod tensor;
 
 pub use gemm::{gemm, num_threads};
+pub use pool::ThreadPool;
 pub use profile::profile_report;
 pub use quant::{
-    dequantize_q4, dequantize_q4_k, dequantize_q6_k, dequantize_q8, quantize_q4, quantize_q4_k, quantize_q6_k,
-    quantize_q8, vec_dot_q4, vec_dot_q4_k, vec_dot_q6_k, vec_dot_q8, BlockQ4, BlockQ4_K, BlockQ6_K, BlockQ8,
-    QuantizedMatrixQ4, QuantizedMatrixQ4_K, QuantizedMatrixQ6_K, QuantizedMatrixQ8, Q4_BLOCK_SIZE, Q8_BLOCK_SIZE, QK_K,
+    dequantize_q3_k, dequantize_q4, dequantize_q4_k, dequantize_q6_k, dequantize_q8, quantize_q3_k, quantize_q4,
+    quantize_q4_k, quantize_q6_k, quantize_q8, vec_dot_q3_k, vec_dot_q4, vec_dot_q4_k, vec_dot_q6_k, vec_dot_q8,
+    BlockQ3_K, BlockQ4, BlockQ4_K, BlockQ6_K, BlockQ8, QuantizedMatrixQ3_K, QuantizedMatrixQ4, QuantizedMatrixQ4_K,
+    QuantizedMatrixQ6_K, QuantizedMatrixQ8, Q4_BLOCK_SIZE, Q8_BLOCK_SIZE, QK_K,
 };
 pub use rng::Rng;
 pub use shape::{broadcast_shape, numel};

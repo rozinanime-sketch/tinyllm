@@ -10,10 +10,78 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use tl_nn::Rope;
-use tl_tensor::QuantizedMatrixQ4;
+use tl_tensor::{QuantizedMatrixQ3_K, QuantizedMatrixQ4, QuantizedMatrixQ4_K, QuantizedMatrixQ6_K};
 
-use crate::checkpoint::{read_header, read_string, read_u32, CheckpointError, VERSION_Q4};
+use crate::checkpoint::{
+    read_header, read_string, read_u32, CheckpointError, VERSION_MIXED, VERSION_Q3, VERSION_Q4,
+};
 use crate::{Config, KvCache, Model};
+
+/// Универсальная квантованная матрица любого формата (Q4_0, Q4_K, Q3_K, Q6_K).
+#[allow(non_camel_case_types)]
+#[derive(Clone, Debug)]
+pub enum AnyQuantizedMatrix {
+    Q4(QuantizedMatrixQ4),
+    Q4_K(QuantizedMatrixQ4_K),
+    Q3_K(QuantizedMatrixQ3_K),
+    Q6_K(QuantizedMatrixQ6_K),
+}
+
+impl AnyQuantizedMatrix {
+    #[inline]
+    pub fn in_features(&self) -> usize {
+        match self {
+            Self::Q4(m) => m.in_features,
+            Self::Q4_K(m) => m.in_features,
+            Self::Q3_K(m) => m.in_features,
+            Self::Q6_K(m) => m.in_features,
+        }
+    }
+
+    #[inline]
+    pub fn out_features(&self) -> usize {
+        match self {
+            Self::Q4(m) => m.out_features,
+            Self::Q4_K(m) => m.out_features,
+            Self::Q3_K(m) => m.out_features,
+            Self::Q6_K(m) => m.out_features,
+        }
+    }
+
+    #[inline]
+    pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Q4(m) => m.matvec(x, out),
+            Self::Q4_K(m) => m.matvec(x, out),
+            Self::Q3_K(m) => m.matvec(x, out),
+            Self::Q6_K(m) => m.matvec(x, out),
+        }
+    }
+}
+
+impl From<QuantizedMatrixQ4> for AnyQuantizedMatrix {
+    fn from(m: QuantizedMatrixQ4) -> Self {
+        Self::Q4(m)
+    }
+}
+
+impl From<QuantizedMatrixQ4_K> for AnyQuantizedMatrix {
+    fn from(m: QuantizedMatrixQ4_K) -> Self {
+        Self::Q4_K(m)
+    }
+}
+
+impl From<QuantizedMatrixQ3_K> for AnyQuantizedMatrix {
+    fn from(m: QuantizedMatrixQ3_K) -> Self {
+        Self::Q3_K(m)
+    }
+}
+
+impl From<QuantizedMatrixQ6_K> for AnyQuantizedMatrix {
+    fn from(m: QuantizedMatrixQ6_K) -> Self {
+        Self::Q6_K(m)
+    }
+}
 
 /// Низкоранговый адаптер LoRA для динамического расширения навыков модели.
 /// Delta_W = (alpha / r) * (A * B), где A in [in_dim, r], B in [r, out_dim].
@@ -64,18 +132,20 @@ impl LoraAdapter {
     }
 }
 
-/// Линейный слой с квантованными 4-битными весами Q4_0, опциональным FP32 смещением и LoRA.
+/// Линейный слой с квантованными весами (Q4_0, Q3_K и т. д.), опциональным FP32 смещением и LoRA.
 #[derive(Clone, Debug)]
-pub struct QuantizedLinearQ4 {
-    pub weight: QuantizedMatrixQ4,
+pub struct QuantizedLinear {
+    pub weight: AnyQuantizedMatrix,
     pub bias: Option<Vec<f32>>,
     pub lora: Option<LoraAdapter>,
 }
 
-impl QuantizedLinearQ4 {
-    pub fn new(weight: QuantizedMatrixQ4, bias: Option<Vec<f32>>) -> Self {
+pub type QuantizedLinearQ4 = QuantizedLinear;
+
+impl QuantizedLinear {
+    pub fn new(weight: impl Into<AnyQuantizedMatrix>, bias: Option<Vec<f32>>) -> Self {
         Self {
-            weight,
+            weight: weight.into(),
             bias,
             lora: None,
         }
@@ -96,32 +166,32 @@ impl QuantizedLinearQ4 {
             }
         }
         if let Some(lora) = &self.lora {
-            lora.apply(self.weight.in_features, self.weight.out_features, x, out);
+            lora.apply(self.weight.in_features(), self.weight.out_features(), x, out);
         }
     }
 }
 
-/// Слой трансформера с 4-битными квантованными весами.
+/// Слой трансформера с квантованными весами.
 pub struct QuantizedBlockQ4 {
     pub attn_norm: Vec<f32>,
-    pub wq: QuantizedLinearQ4,
-    pub wk: QuantizedLinearQ4,
-    pub wv: QuantizedLinearQ4,
-    pub wo: QuantizedLinearQ4,
+    pub wq: QuantizedLinear,
+    pub wk: QuantizedLinear,
+    pub wv: QuantizedLinear,
+    pub wo: QuantizedLinear,
     pub ffn_norm: Vec<f32>,
-    pub w_gate: QuantizedLinearQ4,
-    pub w_up: QuantizedLinearQ4,
-    pub w_down: QuantizedLinearQ4,
+    pub w_gate: QuantizedLinear,
+    pub w_up: QuantizedLinear,
+    pub w_down: QuantizedLinear,
 }
 
-/// Полноразмерная модель для инференса прямо из 4-битных квантованных весов (Q4_0).
+/// Полноразмерная модель для инференса прямо из квантованных весов (Q4_0, Q3_K, Mixed).
 pub struct QuantizedModel {
     pub cfg: Config,
     /// Таблица эмбеддингов токенов: [vocab_size, d_model].
     pub tok_emb: Vec<f32>,
     pub blocks: Vec<QuantizedBlockQ4>,
     pub norm: Vec<f32>,
-    pub lm_head: QuantizedMatrixQ4,
+    pub lm_head: AnyQuantizedMatrix,
     pub rope: Rope,
     /// Порог энергии/жизнеспособности слоя (tau). Если вклад внимания в остаточный поток
     /// меньше tau, тяжелый блок FFN пропускается транзитом: x = x (динамический байпас).
@@ -167,14 +237,14 @@ impl QuantizedModel {
 
                 QuantizedBlockQ4 {
                     attn_norm,
-                    wq: QuantizedLinearQ4::new(wq_mat, wq_bias),
-                    wk: QuantizedLinearQ4::new(wk_mat, wk_bias),
-                    wv: QuantizedLinearQ4::new(wv_mat, wv_bias),
-                    wo: QuantizedLinearQ4::new(wo_mat, wo_bias),
+                    wq: QuantizedLinear::new(wq_mat, wq_bias),
+                    wk: QuantizedLinear::new(wk_mat, wk_bias),
+                    wv: QuantizedLinear::new(wv_mat, wv_bias),
+                    wo: QuantizedLinear::new(wo_mat, wo_bias),
                     ffn_norm,
-                    w_gate: QuantizedLinearQ4::new(w_gate_mat, None),
-                    w_up: QuantizedLinearQ4::new(w_up_mat, None),
-                    w_down: QuantizedLinearQ4::new(w_down_mat, None),
+                    w_gate: QuantizedLinear::new(w_gate_mat, None),
+                    w_up: QuantizedLinear::new(w_up_mat, None),
+                    w_down: QuantizedLinear::new(w_down_mat, None),
                 }
             })
             .collect();
@@ -188,7 +258,7 @@ impl QuantizedModel {
                 tok_emb_t[j * cfg.vocab_size + v] = tok_emb[v * d + j];
             }
         }
-        let lm_head = QuantizedMatrixQ4::from_f32(d, cfg.vocab_size, &tok_emb_t);
+        let lm_head = AnyQuantizedMatrix::Q4(QuantizedMatrixQ4::from_f32(d, cfg.vocab_size, &tok_emb_t));
         let mut rope = Rope::new(dh, cfg.rope_base);
         rope.scaling = cfg.rope_scaling;
 
@@ -204,22 +274,22 @@ impl QuantizedModel {
     }
 
     /// Загружает квантованную модель из файла `.tlm`.
-    /// Если файл сохранен в формате Q4_0, читает 4-битные блоки напрямую с диска
-    /// без распаковки в FP32 (требует всего ~900 МБ RAM вместо 6+ ГБ).
+    /// Поддерживает Q4_0, Q3_K и Mixed-Precision, читая блоки напрямую с диска
+    /// без распаковки в FP32 (требует всего ~640–720 МБ RAM).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CheckpointError> {
         let mut r = BufReader::new(File::open(&path)?);
         let (cfg, version) = read_header(&mut r)?;
-        if version == VERSION_Q4 {
-            Self::load_q4_stream(&mut r, cfg)
+        if version == VERSION_Q4 || version == VERSION_Q3 || version == VERSION_MIXED {
+            Self::load_stream(&mut r, cfg)
         } else {
             let model = Model::load(&path)?;
             Ok(Self::from_model(&model))
         }
     }
 
-    fn load_q4_stream(r: &mut impl Read, cfg: Config) -> Result<Self, CheckpointError> {
+    fn load_stream(r: &mut impl Read, cfg: Config) -> Result<Self, CheckpointError> {
         let n = read_u32(r)? as usize;
-        let mut tensors_q4: HashMap<String, (Vec<usize>, QuantizedMatrixQ4)> = HashMap::new();
+        let mut tensors_q: HashMap<String, (Vec<usize>, AnyQuantizedMatrix)> = HashMap::new();
         let mut tensors_f32: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
 
         for _ in 0..n {
@@ -233,6 +303,9 @@ impl QuantizedModel {
                 shape.push(d);
             }
             let dtype = read_u32(r)?;
+            let in_dim = shape.first().copied().unwrap_or(0);
+            let out_dim = shape.get(1).copied().unwrap_or(numel / in_dim.max(1));
+
             if dtype == 2 {
                 // Q4_0: блоки по 32 числа (20 байт: 4 байта f32 scale + 16 байт qs)
                 let num_blocks = numel / tl_tensor::Q4_BLOCK_SIZE;
@@ -242,9 +315,23 @@ impl QuantizedModel {
                     std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
                 };
                 r.read_exact(byte_slice)?;
-                let in_dim = shape.first().copied().unwrap_or(0);
-                let out_dim = shape.get(1).copied().unwrap_or(numel / in_dim.max(1));
-                tensors_q4.insert(name, (shape, QuantizedMatrixQ4 { in_features: in_dim, out_features: out_dim, blocks }));
+                tensors_q.insert(
+                    name,
+                    (shape, AnyQuantizedMatrix::Q4(QuantizedMatrixQ4 { in_features: in_dim, out_features: out_dim, blocks })),
+                );
+            } else if dtype == 4 {
+                // Q3_K: блоки по 256 чисел (112 байт, 3.5 бита на вес)
+                let num_blocks = numel / tl_tensor::QK_K;
+                let mut blocks = vec![tl_tensor::BlockQ3_K::default(); num_blocks];
+                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ3_K>();
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
+                };
+                r.read_exact(byte_slice)?;
+                tensors_q.insert(
+                    name,
+                    (shape, AnyQuantizedMatrix::Q3_K(QuantizedMatrixQ3_K { in_features: in_dim, out_features: out_dim, blocks })),
+                );
             } else if dtype == 0 {
                 // FP32: несжатые векторы (веса эмбеддингов, гамма норм)
                 let mut data = vec![0.0f32; numel];
@@ -259,10 +346,15 @@ impl QuantizedModel {
             }
         }
 
-        let tok_emb = if let Some((_, qmat)) = tensors_q4.remove("tok_emb") {
-            let numel = qmat.in_features * qmat.out_features;
+        let tok_emb = if let Some((_, qmat)) = tensors_q.remove("tok_emb") {
+            let numel = qmat.in_features() * qmat.out_features();
             let mut floats = vec![0.0f32; numel];
-            tl_tensor::dequantize_q4(&qmat.blocks, &mut floats);
+            match qmat {
+                AnyQuantizedMatrix::Q4(m) => tl_tensor::dequantize_q4(&m.blocks, &mut floats),
+                AnyQuantizedMatrix::Q3_K(m) => tl_tensor::dequantize_q3_k(&m.blocks, &mut floats),
+                AnyQuantizedMatrix::Q4_K(m) => tl_tensor::dequantize_q4_k(&m.blocks, &mut floats),
+                AnyQuantizedMatrix::Q6_K(m) => tl_tensor::dequantize_q6_k(&m.blocks, &mut floats),
+            }
             floats
         } else if let Some((_, data)) = tensors_f32.remove("tok_emb") {
             data
@@ -282,32 +374,32 @@ impl QuantizedModel {
                 .map(|(_, d)| d)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn_norm.gamma")))?;
 
-            let wq_mat = tensors_q4
+            let wq_mat = tensors_q
                 .remove(&format!("{prefix}.attn.wq"))
                 .map(|(_, m)| m)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wq")))?;
-            let wk_mat = tensors_q4
+            let wk_mat = tensors_q
                 .remove(&format!("{prefix}.attn.wk"))
                 .map(|(_, m)| m)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wk")))?;
-            let wv_mat = tensors_q4
+            let wv_mat = tensors_q
                 .remove(&format!("{prefix}.attn.wv"))
                 .map(|(_, m)| m)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wv")))?;
-            let wo_mat = tensors_q4
+            let wo_mat = tensors_q
                 .remove(&format!("{prefix}.attn.wo"))
                 .map(|(_, m)| m)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wo")))?;
 
-            let w_gate_mat = tensors_q4
+            let w_gate_mat = tensors_q
                 .remove(&format!("{prefix}.ffn.w1"))
                 .map(|(_, m)| m)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn.w1")))?;
-            let w_up_mat = tensors_q4
+            let w_up_mat = tensors_q
                 .remove(&format!("{prefix}.ffn.w3"))
                 .map(|(_, m)| m)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn.w3")))?;
-            let w_down_mat = tensors_q4
+            let w_down_mat = tensors_q
                 .remove(&format!("{prefix}.ffn.w2"))
                 .map(|(_, m)| m)
                 .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn.w2")))?;
@@ -318,14 +410,14 @@ impl QuantizedModel {
 
             blocks.push(QuantizedBlockQ4 {
                 attn_norm,
-                wq: QuantizedLinearQ4::new(wq_mat, wq_bias),
-                wk: QuantizedLinearQ4::new(wk_mat, wk_bias),
-                wv: QuantizedLinearQ4::new(wv_mat, wv_bias),
-                wo: QuantizedLinearQ4::new(wo_mat, None),
+                wq: QuantizedLinear::new(wq_mat, wq_bias),
+                wk: QuantizedLinear::new(wk_mat, wk_bias),
+                wv: QuantizedLinear::new(wv_mat, wv_bias),
+                wo: QuantizedLinear::new(wo_mat, None),
                 ffn_norm,
-                w_gate: QuantizedLinearQ4::new(w_gate_mat, None),
-                w_up: QuantizedLinearQ4::new(w_up_mat, None),
-                w_down: QuantizedLinearQ4::new(w_down_mat, None),
+                w_gate: QuantizedLinear::new(w_gate_mat, None),
+                w_up: QuantizedLinear::new(w_up_mat, None),
+                w_down: QuantizedLinear::new(w_down_mat, None),
             });
         }
 
@@ -334,13 +426,21 @@ impl QuantizedModel {
             .map(|(_, d)| d)
             .ok_or_else(|| CheckpointError::Format("missing norm.gamma in checkpoint".into()))?;
 
-        let mut tok_emb_t = vec![0.0f32; cfg.d_model * cfg.vocab_size];
-        for v in 0..cfg.vocab_size {
-            for j in 0..cfg.d_model {
-                tok_emb_t[j * cfg.vocab_size + v] = tok_emb[v * cfg.d_model + j];
+        let lm_head = if let Some((_, m)) = tensors_q.remove("lm_head") {
+            m
+        } else if let Some((shape, data)) = tensors_f32.remove("lm_head") {
+            let in_dim = shape.first().copied().unwrap_or(cfg.d_model);
+            let out_dim = shape.get(1).copied().unwrap_or(cfg.vocab_size);
+            AnyQuantizedMatrix::Q4(QuantizedMatrixQ4::from_f32(in_dim, out_dim, &data))
+        } else {
+            let mut tok_emb_t = vec![0.0f32; cfg.d_model * cfg.vocab_size];
+            for v in 0..cfg.vocab_size {
+                for j in 0..cfg.d_model {
+                    tok_emb_t[j * cfg.vocab_size + v] = tok_emb[v * cfg.d_model + j];
+                }
             }
-        }
-        let lm_head = QuantizedMatrixQ4::from_f32(cfg.d_model, cfg.vocab_size, &tok_emb_t);
+            AnyQuantizedMatrix::Q4(QuantizedMatrixQ4::from_f32(cfg.d_model, cfg.vocab_size, &tok_emb_t))
+        };
 
         let mut rope = Rope::new(cfg.head_dim(), cfg.rope_base);
         rope.scaling = cfg.rope_scaling.clone();

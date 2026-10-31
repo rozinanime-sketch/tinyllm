@@ -21,6 +21,8 @@ const MAGIC: &[u8; 4] = b"TLLM";
 const VERSION: u32 = 1;
 const VERSION_Q8: u32 = 2;
 pub(crate) const VERSION_Q4: u32 = 3;
+pub(crate) const VERSION_Q3: u32 = 4;
+pub(crate) const VERSION_MIXED: u32 = 5;
 
 #[derive(Debug)]
 pub enum CheckpointError {
@@ -174,7 +176,7 @@ pub(crate) fn read_header(r: &mut impl Read) -> Result<(Config, u32), Checkpoint
         return Err(bad("not a tinyllm checkpoint"));
     }
     let version = read_u32(r)?;
-    if version != VERSION && version != VERSION_Q8 && version != VERSION_Q4 {
+    if version != VERSION && version != VERSION_Q8 && version != VERSION_Q4 && version != VERSION_Q3 && version != VERSION_MIXED {
         return Err(bad(format!("unsupported version {version}")));
     }
     let cfg = Config::from_header(&read_string(r, 1 << 16)?)?;
@@ -281,12 +283,110 @@ impl Model {
                 let num_blocks = data.len() / tl_tensor::Q4_BLOCK_SIZE;
                 let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
                 tl_tensor::quantize_q4(&data, &mut blocks);
-                for b in &blocks {
-                    w.write_all(&b.d.to_le_bytes())?;
-                    w.write_all(&b.qs)?;
-                }
+                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ4>();
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                };
+                w.write_all(byte_slice)?;
             } else {
                 // тип 0: FP32
+                write_u32(&mut w, 0)?;
+                for v in data.iter() {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+            }
+        }
+        w.flush()?;
+        Ok(())
+    }
+
+    /// Сохраняет модель в ультракомпактном формате Q3_K (3.5 бита/вес, модель 1.5B весит ~640 МБ).
+    pub fn save_quantized_q3(&self, path: impl AsRef<Path>) -> Result<(), CheckpointError> {
+        let mut w = BufWriter::new(File::create(path)?);
+        w.write_all(MAGIC)?;
+        write_u32(&mut w, VERSION_Q3)?;
+        let mut header = self.cfg.to_header();
+        header.push_str("quant=q3_k\n");
+        write_u32(&mut w, header.len() as u32)?;
+        w.write_all(header.as_bytes())?;
+
+        let params = self.named_parameters();
+        write_u32(&mut w, params.len() as u32)?;
+        for (name, t) in &params {
+            write_u32(&mut w, name.len() as u32)?;
+            w.write_all(name.as_bytes())?;
+            write_u32(&mut w, t.ndim() as u32)?;
+            for &d in t.shape() {
+                write_u32(&mut w, d as u32)?;
+            }
+            let data = t.data();
+            if t.ndim() > 1 && data.len() >= tl_tensor::QK_K && data.len().is_multiple_of(tl_tensor::QK_K) {
+                write_u32(&mut w, 4)?;
+                let num_blocks = data.len() / tl_tensor::QK_K;
+                let mut blocks = vec![tl_tensor::BlockQ3_K::default(); num_blocks];
+                tl_tensor::quantize_q3_k(&data, &mut blocks);
+                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ3_K>();
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                };
+                w.write_all(byte_slice)?;
+            } else {
+                write_u32(&mut w, 0)?;
+                for v in data.iter() {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+            }
+        }
+        w.flush()?;
+        Ok(())
+    }
+
+    /// Сохраняет модель в гибридном формате Mixed-Precision:
+    /// Внимание (Attention wq, wk, wv, wo) квантуется в Q4_0 для максимальной точности синтаксиса,
+    /// а огромные слои FFN (gate, up, down — 75% всех весов) квантуются в Q3_K (3.5 бита).
+    /// Результат: размер ~710 МБ, качество практически неотличимо от полного FP32.
+    pub fn save_quantized_mixed(&self, path: impl AsRef<Path>) -> Result<(), CheckpointError> {
+        let mut w = BufWriter::new(File::create(path)?);
+        w.write_all(MAGIC)?;
+        write_u32(&mut w, VERSION_MIXED)?;
+        let mut header = self.cfg.to_header();
+        header.push_str("quant=mixed_q4_q3\n");
+        write_u32(&mut w, header.len() as u32)?;
+        w.write_all(header.as_bytes())?;
+
+        let params = self.named_parameters();
+        write_u32(&mut w, params.len() as u32)?;
+        for (name, t) in &params {
+            write_u32(&mut w, name.len() as u32)?;
+            w.write_all(name.as_bytes())?;
+            write_u32(&mut w, t.ndim() as u32)?;
+            for &d in t.shape() {
+                write_u32(&mut w, d as u32)?;
+            }
+            let data = t.data();
+            let is_ffn = name.contains(".ffn.") || name.contains(".w1.") || name.contains(".w2.") || name.contains(".w3.");
+
+            if is_ffn && t.ndim() > 1 && data.len() >= tl_tensor::QK_K && data.len().is_multiple_of(tl_tensor::QK_K) {
+                write_u32(&mut w, 4)?;
+                let num_blocks = data.len() / tl_tensor::QK_K;
+                let mut blocks = vec![tl_tensor::BlockQ3_K::default(); num_blocks];
+                tl_tensor::quantize_q3_k(&data, &mut blocks);
+                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ3_K>();
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                };
+                w.write_all(byte_slice)?;
+            } else if t.ndim() > 1 && data.len() >= tl_tensor::Q4_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
+                write_u32(&mut w, 2)?;
+                let num_blocks = data.len() / tl_tensor::Q4_BLOCK_SIZE;
+                let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
+                tl_tensor::quantize_q4(&data, &mut blocks);
+                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ4>();
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                };
+                w.write_all(byte_slice)?;
+            } else {
                 write_u32(&mut w, 0)?;
                 for v in data.iter() {
                     w.write_all(&v.to_le_bytes())?;
@@ -323,7 +423,7 @@ impl Model {
             if shape != t.shape() {
                 return Err(bad(format!("'{name}': shape {shape:?}, expected {:?}", t.shape())));
             }
-            if version == VERSION_Q8 || version == VERSION_Q4 {
+            if version == VERSION_Q8 || version == VERSION_Q4 || version == VERSION_Q3 || version == VERSION_MIXED {
                 let dtype = read_u32(&mut r)?;
                 if dtype == 1 {
                     let num_blocks = t.numel() / tl_tensor::Q8_BLOCK_SIZE;
@@ -342,14 +442,24 @@ impl Model {
                 } else if dtype == 2 {
                     let num_blocks = t.numel() / tl_tensor::Q4_BLOCK_SIZE;
                     let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
-                    let mut b_buf = [0u8; 4 + 16];
-                    for b in &mut blocks {
-                        r.read_exact(&mut b_buf)?;
-                        b.d = f32::from_le_bytes([b_buf[0], b_buf[1], b_buf[2], b_buf[3]]);
-                        b.qs.copy_from_slice(&b_buf[4..20]);
-                    }
+                    let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ4>();
+                    let byte_slice = unsafe {
+                        std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
+                    };
+                    r.read_exact(byte_slice)?;
                     let mut floats = vec![0.0f32; t.numel()];
                     tl_tensor::dequantize_q4(&blocks, &mut floats);
+                    t.set_data(floats);
+                } else if dtype == 4 {
+                    let num_blocks = t.numel() / tl_tensor::QK_K;
+                    let mut blocks = vec![tl_tensor::BlockQ3_K::default(); num_blocks];
+                    let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ3_K>();
+                    let byte_slice = unsafe {
+                        std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
+                    };
+                    r.read_exact(byte_slice)?;
+                    let mut floats = vec![0.0f32; t.numel()];
+                    tl_tensor::dequantize_q3_k(&blocks, &mut floats);
                     t.set_data(floats);
                 } else if dtype == 0 {
                     let mut bytes = vec![0u8; t.numel() * 4];

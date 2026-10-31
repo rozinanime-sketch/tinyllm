@@ -222,6 +222,57 @@ fn save_and_load_quantized_q4_roundtrip() {
 }
 
 #[test]
+fn save_and_load_quantized_q3_and_mixed_roundtrip() {
+    let cfg = Config {
+        vocab_size: 256,
+        d_model: 256,
+        n_layers: 1,
+        n_heads: 4,
+        n_kv_heads: 4,
+        d_ff: 256,
+        max_seq_len: 16,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        copy_head: false,
+        qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+
+    // 1. Тест Q3_K
+    let path_q3 = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("roundtrip-q3.tlm");
+    model.save_quantized_q3(&path_q3).unwrap();
+    let loaded_q3 = Model::load(&path_q3).unwrap();
+    assert_eq!(loaded_q3.cfg, model.cfg);
+
+    // Прямой стриминг Q3_K в QuantizedModel
+    let qmodel_q3 = tl_model::QuantizedModel::load(&path_q3).unwrap();
+    assert_eq!(qmodel_q3.cfg, model.cfg);
+
+    let ids = [1, 2, 3, 4];
+    let mut session = tl_model::QuantizedSession::new(&qmodel_q3);
+    let logits = session.feed(&ids);
+    assert_eq!(logits.len(), cfg.vocab_size);
+    assert!(!logits.iter().any(|v| v.is_nan()));
+
+    // 2. Тест Mixed-Precision
+    let path_mixed = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("roundtrip-mixed.tlm");
+    model.save_quantized_mixed(&path_mixed).unwrap();
+    let loaded_mixed = Model::load(&path_mixed).unwrap();
+    assert_eq!(loaded_mixed.cfg, model.cfg);
+
+    let qmodel_mixed = tl_model::QuantizedModel::load(&path_mixed).unwrap();
+    assert_eq!(qmodel_mixed.cfg, model.cfg);
+
+    let mut session_m = tl_model::QuantizedSession::new(&qmodel_mixed);
+    let logits_m = session_m.feed(&ids);
+    assert_eq!(logits_m.len(), cfg.vocab_size);
+    assert!(!logits_m.iter().any(|v| v.is_nan()));
+}
+
+#[test]
 fn config_large_and_xl_sizes() {
     let large = Config::large(8192);
     let xl = Config::xl(8192);
