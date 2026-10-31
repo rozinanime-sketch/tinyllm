@@ -1,0 +1,315 @@
+{"id":"amiya-race-en","kind":"field","q":"What is the race of Amiya?","doc":["Operator file: Amiya"],"any":["Cautus"],"seen":false,"lang":"en"}
+{"id":"amiya-birth-en","kind":"field","q":"Where was Amiya born?","doc":["Operator file: Amiya"],"any":["Rhodes Island"],"seen":false,"lang":"en"}
+{"id":"amiya-gender-en","kind":"field","q":"What gender is Amiya?","doc":["Operator file: Amiya"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"amiya-race-ru","kind":"field","q":"Какая раса у Amiya?","doc":["Operator file: Amiya"],"any":["Cautus"],"seen":false,"lang":"ru"}
+{"id":"amiya-birth-ru","kind":"field","q":"Откуда родом Amiya?","doc":["Operator file: Amiya"],"any":["Rhodes Island"],"seen":false,"lang":"ru"}
+{"id":"amiya-gender-ru","kind":"field","q":"Какой пол у Amiya?","doc":["Operator file: Amiya"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"kal'tsit-race-en","kind":"field","q":"What is the race of Kal'tsit?","doc":["Operator file: Kal'tsit"],"any":["Feline"],"seen":false,"lang":"en"}
+{"id":"kal'tsit-birth-en","kind":"field","q":"Where was Kal'tsit born?","doc":["Operator file: Kal'tsit"],"any":["Rhodes Island"],"seen":false,"lang":"en"}
+{"id":"kal'tsit-gender-en","kind":"field","q":"What gender is Kal'tsit?","doc":["Operator file: Kal'tsit"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"kal'tsit-race-ru","kind":"field","q":"Какая раса у Kal'tsit?","doc":["Operator file: Kal'tsit"],"any":["Feline"],"seen":false,"lang":"ru"}
+{"id":"kal'tsit-birth-ru","kind":"field","q":"Откуда родом Kal'tsit?","doc":["Operator file: Kal'tsit"],"any":["Rhodes Island"],"seen":false,"lang":"ru"}
+{"id":"kal'tsit-gender-ru","kind":"field","q":"Какой пол у Kal'tsit?","doc":["Operator file: Kal'tsit"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"silverash-race-en","kind":"field","q":"What is the race of SilverAsh?","doc":["Operator file: SilverAsh"],"any":["Feline"],"seen":false,"lang":"en"}
+{"id":"silverash-birth-en","kind":"field","q":"Where was SilverAsh born?","doc":["Operator file: SilverAsh"],"any":["Kjerag"],"seen":false,"lang":"en"}
+{"id":"silverash-gender-en","kind":"field","q":"What gender is SilverAsh?","doc":["Operator file: SilverAsh"],"any":["Male"],"seen":false,"lang":"en"}
+{"id":"silverash-race-ru","kind":"field","q":"Какая раса у SilverAsh?","doc":["Operator file: SilverAsh"],"any":["Feline"],"seen":false,"lang":"ru"}
+{"id":"silverash-birth-ru","kind":"field","q":"Откуда родом SilverAsh?","doc":["Operator file: SilverAsh"],"any":["Kjerag"],"seen":false,"lang":"ru"}
+{"id":"silverash-gender-ru","kind":"field","q":"Какой пол у SilverAsh?","doc":["Operator file: SilverAsh"],"any":["Male","мужской"],"seen":false,"lang":"ru"}
+{"id":"texas-race-en","kind":"field","q":"What is the race of Texas?","doc":["Operator file: Texas"],"any":["Lupo"],"seen":false,"lang":"en"}
+{"id":"texas-birth-en","kind":"field","q":"Where was Texas born?","doc":["Operator file: Texas"],"any":["Columbia"],"seen":false,"lang":"en"}
+{"id":"texas-gender-en","kind":"field","q":"What gender is Texas?","doc":["Operator file: Texas"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"texas-race-ru","kind":"field","q":"Какая раса у Texas?","doc":["Operator file: Texas"],"any":["Lupo"],"seen":false,"lang":"ru"}
+{"id":"texas-birth-ru","kind":"field","q":"Откуда родом Texas?","doc":["Operator file: Texas"],"any":["Columbia"],"seen":false,"lang":"ru"}
+{"id":"texas-gender-ru","kind":"field","q":"Какой пол у Texas?","doc":["Operator file: Texas"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"exusiai-race-en","kind":"field","q":"What is the race of Exusiai?","doc":["Operator file: Exusiai"],"any":["Sankta"],"seen":false,"lang":"en"}
+{"id":"exusiai-birth-en","kind":"field","q":"Where was Exusiai born?","doc":["Operator file: Exusiai"],"any":["Laterano"],"seen":false,"lang":"en"}
+{"id":"exusiai-gender-en","kind":"field","q":"What gender is Exusiai?","doc":["Operator file: Exusiai"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"exusiai-race-ru","kind":"field","q":"Какая раса у Exusiai?","doc":["Operator file: Exusiai"],"any":["Sankta"],"seen":false,"lang":"ru"}
+{"id":"exusiai-birth-ru","kind":"field","q":"Откуда родом Exusiai?","doc":["Operator file: Exusiai"],"any":["Laterano"],"seen":false,"lang":"ru"}
+{"id":"exusiai-gender-ru","kind":"field","q":"Какой пол у Exusiai?","doc":["Operator file: Exusiai"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"saria-race-en","kind":"field","q":"What is the race of Saria?","doc":["Operator file: Saria"],"any":["Vouivre"],"seen":false,"lang":"en"}
+{"id":"saria-birth-en","kind":"field","q":"Where was Saria born?","doc":["Operator file: Saria"],"any":["Columbia"],"seen":false,"lang":"en"}
+{"id":"saria-gender-en","kind":"field","q":"What gender is Saria?","doc":["Operator file: Saria"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"saria-race-ru","kind":"field","q":"Какая раса у Saria?","doc":["Operator file: Saria"],"any":["Vouivre"],"seen":false,"lang":"ru"}
+{"id":"saria-birth-ru","kind":"field","q":"Откуда родом Saria?","doc":["Operator file: Saria"],"any":["Columbia"],"seen":false,"lang":"ru"}
+{"id":"saria-gender-ru","kind":"field","q":"Какой пол у Saria?","doc":["Operator file: Saria"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"hoshiguma-race-en","kind":"field","q":"What is the race of Hoshiguma?","doc":["Operator file: Hoshiguma"],"any":["Oni"],"seen":false,"lang":"en"}
+{"id":"hoshiguma-birth-en","kind":"field","q":"Where was Hoshiguma born?","doc":["Operator file: Hoshiguma"],"any":["Higashi"],"seen":false,"lang":"en"}
+{"id":"hoshiguma-gender-en","kind":"field","q":"What gender is Hoshiguma?","doc":["Operator file: Hoshiguma"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"hoshiguma-race-ru","kind":"field","q":"Какая раса у Hoshiguma?","doc":["Operator file: Hoshiguma"],"any":["Oni"],"seen":false,"lang":"ru"}
+{"id":"hoshiguma-birth-ru","kind":"field","q":"Откуда родом Hoshiguma?","doc":["Operator file: Hoshiguma"],"any":["Higashi"],"seen":false,"lang":"ru"}
+{"id":"hoshiguma-gender-ru","kind":"field","q":"Какой пол у Hoshiguma?","doc":["Operator file: Hoshiguma"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"ch'en-race-en","kind":"field","q":"What is the race of Ch'en?","doc":["Operator file: Ch'en"],"any":["Lung"],"seen":false,"lang":"en"}
+{"id":"ch'en-birth-en","kind":"field","q":"Where was Ch'en born?","doc":["Operator file: Ch'en"],"any":["Yan"],"seen":false,"lang":"en"}
+{"id":"ch'en-gender-en","kind":"field","q":"What gender is Ch'en?","doc":["Operator file: Ch'en"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"ch'en-race-ru","kind":"field","q":"Какая раса у Ch'en?","doc":["Operator file: Ch'en"],"any":["Lung"],"seen":false,"lang":"ru"}
+{"id":"ch'en-birth-ru","kind":"field","q":"Откуда родом Ch'en?","doc":["Operator file: Ch'en"],"any":["Yan"],"seen":false,"lang":"ru"}
+{"id":"ch'en-gender-ru","kind":"field","q":"Какой пол у Ch'en?","doc":["Operator file: Ch'en"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"w-race-en","kind":"field","q":"What is the race of W?","doc":["Operator file: W"],"any":["Sarkaz"],"seen":false,"lang":"en"}
+{"id":"w-birth-en","kind":"field","q":"Where was W born?","doc":["Operator file: W"],"any":["Kazdel"],"seen":false,"lang":"en"}
+{"id":"w-gender-en","kind":"field","q":"What gender is W?","doc":["Operator file: W"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"w-race-ru","kind":"field","q":"Какая раса у W?","doc":["Operator file: W"],"any":["Sarkaz"],"seen":false,"lang":"ru"}
+{"id":"w-birth-ru","kind":"field","q":"Откуда родом W?","doc":["Operator file: W"],"any":["Kazdel"],"seen":false,"lang":"ru"}
+{"id":"w-gender-ru","kind":"field","q":"Какой пол у W?","doc":["Operator file: W"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"lappland-race-en","kind":"field","q":"What is the race of Lappland?","doc":["Operator file: Lappland"],"any":["Lupo"],"seen":false,"lang":"en"}
+{"id":"lappland-birth-en","kind":"field","q":"Where was Lappland born?","doc":["Operator file: Lappland"],"any":["Siracusa"],"seen":false,"lang":"en"}
+{"id":"lappland-gender-en","kind":"field","q":"What gender is Lappland?","doc":["Operator file: Lappland"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"lappland-race-ru","kind":"field","q":"Какая раса у Lappland?","doc":["Operator file: Lappland"],"any":["Lupo"],"seen":false,"lang":"ru"}
+{"id":"lappland-birth-ru","kind":"field","q":"Откуда родом Lappland?","doc":["Operator file: Lappland"],"any":["Siracusa"],"seen":false,"lang":"ru"}
+{"id":"lappland-gender-ru","kind":"field","q":"Какой пол у Lappland?","doc":["Operator file: Lappland"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"siege-race-en","kind":"field","q":"What is the race of Siege?","doc":["Operator file: Siege"],"any":["Aslan"],"seen":false,"lang":"en"}
+{"id":"siege-birth-en","kind":"field","q":"Where was Siege born?","doc":["Operator file: Siege"],"any":["Victoria"],"seen":false,"lang":"en"}
+{"id":"siege-gender-en","kind":"field","q":"What gender is Siege?","doc":["Operator file: Siege"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"siege-race-ru","kind":"field","q":"Какая раса у Siege?","doc":["Operator file: Siege"],"any":["Aslan"],"seen":false,"lang":"ru"}
+{"id":"siege-birth-ru","kind":"field","q":"Откуда родом Siege?","doc":["Operator file: Siege"],"any":["Victoria"],"seen":false,"lang":"ru"}
+{"id":"siege-gender-ru","kind":"field","q":"Какой пол у Siege?","doc":["Operator file: Siege"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"nearl-race-en","kind":"field","q":"What is the race of Nearl?","doc":["Operator file: Nearl"],"any":["Kuranta"],"seen":false,"lang":"en"}
+{"id":"nearl-birth-en","kind":"field","q":"Where was Nearl born?","doc":["Operator file: Nearl"],"any":["Kazimierz"],"seen":false,"lang":"en"}
+{"id":"nearl-gender-en","kind":"field","q":"What gender is Nearl?","doc":["Operator file: Nearl"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"nearl-race-ru","kind":"field","q":"Какая раса у Nearl?","doc":["Operator file: Nearl"],"any":["Kuranta"],"seen":false,"lang":"ru"}
+{"id":"nearl-birth-ru","kind":"field","q":"Откуда родом Nearl?","doc":["Operator file: Nearl"],"any":["Kazimierz"],"seen":false,"lang":"ru"}
+{"id":"nearl-gender-ru","kind":"field","q":"Какой пол у Nearl?","doc":["Operator file: Nearl"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"shining-race-en","kind":"field","q":"What is the race of Shining?","doc":["Operator file: Shining"],"any":["Sarkaz"],"seen":false,"lang":"en"}
+{"id":"shining-birth-en","kind":"field","q":"Where was Shining born?","doc":["Operator file: Shining"],"any":["Kazdel"],"seen":false,"lang":"en"}
+{"id":"shining-gender-en","kind":"field","q":"What gender is Shining?","doc":["Operator file: Shining"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"shining-race-ru","kind":"field","q":"Какая раса у Shining?","doc":["Operator file: Shining"],"any":["Sarkaz"],"seen":false,"lang":"ru"}
+{"id":"shining-birth-ru","kind":"field","q":"Откуда родом Shining?","doc":["Operator file: Shining"],"any":["Kazdel"],"seen":false,"lang":"ru"}
+{"id":"shining-gender-ru","kind":"field","q":"Какой пол у Shining?","doc":["Operator file: Shining"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"nightingale-race-en","kind":"field","q":"What is the race of Nightingale?","doc":["Operator file: Nightingale"],"any":["Sarkaz"],"seen":false,"lang":"en"}
+{"id":"nightingale-birth-en","kind":"field","q":"Where was Nightingale born?","doc":["Operator file: Nightingale"],"any":["Kazdel"],"seen":false,"lang":"en"}
+{"id":"nightingale-gender-en","kind":"field","q":"What gender is Nightingale?","doc":["Operator file: Nightingale"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"nightingale-race-ru","kind":"field","q":"Какая раса у Nightingale?","doc":["Operator file: Nightingale"],"any":["Sarkaz"],"seen":false,"lang":"ru"}
+{"id":"nightingale-birth-ru","kind":"field","q":"Откуда родом Nightingale?","doc":["Operator file: Nightingale"],"any":["Kazdel"],"seen":false,"lang":"ru"}
+{"id":"nightingale-gender-ru","kind":"field","q":"Какой пол у Nightingale?","doc":["Operator file: Nightingale"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"ifrit-race-en","kind":"field","q":"What is the race of Ifrit?","doc":["Operator file: Ifrit"],"any":["Sarkaz"],"seen":false,"lang":"en"}
+{"id":"ifrit-birth-en","kind":"field","q":"Where was Ifrit born?","doc":["Operator file: Ifrit"],"any":["Rhodes Island"],"seen":false,"lang":"en"}
+{"id":"ifrit-gender-en","kind":"field","q":"What gender is Ifrit?","doc":["Operator file: Ifrit"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"ifrit-race-ru","kind":"field","q":"Какая раса у Ifrit?","doc":["Operator file: Ifrit"],"any":["Sarkaz"],"seen":false,"lang":"ru"}
+{"id":"ifrit-birth-ru","kind":"field","q":"Откуда родом Ifrit?","doc":["Operator file: Ifrit"],"any":["Rhodes Island"],"seen":false,"lang":"ru"}
+{"id":"ifrit-gender-ru","kind":"field","q":"Какой пол у Ifrit?","doc":["Operator file: Ifrit"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"eyja-race-en","kind":"field","q":"What is the race of Eyja?","doc":["Operator file: Eyja"],"any":["Caprinae"],"seen":false,"lang":"en"}
+{"id":"eyja-birth-en","kind":"field","q":"Where was Eyja born?","doc":["Operator file: Eyja"],"any":["Leithanien"],"seen":false,"lang":"en"}
+{"id":"eyja-gender-en","kind":"field","q":"What gender is Eyja?","doc":["Operator file: Eyja"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"eyja-race-ru","kind":"field","q":"Какая раса у Eyja?","doc":["Operator file: Eyja"],"any":["Caprinae"],"seen":false,"lang":"ru"}
+{"id":"eyja-birth-ru","kind":"field","q":"Откуда родом Eyja?","doc":["Operator file: Eyja"],"any":["Leithanien"],"seen":false,"lang":"ru"}
+{"id":"eyja-gender-ru","kind":"field","q":"Какой пол у Eyja?","doc":["Operator file: Eyja"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"angelina-race-en","kind":"field","q":"What is the race of Angelina?","doc":["Operator file: Angelina"],"any":["Vulpo"],"seen":false,"lang":"en"}
+{"id":"angelina-birth-en","kind":"field","q":"Where was Angelina born?","doc":["Operator file: Angelina"],"any":["Siracusa"],"seen":false,"lang":"en"}
+{"id":"angelina-gender-en","kind":"field","q":"What gender is Angelina?","doc":["Operator file: Angelina"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"angelina-race-ru","kind":"field","q":"Какая раса у Angelina?","doc":["Operator file: Angelina"],"any":["Vulpo"],"seen":false,"lang":"ru"}
+{"id":"angelina-birth-ru","kind":"field","q":"Откуда родом Angelina?","doc":["Operator file: Angelina"],"any":["Siracusa"],"seen":false,"lang":"ru"}
+{"id":"angelina-gender-ru","kind":"field","q":"Какой пол у Angelina?","doc":["Operator file: Angelina"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"schwarz-race-en","kind":"field","q":"What is the race of Schwarz?","doc":["Operator file: Schwarz"],"any":["Feline"],"seen":false,"lang":"en"}
+{"id":"schwarz-birth-en","kind":"field","q":"Where was Schwarz born?","doc":["Operator file: Schwarz"],"any":["Siesta"],"seen":false,"lang":"en"}
+{"id":"schwarz-gender-en","kind":"field","q":"What gender is Schwarz?","doc":["Operator file: Schwarz"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"schwarz-race-ru","kind":"field","q":"Какая раса у Schwarz?","doc":["Operator file: Schwarz"],"any":["Feline"],"seen":false,"lang":"ru"}
+{"id":"schwarz-birth-ru","kind":"field","q":"Откуда родом Schwarz?","doc":["Operator file: Schwarz"],"any":["Siesta"],"seen":false,"lang":"ru"}
+{"id":"schwarz-gender-ru","kind":"field","q":"Какой пол у Schwarz?","doc":["Operator file: Schwarz"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"hellagur-race-en","kind":"field","q":"What is the race of Hellagur?","doc":["Operator file: Hellagur"],"any":["Liberi"],"seen":false,"lang":"en"}
+{"id":"hellagur-birth-en","kind":"field","q":"Where was Hellagur born?","doc":["Operator file: Hellagur"],"any":["Ursus"],"seen":false,"lang":"en"}
+{"id":"hellagur-gender-en","kind":"field","q":"What gender is Hellagur?","doc":["Operator file: Hellagur"],"any":["Male"],"seen":false,"lang":"en"}
+{"id":"hellagur-race-ru","kind":"field","q":"Какая раса у Hellagur?","doc":["Operator file: Hellagur"],"any":["Liberi"],"seen":false,"lang":"ru"}
+{"id":"hellagur-birth-ru","kind":"field","q":"Откуда родом Hellagur?","doc":["Operator file: Hellagur"],"any":["Ursus"],"seen":false,"lang":"ru"}
+{"id":"hellagur-gender-ru","kind":"field","q":"Какой пол у Hellagur?","doc":["Operator file: Hellagur"],"any":["Male","мужской"],"seen":false,"lang":"ru"}
+{"id":"magallan-race-en","kind":"field","q":"What is the race of Magallan?","doc":["Operator file: Magallan"],"any":["Liberi"],"seen":false,"lang":"en"}
+{"id":"magallan-birth-en","kind":"field","q":"Where was Magallan born?","doc":["Operator file: Magallan"],"any":["Columbia"],"seen":false,"lang":"en"}
+{"id":"magallan-gender-en","kind":"field","q":"What gender is Magallan?","doc":["Operator file: Magallan"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"magallan-race-ru","kind":"field","q":"Какая раса у Magallan?","doc":["Operator file: Magallan"],"any":["Liberi"],"seen":false,"lang":"ru"}
+{"id":"magallan-birth-ru","kind":"field","q":"Откуда родом Magallan?","doc":["Operator file: Magallan"],"any":["Columbia"],"seen":false,"lang":"ru"}
+{"id":"magallan-gender-ru","kind":"field","q":"Какой пол у Magallan?","doc":["Operator file: Magallan"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"mostima-race-en","kind":"field","q":"What is the race of Mostima?","doc":["Operator file: Mostima"],"any":["Sankta"],"seen":false,"lang":"en"}
+{"id":"mostima-birth-en","kind":"field","q":"Where was Mostima born?","doc":["Operator file: Mostima"],"any":["Laterano"],"seen":false,"lang":"en"}
+{"id":"mostima-gender-en","kind":"field","q":"What gender is Mostima?","doc":["Operator file: Mostima"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"mostima-race-ru","kind":"field","q":"Какая раса у Mostima?","doc":["Operator file: Mostima"],"any":["Sankta"],"seen":false,"lang":"ru"}
+{"id":"mostima-birth-ru","kind":"field","q":"Откуда родом Mostima?","doc":["Operator file: Mostima"],"any":["Laterano"],"seen":false,"lang":"ru"}
+{"id":"mostima-gender-ru","kind":"field","q":"Какой пол у Mostima?","doc":["Operator file: Mostima"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"blaze-race-en","kind":"field","q":"What is the race of Blaze?","doc":["Operator file: Blaze"],"any":["Feline"],"seen":false,"lang":"en"}
+{"id":"blaze-birth-en","kind":"field","q":"Where was Blaze born?","doc":["Operator file: Blaze"],"any":["Victoria"],"seen":false,"lang":"en"}
+{"id":"blaze-gender-en","kind":"field","q":"What gender is Blaze?","doc":["Operator file: Blaze"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"blaze-race-ru","kind":"field","q":"Какая раса у Blaze?","doc":["Operator file: Blaze"],"any":["Feline"],"seen":false,"lang":"ru"}
+{"id":"blaze-birth-ru","kind":"field","q":"Откуда родом Blaze?","doc":["Operator file: Blaze"],"any":["Victoria"],"seen":false,"lang":"ru"}
+{"id":"blaze-gender-ru","kind":"field","q":"Какой пол у Blaze?","doc":["Operator file: Blaze"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"ceobe-race-en","kind":"field","q":"What is the race of Ceobe?","doc":["Operator file: Ceobe"],"any":["Cerberus"],"seen":false,"lang":"en"}
+{"id":"ceobe-birth-en","kind":"field","q":"Where was Ceobe born?","doc":["Operator file: Ceobe"],"any":["Bolivar"],"seen":false,"lang":"en"}
+{"id":"ceobe-gender-en","kind":"field","q":"What gender is Ceobe?","doc":["Operator file: Ceobe"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"ceobe-race-ru","kind":"field","q":"Какая раса у Ceobe?","doc":["Operator file: Ceobe"],"any":["Cerberus"],"seen":false,"lang":"ru"}
+{"id":"ceobe-birth-ru","kind":"field","q":"Откуда родом Ceobe?","doc":["Operator file: Ceobe"],"any":["Bolivar"],"seen":false,"lang":"ru"}
+{"id":"ceobe-gender-ru","kind":"field","q":"Какой пол у Ceobe?","doc":["Operator file: Ceobe"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"bagpipe-race-en","kind":"field","q":"What is the race of Bagpipe?","doc":["Operator file: Bagpipe"],"any":["Vouivre"],"seen":false,"lang":"en"}
+{"id":"bagpipe-birth-en","kind":"field","q":"Where was Bagpipe born?","doc":["Operator file: Bagpipe"],"any":["Victoria"],"seen":false,"lang":"en"}
+{"id":"bagpipe-gender-en","kind":"field","q":"What gender is Bagpipe?","doc":["Operator file: Bagpipe"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"bagpipe-race-ru","kind":"field","q":"Какая раса у Bagpipe?","doc":["Operator file: Bagpipe"],"any":["Vouivre"],"seen":false,"lang":"ru"}
+{"id":"bagpipe-birth-ru","kind":"field","q":"Откуда родом Bagpipe?","doc":["Operator file: Bagpipe"],"any":["Victoria"],"seen":false,"lang":"ru"}
+{"id":"bagpipe-gender-ru","kind":"field","q":"Какой пол у Bagpipe?","doc":["Operator file: Bagpipe"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"phantom-race-en","kind":"field","q":"What is the race of Phantom?","doc":["Operator file: Phantom"],"any":["Feline"],"seen":false,"lang":"en"}
+{"id":"phantom-birth-en","kind":"field","q":"Where was Phantom born?","doc":["Operator file: Phantom"],"any":["Victoria"],"seen":false,"lang":"en"}
+{"id":"phantom-gender-en","kind":"field","q":"What gender is Phantom?","doc":["Operator file: Phantom"],"any":["Male"],"seen":false,"lang":"en"}
+{"id":"phantom-race-ru","kind":"field","q":"Какая раса у Phantom?","doc":["Operator file: Phantom"],"any":["Feline"],"seen":false,"lang":"ru"}
+{"id":"phantom-birth-ru","kind":"field","q":"Откуда родом Phantom?","doc":["Operator file: Phantom"],"any":["Victoria"],"seen":false,"lang":"ru"}
+{"id":"phantom-gender-ru","kind":"field","q":"Какой пол у Phantom?","doc":["Operator file: Phantom"],"any":["Male","мужской"],"seen":false,"lang":"ru"}
+{"id":"weedy-race-en","kind":"field","q":"What is the race of Weedy?","doc":["Operator file: Weedy"],"any":["Seaborn"],"seen":false,"lang":"en"}
+{"id":"weedy-birth-en","kind":"field","q":"Where was Weedy born?","doc":["Operator file: Weedy"],"any":["Iberia"],"seen":false,"lang":"en"}
+{"id":"weedy-gender-en","kind":"field","q":"What gender is Weedy?","doc":["Operator file: Weedy"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"weedy-race-ru","kind":"field","q":"Какая раса у Weedy?","doc":["Operator file: Weedy"],"any":["Seaborn"],"seen":false,"lang":"ru"}
+{"id":"weedy-birth-ru","kind":"field","q":"Откуда родом Weedy?","doc":["Operator file: Weedy"],"any":["Iberia"],"seen":false,"lang":"ru"}
+{"id":"weedy-gender-ru","kind":"field","q":"Какой пол у Weedy?","doc":["Operator file: Weedy"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"w_alt-race-en","kind":"field","q":"What is the race of W_alt?","doc":["Operator file: W_alt"],"any":["Sarkaz"],"seen":false,"lang":"en"}
+{"id":"w_alt-birth-en","kind":"field","q":"Where was W_alt born?","doc":["Operator file: W_alt"],"any":["Kazdel"],"seen":false,"lang":"en"}
+{"id":"w_alt-gender-en","kind":"field","q":"What gender is W_alt?","doc":["Operator file: W_alt"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"w_alt-race-ru","kind":"field","q":"Какая раса у W_alt?","doc":["Operator file: W_alt"],"any":["Sarkaz"],"seen":false,"lang":"ru"}
+{"id":"w_alt-birth-ru","kind":"field","q":"Откуда родом W_alt?","doc":["Operator file: W_alt"],"any":["Kazdel"],"seen":false,"lang":"ru"}
+{"id":"w_alt-gender-ru","kind":"field","q":"Какой пол у W_alt?","doc":["Operator file: W_alt"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"rosa-race-en","kind":"field","q":"What is the race of Rosa?","doc":["Operator file: Rosa"],"any":["Ursus"],"seen":false,"lang":"en"}
+{"id":"rosa-birth-en","kind":"field","q":"Where was Rosa born?","doc":["Operator file: Rosa"],"any":["Ursus"],"seen":false,"lang":"en"}
+{"id":"rosa-gender-en","kind":"field","q":"What gender is Rosa?","doc":["Operator file: Rosa"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"rosa-race-ru","kind":"field","q":"Какая раса у Rosa?","doc":["Operator file: Rosa"],"any":["Ursus"],"seen":false,"lang":"ru"}
+{"id":"rosa-birth-ru","kind":"field","q":"Откуда родом Rosa?","doc":["Operator file: Rosa"],"any":["Ursus"],"seen":false,"lang":"ru"}
+{"id":"rosa-gender-ru","kind":"field","q":"Какой пол у Rosa?","doc":["Operator file: Rosa"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"suzuran-race-en","kind":"field","q":"What is the race of Suzuran?","doc":["Operator file: Suzuran"],"any":["Vulpo"],"seen":false,"lang":"en"}
+{"id":"suzuran-birth-en","kind":"field","q":"Where was Suzuran born?","doc":["Operator file: Suzuran"],"any":["Siracusa"],"seen":false,"lang":"en"}
+{"id":"suzuran-gender-en","kind":"field","q":"What gender is Suzuran?","doc":["Operator file: Suzuran"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"suzuran-race-ru","kind":"field","q":"Какая раса у Suzuran?","doc":["Operator file: Suzuran"],"any":["Vulpo"],"seen":false,"lang":"ru"}
+{"id":"suzuran-birth-ru","kind":"field","q":"Откуда родом Suzuran?","doc":["Operator file: Suzuran"],"any":["Siracusa"],"seen":false,"lang":"ru"}
+{"id":"suzuran-gender-ru","kind":"field","q":"Какой пол у Suzuran?","doc":["Operator file: Suzuran"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"thorns-race-en","kind":"field","q":"What is the race of Thorns?","doc":["Operator file: Thorns"],"any":["Liberi"],"seen":false,"lang":"en"}
+{"id":"thorns-birth-en","kind":"field","q":"Where was Thorns born?","doc":["Operator file: Thorns"],"any":["Iberia"],"seen":false,"lang":"en"}
+{"id":"thorns-gender-en","kind":"field","q":"What gender is Thorns?","doc":["Operator file: Thorns"],"any":["Male"],"seen":false,"lang":"en"}
+{"id":"thorns-race-ru","kind":"field","q":"Какая раса у Thorns?","doc":["Operator file: Thorns"],"any":["Liberi"],"seen":false,"lang":"ru"}
+{"id":"thorns-birth-ru","kind":"field","q":"Откуда родом Thorns?","doc":["Operator file: Thorns"],"any":["Iberia"],"seen":false,"lang":"ru"}
+{"id":"thorns-gender-ru","kind":"field","q":"Какой пол у Thorns?","doc":["Operator file: Thorns"],"any":["Male","мужской"],"seen":false,"lang":"ru"}
+{"id":"eunectes-race-en","kind":"field","q":"What is the race of Eunectes?","doc":["Operator file: Eunectes"],"any":["Pythia"],"seen":false,"lang":"en"}
+{"id":"eunectes-birth-en","kind":"field","q":"Where was Eunectes born?","doc":["Operator file: Eunectes"],"any":["Sargon"],"seen":false,"lang":"en"}
+{"id":"eunectes-gender-en","kind":"field","q":"What gender is Eunectes?","doc":["Operator file: Eunectes"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"eunectes-race-ru","kind":"field","q":"Какая раса у Eunectes?","doc":["Operator file: Eunectes"],"any":["Pythia"],"seen":false,"lang":"ru"}
+{"id":"eunectes-birth-ru","kind":"field","q":"Откуда родом Eunectes?","doc":["Operator file: Eunectes"],"any":["Sargon"],"seen":false,"lang":"ru"}
+{"id":"eunectes-gender-ru","kind":"field","q":"Какой пол у Eunectes?","doc":["Operator file: Eunectes"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"surtr-race-en","kind":"field","q":"What is the race of Surtr?","doc":["Operator file: Surtr"],"any":["Sarkaz"],"seen":false,"lang":"en"}
+{"id":"surtr-birth-en","kind":"field","q":"Where was Surtr born?","doc":["Operator file: Surtr"],"any":["Unknown"],"seen":false,"lang":"en"}
+{"id":"surtr-gender-en","kind":"field","q":"What gender is Surtr?","doc":["Operator file: Surtr"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"surtr-race-ru","kind":"field","q":"Какая раса у Surtr?","doc":["Operator file: Surtr"],"any":["Sarkaz"],"seen":false,"lang":"ru"}
+{"id":"surtr-birth-ru","kind":"field","q":"Откуда родом Surtr?","doc":["Operator file: Surtr"],"any":["Unknown"],"seen":false,"lang":"ru"}
+{"id":"surtr-gender-ru","kind":"field","q":"Какой пол у Surtr?","doc":["Operator file: Surtr"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"blemishine-race-en","kind":"field","q":"What is the race of Blemishine?","doc":["Operator file: Blemishine"],"any":["Kuranta"],"seen":false,"lang":"en"}
+{"id":"blemishine-birth-en","kind":"field","q":"Where was Blemishine born?","doc":["Operator file: Blemishine"],"any":["Kazimierz"],"seen":false,"lang":"en"}
+{"id":"blemishine-gender-en","kind":"field","q":"What gender is Blemishine?","doc":["Operator file: Blemishine"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"blemishine-race-ru","kind":"field","q":"Какая раса у Blemishine?","doc":["Operator file: Blemishine"],"any":["Kuranta"],"seen":false,"lang":"ru"}
+{"id":"blemishine-birth-ru","kind":"field","q":"Откуда родом Blemishine?","doc":["Operator file: Blemishine"],"any":["Kazimierz"],"seen":false,"lang":"ru"}
+{"id":"blemishine-gender-ru","kind":"field","q":"Какой пол у Blemishine?","doc":["Operator file: Blemishine"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"mudrock-race-en","kind":"field","q":"What is the race of Mudrock?","doc":["Operator file: Mudrock"],"any":["Sarkaz"],"seen":false,"lang":"en"}
+{"id":"mudrock-birth-en","kind":"field","q":"Where was Mudrock born?","doc":["Operator file: Mudrock"],"any":["Kazdel"],"seen":false,"lang":"en"}
+{"id":"mudrock-gender-en","kind":"field","q":"What gender is Mudrock?","doc":["Operator file: Mudrock"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"mudrock-race-ru","kind":"field","q":"Какая раса у Mudrock?","doc":["Operator file: Mudrock"],"any":["Sarkaz"],"seen":false,"lang":"ru"}
+{"id":"mudrock-birth-ru","kind":"field","q":"Откуда родом Mudrock?","doc":["Operator file: Mudrock"],"any":["Kazdel"],"seen":false,"lang":"ru"}
+{"id":"mudrock-gender-ru","kind":"field","q":"Какой пол у Mudrock?","doc":["Operator file: Mudrock"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"mountain-race-en","kind":"field","q":"What is the race of Mountain?","doc":["Operator file: Mountain"],"any":["Feline"],"seen":false,"lang":"en"}
+{"id":"mountain-birth-en","kind":"field","q":"Where was Mountain born?","doc":["Operator file: Mountain"],"any":["Columbia"],"seen":false,"lang":"en"}
+{"id":"mountain-gender-en","kind":"field","q":"What gender is Mountain?","doc":["Operator file: Mountain"],"any":["Male"],"seen":false,"lang":"en"}
+{"id":"mountain-race-ru","kind":"field","q":"Какая раса у Mountain?","doc":["Operator file: Mountain"],"any":["Feline"],"seen":false,"lang":"ru"}
+{"id":"mountain-birth-ru","kind":"field","q":"Откуда родом Mountain?","doc":["Operator file: Mountain"],"any":["Columbia"],"seen":false,"lang":"ru"}
+{"id":"mountain-gender-ru","kind":"field","q":"Какой пол у Mountain?","doc":["Operator file: Mountain"],"any":["Male","мужской"],"seen":false,"lang":"ru"}
+{"id":"archetto-race-en","kind":"field","q":"What is the race of Archetto?","doc":["Operator file: Archetto"],"any":["Liberi"],"seen":false,"lang":"en"}
+{"id":"archetto-birth-en","kind":"field","q":"Where was Archetto born?","doc":["Operator file: Archetto"],"any":["Laterano"],"seen":false,"lang":"en"}
+{"id":"archetto-gender-en","kind":"field","q":"What gender is Archetto?","doc":["Operator file: Archetto"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"archetto-race-ru","kind":"field","q":"Какая раса у Archetto?","doc":["Operator file: Archetto"],"any":["Liberi"],"seen":false,"lang":"ru"}
+{"id":"archetto-birth-ru","kind":"field","q":"Откуда родом Archetto?","doc":["Operator file: Archetto"],"any":["Laterano"],"seen":false,"lang":"ru"}
+{"id":"archetto-gender-ru","kind":"field","q":"Какой пол у Archetto?","doc":["Operator file: Archetto"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"dusk-race-en","kind":"field","q":"What is the race of Dusk?","doc":["Operator file: Dusk"],"any":["Lung"],"seen":false,"lang":"en"}
+{"id":"dusk-birth-en","kind":"field","q":"Where was Dusk born?","doc":["Operator file: Dusk"],"any":["Yan"],"seen":false,"lang":"en"}
+{"id":"dusk-gender-en","kind":"field","q":"What gender is Dusk?","doc":["Operator file: Dusk"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"dusk-race-ru","kind":"field","q":"Какая раса у Dusk?","doc":["Operator file: Dusk"],"any":["Lung"],"seen":false,"lang":"ru"}
+{"id":"dusk-birth-ru","kind":"field","q":"Откуда родом Dusk?","doc":["Operator file: Dusk"],"any":["Yan"],"seen":false,"lang":"ru"}
+{"id":"dusk-gender-ru","kind":"field","q":"Какой пол у Dusk?","doc":["Operator file: Dusk"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"saga-race-en","kind":"field","q":"What is the race of Saga?","doc":["Operator file: Saga"],"any":["Perro"],"seen":false,"lang":"en"}
+{"id":"saga-birth-en","kind":"field","q":"Where was Saga born?","doc":["Operator file: Saga"],"any":["Higashi"],"seen":false,"lang":"en"}
+{"id":"saga-gender-en","kind":"field","q":"What gender is Saga?","doc":["Operator file: Saga"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"saga-race-ru","kind":"field","q":"Какая раса у Saga?","doc":["Operator file: Saga"],"any":["Perro"],"seen":false,"lang":"ru"}
+{"id":"saga-birth-ru","kind":"field","q":"Откуда родом Saga?","doc":["Operator file: Saga"],"any":["Higashi"],"seen":false,"lang":"ru"}
+{"id":"saga-gender-ru","kind":"field","q":"Какой пол у Saga?","doc":["Operator file: Saga"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"ash-race-en","kind":"field","q":"What is the race of Ash?","doc":["Operator file: Ash"],"any":["Human"],"seen":false,"lang":"en"}
+{"id":"ash-birth-en","kind":"field","q":"Where was Ash born?","doc":["Operator file: Ash"],"any":["Earth"],"seen":false,"lang":"en"}
+{"id":"ash-gender-en","kind":"field","q":"What gender is Ash?","doc":["Operator file: Ash"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"ash-race-ru","kind":"field","q":"Какая раса у Ash?","doc":["Operator file: Ash"],"any":["Human"],"seen":false,"lang":"ru"}
+{"id":"ash-birth-ru","kind":"field","q":"Откуда родом Ash?","doc":["Operator file: Ash"],"any":["Earth"],"seen":false,"lang":"ru"}
+{"id":"ash-gender-ru","kind":"field","q":"Какой пол у Ash?","doc":["Operator file: Ash"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"passenger-race-en","kind":"field","q":"What is the race of Passenger?","doc":["Operator file: Passenger"],"any":["Liberi"],"seen":false,"lang":"en"}
+{"id":"passenger-birth-en","kind":"field","q":"Where was Passenger born?","doc":["Operator file: Passenger"],"any":["Sargon"],"seen":false,"lang":"en"}
+{"id":"passenger-gender-en","kind":"field","q":"What gender is Passenger?","doc":["Operator file: Passenger"],"any":["Male"],"seen":false,"lang":"en"}
+{"id":"passenger-race-ru","kind":"field","q":"Какая раса у Passenger?","doc":["Operator file: Passenger"],"any":["Liberi"],"seen":false,"lang":"ru"}
+{"id":"passenger-birth-ru","kind":"field","q":"Откуда родом Passenger?","doc":["Operator file: Passenger"],"any":["Sargon"],"seen":false,"lang":"ru"}
+{"id":"passenger-gender-ru","kind":"field","q":"Какой пол у Passenger?","doc":["Operator file: Passenger"],"any":["Male","мужской"],"seen":false,"lang":"ru"}
+{"id":"gladiia-race-en","kind":"field","q":"What is the race of Gladiia?","doc":["Operator file: Gladiia"],"any":["Aegir"],"seen":false,"lang":"en"}
+{"id":"gladiia-birth-en","kind":"field","q":"Where was Gladiia born?","doc":["Operator file: Gladiia"],"any":["Aegir"],"seen":false,"lang":"en"}
+{"id":"gladiia-gender-en","kind":"field","q":"What gender is Gladiia?","doc":["Operator file: Gladiia"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"gladiia-race-ru","kind":"field","q":"Какая раса у Gladiia?","doc":["Operator file: Gladiia"],"any":["Aegir"],"seen":false,"lang":"ru"}
+{"id":"gladiia-birth-ru","kind":"field","q":"Откуда родом Gladiia?","doc":["Operator file: Gladiia"],"any":["Aegir"],"seen":false,"lang":"ru"}
+{"id":"gladiia-gender-ru","kind":"field","q":"Какой пол у Gladiia?","doc":["Operator file: Gladiia"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"skadi_alt-race-en","kind":"field","q":"What is the race of Skadi_alt?","doc":["Operator file: Skadi_alt"],"any":["Seaborn"],"seen":false,"lang":"en"}
+{"id":"skadi_alt-birth-en","kind":"field","q":"Where was Skadi_alt born?","doc":["Operator file: Skadi_alt"],"any":["Aegir"],"seen":false,"lang":"en"}
+{"id":"skadi_alt-gender-en","kind":"field","q":"What gender is Skadi_alt?","doc":["Operator file: Skadi_alt"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"skadi_alt-race-ru","kind":"field","q":"Какая раса у Skadi_alt?","doc":["Operator file: Skadi_alt"],"any":["Seaborn"],"seen":false,"lang":"ru"}
+{"id":"skadi_alt-birth-ru","kind":"field","q":"Откуда родом Skadi_alt?","doc":["Operator file: Skadi_alt"],"any":["Aegir"],"seen":false,"lang":"ru"}
+{"id":"skadi_alt-gender-ru","kind":"field","q":"Какой пол у Skadi_alt?","doc":["Operator file: Skadi_alt"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"carnelian-race-en","kind":"field","q":"What is the race of Carnelian?","doc":["Operator file: Carnelian"],"any":["Caprinae"],"seen":false,"lang":"en"}
+{"id":"carnelian-birth-en","kind":"field","q":"Where was Carnelian born?","doc":["Operator file: Carnelian"],"any":["Sargon"],"seen":false,"lang":"en"}
+{"id":"carnelian-gender-en","kind":"field","q":"What gender is Carnelian?","doc":["Operator file: Carnelian"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"carnelian-race-ru","kind":"field","q":"Какая раса у Carnelian?","doc":["Operator file: Carnelian"],"any":["Caprinae"],"seen":false,"lang":"ru"}
+{"id":"carnelian-birth-ru","kind":"field","q":"Откуда родом Carnelian?","doc":["Operator file: Carnelian"],"any":["Sargon"],"seen":false,"lang":"ru"}
+{"id":"carnelian-gender-ru","kind":"field","q":"Какой пол у Carnelian?","doc":["Operator file: Carnelian"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"pallas-race-en","kind":"field","q":"What is the race of Pallas?","doc":["Operator file: Pallas"],"any":["Forte"],"seen":false,"lang":"en"}
+{"id":"pallas-birth-en","kind":"field","q":"Where was Pallas born?","doc":["Operator file: Pallas"],"any":["Minos"],"seen":false,"lang":"en"}
+{"id":"pallas-gender-en","kind":"field","q":"What gender is Pallas?","doc":["Operator file: Pallas"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"pallas-race-ru","kind":"field","q":"Какая раса у Pallas?","doc":["Operator file: Pallas"],"any":["Forte"],"seen":false,"lang":"ru"}
+{"id":"pallas-birth-ru","kind":"field","q":"Откуда родом Pallas?","doc":["Operator file: Pallas"],"any":["Minos"],"seen":false,"lang":"ru"}
+{"id":"pallas-gender-ru","kind":"field","q":"Какой пол у Pallas?","doc":["Operator file: Pallas"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"mizuki-race-en","kind":"field","q":"What is the race of Mizuki?","doc":["Operator file: Mizuki"],"any":["Seaborn"],"seen":false,"lang":"en"}
+{"id":"mizuki-birth-en","kind":"field","q":"Where was Mizuki born?","doc":["Operator file: Mizuki"],"any":["Higashi"],"seen":false,"lang":"en"}
+{"id":"mizuki-gender-en","kind":"field","q":"What gender is Mizuki?","doc":["Operator file: Mizuki"],"any":["Male"],"seen":false,"lang":"en"}
+{"id":"mizuki-race-ru","kind":"field","q":"Какая раса у Mizuki?","doc":["Operator file: Mizuki"],"any":["Seaborn"],"seen":false,"lang":"ru"}
+{"id":"mizuki-birth-ru","kind":"field","q":"Откуда родом Mizuki?","doc":["Operator file: Mizuki"],"any":["Higashi"],"seen":false,"lang":"ru"}
+{"id":"mizuki-gender-ru","kind":"field","q":"Какой пол у Mizuki?","doc":["Operator file: Mizuki"],"any":["Male","мужской"],"seen":false,"lang":"ru"}
+{"id":"ch'en_alt-race-en","kind":"field","q":"What is the race of Ch'en_alt?","doc":["Operator file: Ch'en_alt"],"any":["Lung"],"seen":false,"lang":"en"}
+{"id":"ch'en_alt-birth-en","kind":"field","q":"Where was Ch'en_alt born?","doc":["Operator file: Ch'en_alt"],"any":["Yan"],"seen":false,"lang":"en"}
+{"id":"ch'en_alt-gender-en","kind":"field","q":"What gender is Ch'en_alt?","doc":["Operator file: Ch'en_alt"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"ch'en_alt-race-ru","kind":"field","q":"Какая раса у Ch'en_alt?","doc":["Operator file: Ch'en_alt"],"any":["Lung"],"seen":false,"lang":"ru"}
+{"id":"ch'en_alt-birth-ru","kind":"field","q":"Откуда родом Ch'en_alt?","doc":["Operator file: Ch'en_alt"],"any":["Yan"],"seen":false,"lang":"ru"}
+{"id":"ch'en_alt-gender-ru","kind":"field","q":"Какой пол у Ch'en_alt?","doc":["Operator file: Ch'en_alt"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"saileach-race-en","kind":"field","q":"What is the race of Saileach?","doc":["Operator file: Saileach"],"any":["Draco"],"seen":false,"lang":"en"}
+{"id":"saileach-birth-en","kind":"field","q":"Where was Saileach born?","doc":["Operator file: Saileach"],"any":["Victoria"],"seen":false,"lang":"en"}
+{"id":"saileach-gender-en","kind":"field","q":"What gender is Saileach?","doc":["Operator file: Saileach"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"saileach-race-ru","kind":"field","q":"Какая раса у Saileach?","doc":["Operator file: Saileach"],"any":["Draco"],"seen":false,"lang":"ru"}
+{"id":"saileach-birth-ru","kind":"field","q":"Откуда родом Saileach?","doc":["Operator file: Saileach"],"any":["Victoria"],"seen":false,"lang":"ru"}
+{"id":"saileach-gender-ru","kind":"field","q":"Какой пол у Saileach?","doc":["Operator file: Saileach"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"fartooth-race-en","kind":"field","q":"What is the race of Fartooth?","doc":["Operator file: Fartooth"],"any":["Kuranta"],"seen":false,"lang":"en"}
+{"id":"fartooth-birth-en","kind":"field","q":"Where was Fartooth born?","doc":["Operator file: Fartooth"],"any":["Kazimierz"],"seen":false,"lang":"en"}
+{"id":"fartooth-gender-en","kind":"field","q":"What gender is Fartooth?","doc":["Operator file: Fartooth"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"fartooth-race-ru","kind":"field","q":"Какая раса у Fartooth?","doc":["Operator file: Fartooth"],"any":["Kuranta"],"seen":false,"lang":"ru"}
+{"id":"fartooth-birth-ru","kind":"field","q":"Откуда родом Fartooth?","doc":["Operator file: Fartooth"],"any":["Kazimierz"],"seen":false,"lang":"ru"}
+{"id":"fartooth-gender-ru","kind":"field","q":"Какой пол у Fartooth?","doc":["Operator file: Fartooth"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"flametail-race-en","kind":"field","q":"What is the race of Flametail?","doc":["Operator file: Flametail"],"any":["Zalak"],"seen":false,"lang":"en"}
+{"id":"flametail-birth-en","kind":"field","q":"Where was Flametail born?","doc":["Operator file: Flametail"],"any":["Kazimierz"],"seen":false,"lang":"en"}
+{"id":"flametail-gender-en","kind":"field","q":"What gender is Flametail?","doc":["Operator file: Flametail"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"flametail-race-ru","kind":"field","q":"Какая раса у Flametail?","doc":["Operator file: Flametail"],"any":["Zalak"],"seen":false,"lang":"ru"}
+{"id":"flametail-birth-ru","kind":"field","q":"Откуда родом Flametail?","doc":["Operator file: Flametail"],"any":["Kazimierz"],"seen":false,"lang":"ru"}
+{"id":"flametail-gender-ru","kind":"field","q":"Какой пол у Flametail?","doc":["Operator file: Flametail"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"nearl_alt-race-en","kind":"field","q":"What is the race of Nearl_alt?","doc":["Operator file: Nearl_alt"],"any":["Kuranta"],"seen":false,"lang":"en"}
+{"id":"nearl_alt-birth-en","kind":"field","q":"Where was Nearl_alt born?","doc":["Operator file: Nearl_alt"],"any":["Kazimierz"],"seen":false,"lang":"en"}
+{"id":"nearl_alt-gender-en","kind":"field","q":"What gender is Nearl_alt?","doc":["Operator file: Nearl_alt"],"any":["Female"],"seen":false,"lang":"en"}
+{"id":"nearl_alt-race-ru","kind":"field","q":"Какая раса у Nearl_alt?","doc":["Operator file: Nearl_alt"],"any":["Kuranta"],"seen":false,"lang":"ru"}
+{"id":"nearl_alt-birth-ru","kind":"field","q":"Откуда родом Nearl_alt?","doc":["Operator file: Nearl_alt"],"any":["Kazimierz"],"seen":false,"lang":"ru"}
+{"id":"nearl_alt-gender-ru","kind":"field","q":"Какой пол у Nearl_alt?","doc":["Operator file: Nearl_alt"],"any":["Female","женский"],"seen":false,"lang":"ru"}
+{"id":"neg-0","kind":"neg","q":"What is the race of Gandalf?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-1","kind":"neg","q":"What is the race of Harry Potter?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-2","kind":"neg","q":"What is the race of Frodo?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-3","kind":"neg","q":"What is the race of Luke Skywalker?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-4","kind":"neg","q":"What is the race of Darth Vader?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-5","kind":"neg","q":"What is the race of Batman?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-6","kind":"neg","q":"What is the race of Spider-Man?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-7","kind":"neg","q":"What is the race of Naruto?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-8","kind":"neg","q":"What is the race of Goku?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-9","kind":"neg","q":"What is the race of Sherlock Holmes?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-10","kind":"neg","q":"What is the race of Iron Man?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-11","kind":"neg","q":"What is the race of Superman?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-12","kind":"neg","q":"What is the race of Legolas?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-13","kind":"neg","q":"What is the race of Aragorn?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
+{"id":"neg-14","kind":"neg","q":"What is the race of Sauron?","doc":[],"any":[],"no_answer":true,"seen":false,"lang":"en"}
