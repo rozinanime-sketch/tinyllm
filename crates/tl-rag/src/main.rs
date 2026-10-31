@@ -208,23 +208,38 @@ fn run(args: Vec<String>) -> Result<()> {
                 other => return Err(format!("unknown --backend '{other}' (own or openai)\n{USAGE}").into()),
             };
 
+            let mut translator = tl_rag::translate::Translator::load_default();
+            if let Some(t) = translator.as_mut().filter(|_| gpu) {
+                t.model.to_gpu()?;
+            }
+
             // тексты игры английские. Внешняя LLM переводит русский вопрос сама; для своей
             // модели русские имена заменяются английскими (так она и обучалась), а к вопросу
             // для поиска дописываются английские слова из словаря
-            let text = if backend == "own" {
+            let (query_text, prompt_question) = if backend == "own" {
                 let normalized = index.names(&collection)?.normalize(&text);
                 if normalized != text {
                     eprintln!("question: {normalized}");
                 }
-                normalized
+                let searched = match &translator {
+                    Some(t) => t.translate_many(&[&normalized]).pop().unwrap_or_else(|| normalized.clone()),
+                    None => normalized.clone(),
+                };
+                let prompt_q = match tl_rag::translate::lang_of(&normalized) {
+                    Some(lang) if translator.is_some() && searched != normalized => {
+                        tl_rag::qa::lang_mark(lang, &searched)
+                    }
+                    _ => normalized,
+                };
+                (searched, prompt_q)
             } else {
-                text
+                (text.clone(), text.clone())
             };
             let query = match (&*backend, needs_translation(&text), dry_run) {
                 ("openai", true, false) => translate_query(&openai(), &text)?,
-                _ => expand_query(&text),
+                _ => expand_query(&query_text),
             };
-            if query != text {
+            if query != text && query != query_text {
                 eprintln!("search query: {query}");
             }
 
@@ -233,7 +248,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 println!("Nothing relevant found in '{collection}'.");
                 return Ok(());
             }
-            let (prompt, used) = answerer.prompt(&text, &query, &hits);
+            let (prompt, used) = answerer.prompt(&prompt_question, &query, &hits);
 
             if !dry_run && answerer.refuses(&query, &used) {
                 println!("{}\n", if needs_translation(&text) { qa::NO_ANSWER_RU } else { qa::NO_ANSWER_EN });
