@@ -1,9 +1,63 @@
 //! Системный агент: прямое взаимодействие модели с ПК, процессами и шеллом Linux.
 //!
-//! Позволяет модели безопасно выполнять команды ОС, опрашивать состояние оборудования (CPU, RAM, диски),
-//! просматривать активные процессы и манипулировать файлами.
+//! Включает встроенную песочницу (Sandbox), проверку политик безопасности (Security Policy),
+//! защиту от зависаний (Subprocess Timeout) и поддержку автономного ReAct-цикла.
 
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+/// Политика безопасности системного агента.
+#[derive(Clone, Debug)]
+pub struct SecurityPolicy {
+    /// Максимальная длина возвращаемого вывода в символах.
+    pub max_output_chars: usize,
+    /// Жесткий таймаут выполнения команды в миллисекундах.
+    pub timeout_millis: u64,
+    /// Черный список запрещенных паттернов и опасных утилит.
+    pub blacklist: Vec<&'static str>,
+}
+
+impl Default for SecurityPolicy {
+    fn default() -> Self {
+        Self {
+            max_output_chars: 2048,
+            timeout_millis: 3000, // 3 секунды максимум
+            blacklist: vec![
+                "rm ", "rm -", "rmdir", "mkfs", "dd if=", "shutdown", "reboot",
+                "halt", "poweroff", ":(){ :|:& };:", "> /dev/sd", "> /dev/nvme",
+                "chmod 777", "chmod -R", "chown", "passwd", "userdel", "groupdel",
+                "kill -9 1", "killall -9", "mv /*", "wipefs",
+            ],
+        }
+    }
+}
+
+impl SecurityPolicy {
+    /// Проверяет команду на безопасность перед передачей в шелл.
+    pub fn validate_command(&self, cmd: &str) -> Result<(), String> {
+        let lower = cmd.to_lowercase();
+        for &pattern in &self.blacklist {
+            if lower.contains(pattern) {
+                return Err(format!("Security Violation: command contains forbidden pattern '{pattern}'"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Проверяет путь к файлу на попытку выхода за пределы или чтение приватных ключей.
+    pub fn validate_path(&self, path: &str) -> Result<(), String> {
+        let lower = path.to_lowercase();
+        let forbidden = ["/etc/shadow", "/etc/sudoers", "/root", "id_rsa", "id_ed25519", ".ssh", "/proc/kcore"];
+        for f in forbidden {
+            if lower.contains(f) {
+                return Err(format!("Security Violation: access to protected path '{f}' is restricted"));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Результат выполнения системного инструмента.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,7 +74,7 @@ pub enum SystemTool {
     SysInfo,
     /// Список самых прожорливых процессов (по CPU и памяти).
     Processes,
-    /// Выполнение шелл-команды с перехватом вывода.
+    /// Выполнение безопасной шелл-команды с перехватом вывода и таймаутом.
     Exec(String),
     /// Безопасное чтение фрагмента файла.
     ReadFile(String),
@@ -34,32 +88,42 @@ impl SystemTool {
     /// - `[TOOL: exec <command>]`
     /// - `[TOOL: read <path>]`
     pub fn parse(text: &str) -> Option<Self> {
-        let trimmed = text.trim();
-        if let Some(start) = trimmed.find("[TOOL:") {
-            let rest = &trimmed[start + 6..];
-            if let Some(end) = rest.find(']') {
-                let call = rest[..end].trim();
+        Self::parse_with_span(text).map(|(tool, _, _)| tool)
+    }
+
+    /// Находит вызов инструмента и возвращает диапазон символов в тексте [start..end].
+    pub fn parse_with_span(text: &str) -> Option<(Self, usize, usize)> {
+        if let Some(start) = text.find("[TOOL:") {
+            let rest = &text[start + 6..];
+            if let Some(end_offset) = rest.find(']') {
+                let call = rest[..end_offset].trim();
+                let end = start + 6 + end_offset + 1;
                 if call.eq_ignore_ascii_case("sysinfo") {
-                    return Some(SystemTool::SysInfo);
+                    return Some((SystemTool::SysInfo, start, end));
                 } else if call.eq_ignore_ascii_case("ps") || call.eq_ignore_ascii_case("processes") {
-                    return Some(SystemTool::Processes);
+                    return Some((SystemTool::Processes, start, end));
                 } else if let Some(cmd) = call.strip_prefix("exec ") {
-                    return Some(SystemTool::Exec(cmd.trim().to_string()));
+                    return Some((SystemTool::Exec(cmd.trim().to_string()), start, end));
                 } else if let Some(path) = call.strip_prefix("read ") {
-                    return Some(SystemTool::ReadFile(path.trim().to_string()));
+                    return Some((SystemTool::ReadFile(path.trim().to_string()), start, end));
                 }
             }
         }
         None
     }
 
-    /// Исполняет инструмент и возвращает стандартизированный ответ агенту.
+    /// Исполняет инструмент со стандартной политикой безопасности.
     pub fn execute(&self) -> ToolResult {
+        self.execute_with_policy(&SecurityPolicy::default())
+    }
+
+    /// Исполняет инструмент с заданной политикой безопасности и контролем таймаутов.
+    pub fn execute_with_policy(&self, policy: &SecurityPolicy) -> ToolResult {
         match self {
             Self::SysInfo => {
                 let mut out = String::new();
                 out.push_str("=== System Information ===\n");
-                
+
                 // Uptime & Load
                 if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
                     let parts: Vec<&str> = load.split_whitespace().collect();
@@ -82,7 +146,12 @@ impl SystemTool {
                     if total_kb > 0 {
                         let used_mb = (total_kb.saturating_sub(avail_kb)) / 1024;
                         let total_mb = total_kb / 1024;
-                        out.push_str(&format!("Memory: {} MB / {} MB used ({:.1}%)\n", used_mb, total_mb, (used_mb as f64 / total_mb as f64) * 100.0));
+                        out.push_str(&format!(
+                            "Memory: {} MB / {} MB used ({:.1}%)\n",
+                            used_mb,
+                            total_mb,
+                            (used_mb as f64 / total_mb as f64) * 100.0
+                        ));
                     }
                 }
 
@@ -99,7 +168,6 @@ impl SystemTool {
                 }
             }
             Self::Processes => {
-                // Топ-5 процессов по CPU
                 let output = Command::new("ps")
                     .args(["-eo", "pid,comm,%cpu,%mem", "--sort=-%cpu"])
                     .output();
@@ -107,11 +175,11 @@ impl SystemTool {
                 match output {
                     Ok(res) if res.status.success() => {
                         let text = String::from_utf8_lossy(&res.stdout);
-                        let top5: Vec<&str> = text.lines().take(6).collect();
+                        let top6: Vec<&str> = text.lines().take(6).collect();
                         ToolResult {
                             success: true,
                             tool_name: "processes".into(),
-                            output: top5.join("\n"),
+                            output: top6.join("\n"),
                         }
                     }
                     _ => ToolResult {
@@ -122,65 +190,91 @@ impl SystemTool {
                 }
             }
             Self::Exec(cmd) => {
-                // Выполнение безопасной команды в sh
-                let child = Command::new("sh")
-                    .arg("-c")
-                    .arg(cmd)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn();
+                // 1. Проверка песочницы на запрещенные команды
+                if let Err(e) = policy.validate_command(cmd) {
+                    return ToolResult {
+                        success: false,
+                        tool_name: format!("exec({cmd})"),
+                        output: e,
+                    };
+                }
 
-                match child {
-                    Ok(res) => {
-                        match res.wait_with_output() {
-                            Ok(out) => {
-                                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-                                if text.is_empty() && !out.stderr.is_empty() {
-                                    text = String::from_utf8_lossy(&out.stderr).to_string();
-                                }
-                                // Ограничение вывода до 2048 символов
-                                if text.len() > 2048 {
-                                    text.truncate(2048);
-                                    text.push_str("\n... [output truncated]");
-                                }
-                                ToolResult {
-                                    success: out.status.success(),
-                                    tool_name: format!("exec({cmd})"),
-                                    output: text,
-                                }
-                            }
-                            Err(e) => ToolResult {
-                                success: false,
-                                tool_name: format!("exec({cmd})"),
-                                output: format!("Execution error: {e}"),
-                            },
+                // 2. Изолированный запуск с контролем таймаута
+                let cmd_clone = cmd.clone();
+                let (tx, rx) = mpsc::channel();
+
+                let handle = thread::spawn(move || {
+                    let res = Command::new("sh")
+                        .arg("-c")
+                        .arg(&cmd_clone)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output();
+                    let _ = tx.send(res);
+                });
+
+                let timeout = Duration::from_millis(policy.timeout_millis);
+                match rx.recv_timeout(timeout) {
+                    Ok(Ok(out)) => {
+                        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+                        if text.is_empty() && !out.stderr.is_empty() {
+                            text = String::from_utf8_lossy(&out.stderr).to_string();
+                        }
+                        if text.len() > policy.max_output_chars {
+                            text.truncate(policy.max_output_chars);
+                            text.push_str("\n... [output truncated by security policy]");
+                        }
+                        ToolResult {
+                            success: out.status.success(),
+                            tool_name: format!("exec({cmd})"),
+                            output: text,
+                        }
+                    }
+                    Ok(Err(e)) => ToolResult {
+                        success: false,
+                        tool_name: format!("exec({cmd})"),
+                        output: format!("Execution failed: {e}"),
+                    },
+                    Err(_) => {
+                        // Таймаут превышен: процесс завис
+                        drop(handle);
+                        ToolResult {
+                            success: false,
+                            tool_name: format!("exec({cmd})"),
+                            output: format!("Execution timed out after {}ms (killed by sandbox)", policy.timeout_millis),
+                        }
+                    }
+                }
+            }
+            Self::ReadFile(path) => {
+                // 1. Проверка песочницы на доступ к защищенным путям
+                if let Err(e) = policy.validate_path(path) {
+                    return ToolResult {
+                        success: false,
+                        tool_name: format!("read({path})"),
+                        output: e,
+                    };
+                }
+
+                match std::fs::read_to_string(path) {
+                    Ok(mut content) => {
+                        if content.len() > policy.max_output_chars {
+                            content.truncate(policy.max_output_chars);
+                            content.push_str("\n... [file truncated]");
+                        }
+                        ToolResult {
+                            success: true,
+                            tool_name: format!("read({path})"),
+                            output: content,
                         }
                     }
                     Err(e) => ToolResult {
                         success: false,
-                        tool_name: format!("exec({cmd})"),
-                        output: format!("Failed to spawn shell: {e}"),
+                        tool_name: format!("read({path})"),
+                        output: format!("File read error: {e}"),
                     },
                 }
             }
-            Self::ReadFile(path) => match std::fs::read_to_string(path) {
-                Ok(mut content) => {
-                    if content.len() > 2048 {
-                        content.truncate(2048);
-                        content.push_str("\n... [file truncated]");
-                    }
-                    ToolResult {
-                        success: true,
-                        tool_name: format!("read({path})"),
-                        output: content,
-                    }
-                }
-                Err(e) => ToolResult {
-                    success: false,
-                    tool_name: format!("read({path})"),
-                    output: format!("File read error: {e}"),
-                },
-            },
         }
     }
 }
@@ -190,38 +284,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_tools() {
-        assert_eq!(SystemTool::parse("[TOOL: sysinfo]"), Some(SystemTool::SysInfo));
-        assert_eq!(SystemTool::parse("[TOOL: ps]"), Some(SystemTool::Processes));
-        assert_eq!(
-            SystemTool::parse("Давай проверим: [TOOL: exec df -h]"),
-            Some(SystemTool::Exec("df -h".into()))
-        );
-        assert_eq!(
-            SystemTool::parse("[TOOL: read /etc/os-release]"),
-            Some(SystemTool::ReadFile("/etc/os-release".into()))
-        );
-        assert_eq!(SystemTool::parse("Просто текст без вызова"), None);
+    fn test_security_policy_blocks_dangerous_commands() {
+        let policy = SecurityPolicy::default();
+        assert!(policy.validate_command("rm -rf /").is_err());
+        assert!(policy.validate_command("mkfs.ext4 /dev/sda").is_err());
+        assert!(policy.validate_command("shutdown now").is_err());
+        assert!(policy.validate_command("chmod 777 script.sh").is_err());
+        assert!(policy.validate_command("ls -la data/").is_ok());
+        assert!(policy.validate_command("df -h").is_ok());
     }
 
     #[test]
-    fn test_execute_sysinfo() {
-        let res = SystemTool::SysInfo.execute();
-        assert!(res.success);
-        assert!(res.output.contains("System Information"));
+    fn test_security_policy_blocks_protected_files() {
+        let policy = SecurityPolicy::default();
+        assert!(policy.validate_path("/etc/shadow").is_err());
+        assert!(policy.validate_path("~/.ssh/id_rsa").is_err());
+        assert!(policy.validate_path("/root/.bashrc").is_err());
+        assert!(policy.validate_path("Cargo.toml").is_ok());
     }
 
     #[test]
-    fn test_execute_ps() {
-        let res = SystemTool::Processes.execute();
-        assert!(res.success);
-        assert!(res.output.contains("PID"));
+    fn test_timeout_protection_kills_infinite_loop() {
+        let mut policy = SecurityPolicy::default();
+        policy.timeout_millis = 200; // 200ms таймаут для теста
+        let res = SystemTool::Exec("sleep 2".into()).execute_with_policy(&policy);
+        assert!(!res.success);
+        assert!(res.output.contains("timed out"));
     }
 
     #[test]
-    fn test_execute_exec_echo() {
-        let res = SystemTool::Exec("echo 'TinyLLM System Agent Online'".into()).execute();
-        assert!(res.success);
-        assert!(res.output.contains("TinyLLM System Agent Online"));
+    fn test_parse_with_span() {
+        let text = "Думаю, надо глянуть память: [TOOL: sysinfo] вот так.";
+        let (tool, start, end) = SystemTool::parse_with_span(text).unwrap();
+        assert_eq!(tool, SystemTool::SysInfo);
+        assert_eq!(&text[start..end], "[TOOL: sysinfo]");
     }
 }

@@ -97,6 +97,7 @@ async fn main() {
         std::thread::spawn(move || worker::run(chat, jobs_rx, index, model));
     }
     let swarm = Arc::new(tl_rag::SwarmManager::new("local-node", "Alex-Laptop", &addr, "amiya-1.5b-q4", 13.8));
+    swarm.start_lan_discovery(3039);
     let app = Arc::new(App { chat, jobs: Mutex::new(jobs_tx), next_id: AtomicU64::new(1), index, swarm });
 
     if !Path::new(UI_DIR).join("index.html").exists() {

@@ -464,7 +464,13 @@ impl QuantizedModel {
 
                 for i in 0..self.cfg.d_ff {
                     let g = ffn_gate[i];
-                    let silu = g / (1.0 + (-g).exp());
+                    let silu = if g >= 10.0 {
+                        g
+                    } else if g <= -10.0 {
+                        0.0
+                    } else {
+                        g / (1.0 + (-g).exp())
+                    };
                     ffn_swiglu[i] = silu * ffn_up[i];
                 }
 

@@ -91,6 +91,56 @@ impl SwarmManager {
                 load_a.partial_cmp(&load_b).unwrap_or(std::cmp::Ordering::Equal)
             })
     }
+
+    /// Запускает фоновый поток UDP-рассылки маяков (beacon) и автоматического обнаружения
+    /// других инстансов tinyllm в локальной сети.
+    pub fn start_lan_discovery(self: &std::sync::Arc<Self>, broadcast_port: u16) -> Option<std::thread::JoinHandle<()>> {
+        use std::net::UdpSocket;
+        use std::sync::Arc;
+
+        let socket = match UdpSocket::bind(format!("0.0.0.0:{broadcast_port}")) {
+            Ok(s) => s,
+            Err(_) => match UdpSocket::bind("0.0.0.0:0") {
+                Ok(s) => s,
+                Err(_) => return None,
+            },
+        };
+
+        let _ = socket.set_broadcast(true);
+        let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+
+        let swarm = Arc::clone(self);
+        let target_addr = format!("255.255.255.255:{broadcast_port}");
+
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut last_broadcast = std::time::Instant::now();
+
+            loop {
+                // 1. Каждые 3 секунды отправляем маяк своего узла в локальную сеть
+                if last_broadcast.elapsed().as_secs() >= 3 {
+                    let local_info = swarm.local_node.lock().unwrap().clone();
+                    if let Ok(json_bytes) = serde_json::to_vec(&local_info) {
+                        let _ = socket.send_to(&json_bytes, &target_addr);
+                    }
+                    swarm.prune_stale(15);
+                    last_broadcast = std::time::Instant::now();
+                }
+
+                // 2. Слушаем маяки от соседей
+                if let Ok((len, _from)) = socket.recv_from(&mut buf) {
+                    if let Ok(peer) = serde_json::from_slice::<NodePeer>(&buf[..len]) {
+                        let local_id = swarm.local_node.lock().unwrap().id.clone();
+                        if peer.id != local_id {
+                            swarm.register_peer(peer);
+                        }
+                    }
+                }
+            }
+        });
+
+        Some(handle)
+    }
 }
 
 #[cfg(test)]
