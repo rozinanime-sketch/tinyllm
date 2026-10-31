@@ -159,8 +159,8 @@ impl Collection {
                 chunks.push(Chunk { doc: infos.len() - 1, lower: text.to_lowercase(), text, n_words });
             }
         }
-        // обратный индекс: фрагменты режутся по потокам, списки сливаются по порядку
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // обратный индекс: фрагменты режутся по потокам (ограничено min(2), чтобы избежать OOM на больших корпусах)
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(2);
         let per = chunks.len().div_ceil(threads.max(1)).max(1);
         let parts: Vec<HashMap<String, Vec<(u32, u32)>>> = std::thread::scope(|s| {
             let workers: Vec<_> = chunks
