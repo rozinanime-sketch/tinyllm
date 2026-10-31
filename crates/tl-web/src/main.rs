@@ -39,6 +39,7 @@ struct App {
     next_id: AtomicU64,
     /// Хранилище документов и индекс поиска: общие для чата и вкладки «Данные».
     index: Arc<Mutex<tl_rag::Index>>,
+    swarm: Arc<tl_rag::SwarmManager>,
 }
 
 type Shared = State<Arc<App>>;
@@ -95,7 +96,8 @@ async fn main() {
         let (chat, index) = (chat.clone(), index.clone());
         std::thread::spawn(move || worker::run(chat, jobs_rx, index, model));
     }
-    let app = Arc::new(App { chat, jobs: Mutex::new(jobs_tx), next_id: AtomicU64::new(1), index });
+    let swarm = Arc::new(tl_rag::SwarmManager::new("local-node", "Alex-Laptop", &addr, "amiya-1.5b-q4", 13.8));
+    let app = Arc::new(App { chat, jobs: Mutex::new(jobs_tx), next_id: AtomicU64::new(1), index, swarm });
 
     if !Path::new(UI_DIR).join("index.html").exists() {
         eprintln!("note: {UI_DIR} is missing — build the page with `trunk build --release` in crates/tl-web-ui");
@@ -117,6 +119,10 @@ async fn main() {
         .route("/api/data/stats", get(data_stats))
         .route("/api/data/search", get(data_search))
         .route("/api/data/aliases", get(data_aliases))
+        .route("/api/swarm/peers", get(swarm_peers))
+        .route("/api/swarm/ping", post(swarm_ping))
+        .route("/api/agent/sysinfo", get(agent_sysinfo))
+        .route("/api/agent/ps", get(agent_ps))
         .nest_service("/avatars", ServeDir::new("data/avatars"))
         .nest_service("/lore-images", ServeDir::new("data/lore_images"))
         .fallback_service(ui)
@@ -376,4 +382,53 @@ async fn data_aliases(State(app): Shared, Query(q): Query<HashMap<String, String
         Ok(rows.into_iter().map(|(alias, canonical, kind, verified)| Alias { alias, canonical, kind, verified }).collect())
     })
     .await
+}
+
+// ---------------------------------------------------------------------------
+// P2P Swarm & Системный агент
+// ---------------------------------------------------------------------------
+
+async fn swarm_peers(State(app): Shared) -> Json<Vec<tl_rag::NodePeer>> {
+    Json(app.swarm.list_active_peers(60))
+}
+
+#[derive(serde::Deserialize)]
+struct PeerPingReq {
+    id: String,
+    name: String,
+    endpoint: String,
+    model: String,
+    tok_per_sec: f32,
+    active_requests: usize,
+}
+
+async fn swarm_ping(State(app): Shared, Json(req): Json<PeerPingReq>) -> Json<serde_json::Value> {
+    app.swarm.register_peer(tl_rag::NodePeer {
+        id: req.id,
+        name: req.name,
+        endpoint: req.endpoint,
+        model: req.model,
+        tok_per_sec: req.tok_per_sec,
+        active_requests: req.active_requests,
+        last_seen_epoch_sec: 0,
+    });
+    Json(serde_json::json!({"status": "ok", "registered": true}))
+}
+
+async fn agent_sysinfo() -> Json<serde_json::Value> {
+    let res = tl_rag::SystemTool::SysInfo.execute();
+    Json(serde_json::json!({
+        "success": res.success,
+        "tool": res.tool_name,
+        "output": res.output,
+    }))
+}
+
+async fn agent_ps() -> Json<serde_json::Value> {
+    let res = tl_rag::SystemTool::Processes.execute();
+    Json(serde_json::json!({
+        "success": res.success,
+        "tool": res.tool_name,
+        "output": res.output,
+    }))
 }

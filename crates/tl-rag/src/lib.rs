@@ -17,14 +17,20 @@ pub mod names;
 pub mod own;
 pub mod qa;
 pub mod text;
+pub mod tools;
+pub mod memory;
+pub mod swarm;
 pub mod translate;
 
 pub use chunk::{chunk_document, ChunkConfig};
 pub use graph::{LoreGraph, Relation, CANONICAL_GRAPH};
 pub use index::{Hit, Index, SemanticIndex};
 pub use llm::{Generator, OpenAiCompatible};
+pub use memory::{DialogueMemory, DialogueTurn, MemorySnippet};
 pub use names::Names;
 pub use own::{ModelBackend, OwnModel};
+pub use swarm::{NodePeer, SwarmManager};
+pub use tools::{SystemTool, ToolResult};
 
 /// Есть ли в тексте кириллица (язык отказа: русский вопрос — русский ответ).
 pub fn is_cyrillic_text(s: &str) -> bool {

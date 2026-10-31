@@ -760,6 +760,7 @@ dependencies = [
 name = "tl-rag"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "tl-boost",
  "tl-data",

@@ -6,16 +6,22 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use tl_model::{greedy_no_repeat, QuantizedSession, Session};
 use tl_rag::qa::compress;
-use tl_rag::{expand_query, Answerer, Index, ModelBackend, OwnModel};
+use tl_rag::{expand_query, Answerer, DialogueMemory, Index, ModelBackend, OwnModel, SystemTool};
 use tl_web_api::{ChatEvent, ChatMessage, Source};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::COLLECTION;
+
+static MEMORY: OnceLock<DialogueMemory> = OnceLock::new();
+
+pub fn memory() -> &'static DialogueMemory {
+    MEMORY.get_or_init(|| DialogueMemory::new("data/store/dialogue_history.jsonl", 10))
+}
 
 enum ActiveSession<'a> {
     Full(Session<'a>),
@@ -77,6 +83,11 @@ impl Chat {
             done = Some(m.clone());
         }
         if let Some(m) = done {
+            // Сохраняем в долговременную память диалога 24/7 (O(1) RAM)
+            if m.error.is_none() && !m.answer.is_empty() {
+                memory().push("user", &m.question);
+                memory().push("assistant", &m.answer);
+            }
             let _ = self.events.send(ChatEvent::Done(m));
         }
     }
@@ -248,6 +259,30 @@ fn prepare_request(
     own: &'static OwnModel,
     index: &Mutex<Index>,
 ) -> Result<Option<ActiveRequest>, String> {
+    // 0. Проверка системных инструментов агента (Tool Calling)
+    let tool_call = SystemTool::parse(question).or_else(|| {
+        let t = question.trim();
+        if t == "/sysinfo" || t.eq_ignore_ascii_case("sysinfo") {
+            Some(SystemTool::SysInfo)
+        } else if t == "/ps" || t.eq_ignore_ascii_case("ps") {
+            Some(SystemTool::Processes)
+        } else if let Some(cmd) = t.strip_prefix("/exec ") {
+            Some(SystemTool::Exec(cmd.to_string()))
+        } else if let Some(path) = t.strip_prefix("/read ") {
+            Some(SystemTool::ReadFile(path.to_string()))
+        } else {
+            None
+        }
+    });
+
+    if let Some(tool) = tool_call {
+        let res = tool.execute();
+        let formatted = format!("🛠️ **[System Agent Tool: {}]**\n```\n{}\n```", res.tool_name, res.output.trim());
+        chat.update(id, ChatEvent::Token { id, text: formatted.clone() }, |m| m.answer.push_str(&formatted));
+        chat.finish(id, None);
+        return Ok(None);
+    }
+
     // индекс занят только на время поиска: вкладка «Данные» не ждёт генерацию ответа
     let (normalized, query, hits) = {
         let mut index = index.lock().unwrap();
