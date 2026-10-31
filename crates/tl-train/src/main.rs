@@ -309,19 +309,38 @@ fn run(args: Vec<String>) -> Result<()> {
                     qmodel = qmodel.with_bypass_tau(bypass_tau);
                 }
                 let t0 = std::time::Instant::now();
-                let generated = qmodel.generate(&prompt_ids, max_new, eot);
-                for &id in &generated {
-                    out.push(tok.token_bytes(id as u32));
+                if speculative {
+                    let mut session = tl_model::QuantizedSession::new(&qmodel);
+                    session.feed(&prompt_ids);
+                    let (generated, steps) = session.generate_with_lookup_cb(max_new, eot, 3, 5, |id| {
+                        out.push(tok.token_bytes(id as u32));
+                    });
+                    out.flush();
+                    println!();
+                    let elapsed = t0.elapsed().as_secs_f32();
+                    eprintln!(
+                        "[Q4_0 speculative PLD: {} tokens in {} passes in {:.2}s ({:.1} tok/s, {:.2} tok/pass)]",
+                        generated.len(),
+                        steps,
+                        elapsed,
+                        generated.len() as f32 / elapsed.max(0.001),
+                        generated.len() as f32 / steps.max(1) as f32
+                    );
+                } else {
+                    let generated = qmodel.generate(&prompt_ids, max_new, eot);
+                    for &id in &generated {
+                        out.push(tok.token_bytes(id as u32));
+                    }
+                    out.flush();
+                    println!();
+                    let elapsed = t0.elapsed().as_secs_f32();
+                    eprintln!(
+                        "[Q4_0 in-place inference: generated {} tokens in {:.2}s ({:.1} tok/s)]",
+                        generated.len(),
+                        elapsed,
+                        generated.len() as f32 / elapsed.max(0.001)
+                    );
                 }
-                out.flush();
-                println!();
-                let elapsed = t0.elapsed().as_secs_f32();
-                eprintln!(
-                    "[Q4_0 in-place inference: generated {} tokens in {:.2}s ({:.1} tok/s)]",
-                    generated.len(),
-                    elapsed,
-                    generated.len() as f32 / elapsed.max(0.001)
-                );
             } else if speculative {
                 let model = Model::load(model_path)?;
                 let mut session = Session::new(&model);

@@ -423,6 +423,24 @@ impl LayerCache {
             self.len = new_len;
         }
     }
+
+    /// Применяет политику StreamingLLM (Attention Sinks):
+    /// Сохраняет первые `sink_tokens` (якоря внимания) и скользящее окно последних `window_tokens`,
+    /// гарантируя фиксированный расход памяти O(1) бесконечно 24/7.
+    pub fn evict_streaming(&mut self, sink_tokens: usize, window_tokens: usize) {
+        if self.len <= sink_tokens + window_tokens {
+            return;
+        }
+        let evict_count = self.len - sink_tokens - window_tokens;
+        let hd = self.head_dim;
+        for h in 0..self.heads {
+            let start = sink_tokens * hd;
+            let end = start + evict_count * hd;
+            self.k[h].drain(start..end);
+            self.v[h].drain(start..end);
+        }
+        self.len -= evict_count;
+    }
 }
 
 /// KV-кэш всей модели: генерация нового токена не пересчитывает весь контекст.
@@ -449,6 +467,13 @@ impl KvCache {
             l.truncate(new_len);
         }
         self.copy.truncate(new_len, copy_dim);
+    }
+
+    /// Применяет политику StreamingLLM (Attention Sinks) ко всем слоям модели.
+    pub fn evict_streaming(&mut self, sink_tokens: usize, window_tokens: usize) {
+        for l in &mut self.layers {
+            l.evict_streaming(sink_tokens, window_tokens);
+        }
     }
 
     /// Сколько токенов уже в кэше.

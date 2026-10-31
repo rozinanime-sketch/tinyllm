@@ -118,3 +118,39 @@ fn adaptive_bypass_tau_works() {
     assert_eq!(logits_byp.len(), cfg.vocab_size);
     assert!(!logits_byp.iter().any(|v| v.is_nan()));
 }
+
+#[test]
+fn quantized_session_attention_sinks_evicts_streaming() {
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel = QuantizedModel::from_model(&model);
+    let mut session = tl_model::QuantizedSession::new(&qmodel);
+
+    // Скармливаем больше токенов, чем окно
+    let tokens = vec![5; 30];
+    session.feed(&tokens);
+    assert_eq!(session.tokens().len(), 30);
+    assert_eq!(session.cache.len(), 30);
+
+    // Применяем Attention Sinks (4 якоря + 10 токенов окно = 14)
+    session.cache.evict_streaming(4, 10);
+    assert_eq!(session.cache.len(), 14);
+
+    // Модель продолжает работать корректно после вытеснения
+    let logits = session.feed(&[42]);
+    assert_eq!(logits.len(), cfg.vocab_size);
+    assert!(!logits.iter().any(|v| v.is_nan()));
+}
+
+#[test]
+fn quantized_session_speculative_lookup_roundtrip() {
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel = QuantizedModel::from_model(&model);
+    let mut session = tl_model::QuantizedSession::new(&qmodel);
+
+    session.feed(&[1, 2, 3, 4, 1, 2]);
+    let (out, steps) = session.generate_with_lookup_cb(5, None, 2, 3, |_| {});
+    assert_eq!(out.len(), 5);
+    assert!(steps > 0);
+}
