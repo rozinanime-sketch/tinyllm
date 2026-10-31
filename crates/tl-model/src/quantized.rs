@@ -455,3 +455,44 @@ impl QuantizedModel {
         self.rope.apply_to_slice(x, pos, n_heads);
     }
 }
+
+/// Сеанс генерации для квантованной модели Q4_0 с пошаговым обновлением KV-кэша.
+pub struct QuantizedSession<'m> {
+    pub model: &'m QuantizedModel,
+    pub cache: KvCache,
+    pub tokens: Vec<usize>,
+    pub last_logits: Option<Vec<f32>>,
+}
+
+impl<'m> QuantizedSession<'m> {
+    pub fn new(model: &'m QuantizedModel) -> Self {
+        Self {
+            model,
+            cache: KvCache::new(&model.cfg),
+            tokens: Vec::new(),
+            last_logits: None,
+        }
+    }
+
+    pub fn tokens(&self) -> &[usize] {
+        &self.tokens
+    }
+
+    pub fn rollback(&mut self, new_len: usize) {
+        if new_len < self.tokens.len() {
+            self.tokens.truncate(new_len);
+            self.cache.truncate(new_len, self.model.cfg.head_dim());
+        }
+    }
+
+    pub fn feed(&mut self, new_tokens: &[usize]) -> Vec<f32> {
+        let mut logits = vec![0.0f32; self.model.cfg.vocab_size];
+        for &tok in new_tokens {
+            let pos = self.tokens.len();
+            self.tokens.push(tok);
+            self.model.forward_step(tok, &mut self.cache, pos, &mut logits);
+        }
+        self.last_logits = Some(logits.clone());
+        logits
+    }
+}

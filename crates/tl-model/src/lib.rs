@@ -29,7 +29,7 @@ pub use copy::CopyHead;
 pub use grammar::{JsonGrammar, FsmState};
 pub use lookup::PromptLookup;
 pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, PagedSession, DEFAULT_BLOCK_SIZE};
-pub use quantized::QuantizedModel;
+pub use quantized::{QuantizedModel, QuantizedSession};
 pub use tl_nn::RopeScaling;
 use copy::CopyCache;
 

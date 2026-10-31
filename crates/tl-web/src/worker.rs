@@ -9,13 +9,27 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tl_model::{greedy_no_repeat, Session};
+use tl_model::{greedy_no_repeat, QuantizedSession, Session};
 use tl_rag::qa::compress;
-use tl_rag::{expand_query, Answerer, Index, OwnModel};
+use tl_rag::{expand_query, Answerer, Index, ModelBackend, OwnModel};
 use tl_web_api::{ChatEvent, ChatMessage, Source};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::COLLECTION;
+
+enum ActiveSession<'a> {
+    Full(Session<'a>),
+    Quant(QuantizedSession<'a>),
+}
+
+impl<'a> ActiveSession<'a> {
+    fn feed(&mut self, new_tokens: &[usize]) -> Vec<f32> {
+        match self {
+            Self::Full(s) => s.feed(new_tokens),
+            Self::Quant(s) => s.feed(new_tokens),
+        }
+    }
+}
 
 pub enum Job {
     Ask { id: u64 },
@@ -71,7 +85,7 @@ impl Chat {
 /// Состояние одного активного запроса внутри continuous batch.
 struct ActiveRequest {
     id: u64,
-    session: Session<'static>,
+    session: ActiveSession<'static>,
     out_tokens: Vec<usize>,
     cur_logits: Vec<f32>,
     pending: Vec<u8>,
@@ -288,7 +302,10 @@ fn prepare_request(
     // Инициализация KV-кэша и префилл промпта
     let eot = own.tok.special_id("<|endoftext|>").map(|t| t as usize);
     let ids: Vec<usize> = own.tok.encode(&prompt).into_iter().map(|t| t as usize).collect();
-    let mut session = Session::new(&own.model);
+    let mut session = match &own.backend {
+        ModelBackend::Full(m) => ActiveSession::Full(Session::new(m)),
+        ModelBackend::Quant(qm) => ActiveSession::Quant(QuantizedSession::new(qm)),
+    };
     let cur_logits = session.feed(&ids);
 
     Ok(Some(ActiveRequest {

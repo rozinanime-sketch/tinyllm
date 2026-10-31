@@ -24,7 +24,7 @@ pub use graph::{LoreGraph, Relation, CANONICAL_GRAPH};
 pub use index::{Hit, Index, SemanticIndex};
 pub use llm::{Generator, OpenAiCompatible};
 pub use names::Names;
-pub use own::OwnModel;
+pub use own::{ModelBackend, OwnModel};
 
 /// Есть ли в тексте кириллица (язык отказа: русский вопрос — русский ответ).
 pub fn is_cyrillic_text(s: &str) -> bool {

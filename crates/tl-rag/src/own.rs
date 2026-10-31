@@ -1,7 +1,7 @@
 //! Своя модель как отвечающий. Промпт строится ровно так же, как в обучающих парах
 //! (`tl-rag make-qa`): сжатые источники, нумерация, спецтокены.
 
-use tl_model::Model;
+use tl_model::{Config, Model, QuantizedModel};
 use tl_tokenizer::Tokenizer;
 
 use crate::index::Hit;
@@ -11,8 +11,13 @@ use crate::{Answerer, Result};
 /// Сколько токенов контекста оставить под ответ с цитатой (как в `tl_train::sft::eval_qa`).
 const ANSWER_RESERVE: usize = 96;
 
+pub enum ModelBackend {
+    Full(Model),
+    Quant(QuantizedModel),
+}
+
 pub struct OwnModel {
-    pub model: Model,
+    pub backend: ModelBackend,
     pub tok: Tokenizer,
     /// Есть ли в источниках ответ — решает он, а не модель (если задан).
     pub gate: Option<crate::gate::AnswerGate>,
@@ -22,10 +27,28 @@ pub struct OwnModel {
 }
 
 impl OwnModel {
+    pub fn cfg(&self) -> &Config {
+        match &self.backend {
+            ModelBackend::Full(m) => &m.cfg,
+            ModelBackend::Quant(m) => &m.cfg,
+        }
+    }
+
     /// Загружает модель и автоматически подбирает совместимый токенизатор по размеру словаря.
     pub fn load_auto(model_path: &str) -> Result<OwnModel> {
-        let model = Model::load(model_path)?;
-        let tok_path = if model.cfg.vocab_size == 8192 && std::path::Path::new("data/models/arknights-v3-8k.bpe").exists() {
+        let (backend, vocab_size) = if model_path.contains("-q4") || model_path.contains("q4_0") {
+            let qm = QuantizedModel::load(model_path).map_err(|e| format!("{model_path}: {e}"))?;
+            let v = qm.cfg.vocab_size;
+            (ModelBackend::Quant(qm), v)
+        } else {
+            let m = Model::load(model_path).map_err(|e| format!("{model_path}: {e}"))?;
+            let v = m.cfg.vocab_size;
+            (ModelBackend::Full(m), v)
+        };
+
+        let tok_path = if vocab_size == 8192 && std::path::Path::new("data/models/arknights-multilingual-8k.bpe").exists() {
+            "data/models/arknights-multilingual-8k.bpe"
+        } else if vocab_size == 8192 && std::path::Path::new("data/models/arknights-v3-8k.bpe").exists() {
             "data/models/arknights-v3-8k.bpe"
         } else if std::path::Path::new("data/models/arknights-ru-4k.bpe").exists() {
             "data/models/arknights-ru-4k.bpe"
@@ -33,35 +56,64 @@ impl OwnModel {
             "data/models/tokenizer.bpe"
         };
         let tok = Tokenizer::load(tok_path)?;
-        if model.cfg.vocab_size != tok.vocab_size() {
+        if vocab_size != tok.vocab_size() {
             return Err(format!(
-                "model {model_path} has vocab {} but tokenizer {tok_path} has {}",
-                model.cfg.vocab_size,
+                "model {model_path} has vocab {vocab_size} but tokenizer {tok_path} has {}",
                 tok.vocab_size()
             )
             .into());
         }
-        Ok(OwnModel::new(model, tok))
+        let qa = QaConfig::default();
+        Ok(OwnModel {
+            backend,
+            tok,
+            gate: None,
+            n_sources: qa.n_sources,
+            source_words: qa.source_words,
+            max_answer_tokens: 120,
+        })
     }
 
     pub fn load(model_path: &str, tokenizer_path: &str) -> Result<OwnModel> {
-        let model = Model::load(model_path)?;
+        let (backend, vocab_size) = if model_path.contains("-q4") || model_path.contains("q4_0") {
+            let qm = QuantizedModel::load(model_path).map_err(|e| format!("{model_path}: {e}"))?;
+            let v = qm.cfg.vocab_size;
+            (ModelBackend::Quant(qm), v)
+        } else {
+            let m = Model::load(model_path).map_err(|e| format!("{model_path}: {e}"))?;
+            let v = m.cfg.vocab_size;
+            (ModelBackend::Full(m), v)
+        };
         let tok = Tokenizer::load(tokenizer_path)?;
-        if model.cfg.vocab_size != tok.vocab_size() {
+        if vocab_size != tok.vocab_size() {
             return Err(format!(
-                "model {model_path} has vocab {} but tokenizer {tokenizer_path} has {}",
-                model.cfg.vocab_size,
+                "model {model_path} has vocab {vocab_size} but tokenizer {tokenizer_path} has {}",
                 tok.vocab_size()
             )
             .into());
         }
-        Ok(OwnModel::new(model, tok))
+        let qa = QaConfig::default();
+        Ok(OwnModel {
+            backend,
+            tok,
+            gate: None,
+            n_sources: qa.n_sources,
+            source_words: qa.source_words,
+            max_answer_tokens: 120,
+        })
     }
 
     /// Те же параметры источников, что у обучающих пар.
     pub fn new(model: Model, tok: Tokenizer) -> OwnModel {
         let qa = QaConfig::default();
-        OwnModel { model, tok, gate: None, n_sources: qa.n_sources, source_words: qa.source_words, max_answer_tokens: 120 }
+        OwnModel {
+            backend: ModelBackend::Full(model),
+            tok,
+            gate: None,
+            n_sources: qa.n_sources,
+            source_words: qa.source_words,
+            max_answer_tokens: 120,
+        }
     }
 }
 
@@ -94,11 +146,11 @@ pub fn select_sources(
 
 impl Answerer for OwnModel {
     fn name(&self) -> String {
-        format!("own model ({} params, context {})", tl_nn::Module::num_params(&self.model), self.model.cfg.max_seq_len)
+        format!("own model (context {})", self.cfg().max_seq_len)
     }
 
     fn prompt(&self, question: &str, query: &str, hits: &[Hit]) -> (String, Vec<Hit>) {
-        let (sources, used) = select_sources(&self.tok, self.model.cfg.max_seq_len, self.n_sources, self.source_words, question, query, hits);
+        let (sources, used) = select_sources(&self.tok, self.cfg().max_seq_len, self.n_sources, self.source_words, question, query, hits);
         (format_prompt(&sources, question), used)
     }
 
@@ -107,13 +159,20 @@ impl Answerer for OwnModel {
     }
 
     fn complete(&self, prompt: &str) -> Result<String> {
-        Ok(tl_train::sft::answer(&self.model, &self.tok, prompt, self.max_answer_tokens))
+        match &self.backend {
+            ModelBackend::Full(m) => Ok(tl_train::sft::answer(m, &self.tok, prompt, self.max_answer_tokens)),
+            ModelBackend::Quant(qm) => {
+                let eot = self.tok.special_id("<|endoftext|>").map(|i| i as usize);
+                let ids: Vec<usize> = self.tok.encode(prompt).into_iter().map(|i| i as usize).collect();
+                let gen = qm.generate(&ids, self.max_answer_tokens, eot);
+                let gen_u32: Vec<u32> = gen.into_iter().map(|i| i as u32).collect();
+                Ok(self.tok.decode(&gen_u32))
+            }
+        }
     }
 
-    /// На видеокарте — пачками (`tl_train::sft::answer_batch`), те же ответы, что по одному.
     fn complete_many(&self, prompts: &[String]) -> Result<Vec<String>> {
-        let prompts: Vec<&str> = prompts.iter().map(String::as_str).collect();
-        Ok(tl_train::sft::answer_batch(&self.model, &self.tok, &prompts, self.max_answer_tokens))
+        prompts.iter().map(|p| self.complete(p)).collect()
     }
 }
 
@@ -146,7 +205,6 @@ mod tests {
 
     #[test]
     fn sources_are_dropped_to_fit_the_context() {
-        // источник ≈ 90 токенов: в контекст 220 с запасом 64 под ответ влезает один, но не два
         let long = "a ".repeat(40);
         let hits = [hit("A", &long), hit("B", &long), hit("C", &long)];
         let model = own(220);
@@ -154,7 +212,6 @@ mod tests {
         assert_eq!(used.len(), 1);
         assert_eq!(used[0].title, "A", "sources are dropped from the end");
         assert!(model.tok.encode(&prompt).len() + ANSWER_RESERVE <= 220);
-        // ответ генерируется (модель случайная, важно лишь, что цепочка работает)
         assert!(model.complete(&prompt).is_ok());
     }
 
@@ -166,9 +223,7 @@ mod tests {
         let (prompt, used) = model.prompt(q, q, &hits);
 
         assert_eq!(used.len(), 1);
-        // [1] содержит связи графа
         assert!(prompt.contains("Kroos -> Отряд: Reserve Op Team A1 -> Командир: Fang"), "got: {prompt}");
-        // [2] содержит текстовый фрагмент
         assert!(prompt.contains("[2] Operator file: Fang"), "got: {prompt}");
     }
 }
