@@ -603,13 +603,8 @@ impl QuantizedModel {
             if pos >= self.cfg.max_seq_len {
                 break;
             }
-            // Жадный выбор argmax
-            let next_tok = logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
+            // Жадный выбор с подавлением циклов и повторений
+            let next_tok = crate::greedy_no_repeat(&logits, &out);
 
             if Some(next_tok) == stop {
                 break;
@@ -689,6 +684,10 @@ impl<'m> QuantizedSession<'m> {
 
     /// Спекулятивное декодирование (Prompt Lookup Decoding) для 4-битной квантованной модели.
     /// Верифицирует суффиксные n-граммы контекста, разгоняя инференс до 25-35+ токенов/сек без потери качества.
+    pub fn generate_with_lookup(&mut self, max_new: usize, stop: Option<usize>, min_match: usize, max_draft: usize) -> (Vec<usize>, usize) {
+        self.generate_with_lookup_cb(max_new, stop, min_match, max_draft, |_| {})
+    }
+
     pub fn generate_with_lookup_cb(
         &mut self,
         max_new: usize,

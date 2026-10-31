@@ -199,7 +199,11 @@ fn run(args: Vec<String>) -> Result<()> {
                 temperature: 0.2,
             };
             let answerer: Box<dyn Answerer> = match backend.as_str() {
-                "own" => Box::new(OwnModel::load(&model_path, &tokenizer_path)?),
+                "own" => {
+                    let mut m = OwnModel::load(&model_path, &tokenizer_path)?;
+                    m.gate = tl_rag::gate::AnswerGate::load_default(index.operator_names(&collection)?);
+                    Box::new(m)
+                }
                 "openai" => Box::new(ExternalLlm(openai())),
                 other => return Err(format!("unknown --backend '{other}' (own or openai)\n{USAGE}").into()),
             };
@@ -230,6 +234,11 @@ fn run(args: Vec<String>) -> Result<()> {
                 return Ok(());
             }
             let (prompt, used) = answerer.prompt(&text, &query, &hits);
+
+            if !dry_run && answerer.refuses(&query, &used) {
+                println!("{}\n", if needs_translation(&text) { qa::NO_ANSWER_RU } else { qa::NO_ANSWER_EN });
+                return Ok(());
+            }
 
             if dry_run || show_prompt {
                 println!("=== prompt for {} ===\n{prompt}\n=== end of prompt ===\n", answerer.name());

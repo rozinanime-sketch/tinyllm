@@ -276,16 +276,14 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            // Квантуются 2D+ матрицы весов; 1D векторы (нормы, смещения) остаются в точном FP32
-            if t.ndim() > 1 && data.len() >= tl_tensor::Q4_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
+            let is_matrix = t.ndim() > 1 && name != "tok_emb";
+            if is_matrix && data.len() >= tl_tensor::Q4_BLOCK_SIZE && t.shape()[0].is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
                 // тип 2: Q4_0
                 write_u32(&mut w, 2)?;
-                let num_blocks = data.len() / tl_tensor::Q4_BLOCK_SIZE;
-                let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
-                tl_tensor::quantize_q4(&data, &mut blocks);
-                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ4>();
+                let qmat = tl_tensor::QuantizedMatrixQ4::from_f32(t.shape()[0], t.shape()[1], &data);
+                let byte_len = qmat.blocks.len() * std::mem::size_of::<tl_tensor::BlockQ4>();
                 let byte_slice = unsafe {
-                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                    std::slice::from_raw_parts(qmat.blocks.as_ptr() as *const u8, byte_len)
                 };
                 w.write_all(byte_slice)?;
             } else {
@@ -320,14 +318,13 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            if t.ndim() > 1 && data.len() >= tl_tensor::QK_K && data.len().is_multiple_of(tl_tensor::QK_K) {
+            let is_matrix = t.ndim() > 1 && name != "tok_emb";
+            if is_matrix && data.len() >= tl_tensor::QK_K && t.shape()[0].is_multiple_of(tl_tensor::QK_K) {
                 write_u32(&mut w, 4)?;
-                let num_blocks = data.len() / tl_tensor::QK_K;
-                let mut blocks = vec![tl_tensor::BlockQ3_K::default(); num_blocks];
-                tl_tensor::quantize_q3_k(&data, &mut blocks);
-                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ3_K>();
+                let qmat = tl_tensor::QuantizedMatrixQ3_K::from_f32(t.shape()[0], t.shape()[1], &data);
+                let byte_len = qmat.blocks.len() * std::mem::size_of::<tl_tensor::BlockQ3_K>();
                 let byte_slice = unsafe {
-                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                    std::slice::from_raw_parts(qmat.blocks.as_ptr() as *const u8, byte_len)
                 };
                 w.write_all(byte_slice)?;
             } else {
@@ -364,26 +361,23 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
+            let is_matrix = t.ndim() > 1 && name != "tok_emb";
             let is_ffn = name.contains(".ffn.") || name.contains(".w1.") || name.contains(".w2.") || name.contains(".w3.");
 
-            if is_ffn && t.ndim() > 1 && data.len() >= tl_tensor::QK_K && data.len().is_multiple_of(tl_tensor::QK_K) {
+            if is_matrix && is_ffn && t.shape()[0].is_multiple_of(tl_tensor::QK_K) {
                 write_u32(&mut w, 4)?;
-                let num_blocks = data.len() / tl_tensor::QK_K;
-                let mut blocks = vec![tl_tensor::BlockQ3_K::default(); num_blocks];
-                tl_tensor::quantize_q3_k(&data, &mut blocks);
-                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ3_K>();
+                let qmat = tl_tensor::QuantizedMatrixQ3_K::from_f32(t.shape()[0], t.shape()[1], &data);
+                let byte_len = qmat.blocks.len() * std::mem::size_of::<tl_tensor::BlockQ3_K>();
                 let byte_slice = unsafe {
-                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                    std::slice::from_raw_parts(qmat.blocks.as_ptr() as *const u8, byte_len)
                 };
                 w.write_all(byte_slice)?;
-            } else if t.ndim() > 1 && data.len() >= tl_tensor::Q4_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
+            } else if is_matrix && t.shape()[0].is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
                 write_u32(&mut w, 2)?;
-                let num_blocks = data.len() / tl_tensor::Q4_BLOCK_SIZE;
-                let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
-                tl_tensor::quantize_q4(&data, &mut blocks);
-                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ4>();
+                let qmat = tl_tensor::QuantizedMatrixQ4::from_f32(t.shape()[0], t.shape()[1], &data);
+                let byte_len = qmat.blocks.len() * std::mem::size_of::<tl_tensor::BlockQ4>();
                 let byte_slice = unsafe {
-                    std::slice::from_raw_parts(blocks.as_ptr() as *const u8, byte_len)
+                    std::slice::from_raw_parts(qmat.blocks.as_ptr() as *const u8, byte_len)
                 };
                 w.write_all(byte_slice)?;
             } else {
@@ -447,9 +441,14 @@ impl Model {
                         std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
                     };
                     r.read_exact(byte_slice)?;
-                    let mut floats = vec![0.0f32; t.numel()];
-                    tl_tensor::dequantize_q4(&blocks, &mut floats);
-                    t.set_data(floats);
+                    if shape.len() >= 2 && shape[0] * shape[1] == t.numel() {
+                        let qmat = tl_tensor::QuantizedMatrixQ4 { in_features: shape[0], out_features: shape[1], blocks };
+                        t.set_data(qmat.to_f32());
+                    } else {
+                        let mut floats = vec![0.0f32; t.numel()];
+                        tl_tensor::dequantize_q4(&blocks, &mut floats);
+                        t.set_data(floats);
+                    }
                 } else if dtype == 4 {
                     let num_blocks = t.numel() / tl_tensor::QK_K;
                     let mut blocks = vec![tl_tensor::BlockQ3_K::default(); num_blocks];
@@ -458,9 +457,14 @@ impl Model {
                         std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
                     };
                     r.read_exact(byte_slice)?;
-                    let mut floats = vec![0.0f32; t.numel()];
-                    tl_tensor::dequantize_q3_k(&blocks, &mut floats);
-                    t.set_data(floats);
+                    if shape.len() >= 2 && shape[0] * shape[1] == t.numel() {
+                        let qmat = tl_tensor::QuantizedMatrixQ3_K { in_features: shape[0], out_features: shape[1], blocks };
+                        t.set_data(qmat.to_f32());
+                    } else {
+                        let mut floats = vec![0.0f32; t.numel()];
+                        tl_tensor::dequantize_q3_k(&blocks, &mut floats);
+                        t.set_data(floats);
+                    }
                 } else if dtype == 0 {
                     let mut bytes = vec![0u8; t.numel() * 4];
                     r.read_exact(&mut bytes)?;

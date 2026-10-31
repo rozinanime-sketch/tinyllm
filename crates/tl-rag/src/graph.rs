@@ -71,6 +71,34 @@ pub struct LoreGraph {
     aliases: HashMap<String, String>,
 }
 
+/// Проверяет совпадение термина в тексте с соблюдением границ слов (для латиницы и кириллицы)
+/// или от 2 иероглифов (для CJK). Предотвращает ложные срабатывания вроде «ли» внутри «лидер».
+pub fn matches_term(text: &str, term: &str) -> bool {
+    let t_lower = text.to_lowercase();
+    let term_lower = term.to_lowercase();
+    if term_lower.is_empty() {
+        return false;
+    }
+    if term_lower.chars().any(crate::names::is_cjk) {
+        return term_lower.chars().count() >= 2 && t_lower.contains(&term_lower);
+    }
+    let mut search_from = 0;
+    while let Some(rel_pos) = t_lower[search_from..].find(&term_lower) {
+        let pos = search_from + rel_pos;
+        let end = pos + term_lower.len();
+        let left_boundary = pos == 0 || !t_lower[..pos].chars().next_back().map_or(false, |c| c.is_alphanumeric());
+        let right_boundary = end == t_lower.len() || !t_lower[end..].chars().next().map_or(false, |c| c.is_alphanumeric());
+        if left_boundary && right_boundary {
+            return true;
+        }
+        search_from = pos + 1;
+        while !t_lower.is_char_boundary(search_from) && search_from < t_lower.len() {
+            search_from += 1;
+        }
+    }
+    false
+}
+
 impl LoreGraph {
     pub fn new() -> Self {
         let mut g = LoreGraph {
@@ -324,16 +352,15 @@ impl LoreGraph {
     pub fn expand_query_multihop(&self, query: &str) -> Option<String> {
         let q_lower = query.to_lowercase();
 
-        // 1. Поиск сущностей, присутствующих в вопросе
+        // 1. Поиск сущностей, присутствующих в вопросе (с проверкой границ слов)
         let mut found_entities = Vec::new();
         for name in self.nodes.keys() {
-            // Ищем имена от 3 символов как отдельные слова
-            if name.len() >= 3 && q_lower.contains(&name.to_lowercase()) {
+            if matches_term(query, name) {
                 found_entities.push(name.clone());
             }
         }
         for (alias, canonical) in &self.aliases {
-            if alias.len() >= 3 && q_lower.contains(alias) && !found_entities.contains(canonical) {
+            if matches_term(query, alias) && !found_entities.contains(canonical) {
                 found_entities.push(canonical.clone());
             }
         }
@@ -463,15 +490,15 @@ impl LoreGraph {
     pub fn synthesize_relation_paths(&self, query: &str) -> Option<String> {
         let q_lower = query.to_lowercase();
 
-        // 1. Поиск сущностей, присутствующих в вопросе
+        // 1. Поиск сущностей, присутствующих в вопросе (с проверкой границ слов)
         let mut found_entities = Vec::new();
         for name in self.nodes.keys() {
-            if name.len() >= 3 && q_lower.contains(&name.to_lowercase()) {
+            if matches_term(query, name) {
                 found_entities.push(name.clone());
             }
         }
         for (alias, canonical) in &self.aliases {
-            if alias.len() >= 3 && q_lower.contains(alias) && !found_entities.contains(canonical) {
+            if matches_term(query, alias) && !found_entities.contains(canonical) {
                 found_entities.push(canonical.clone());
             }
         }
@@ -839,6 +866,17 @@ mod tests {
         let mut teammates = g.get_targets("Kroos", Relation::Teammate);
         teammates.sort();
         assert_eq!(teammates, vec!["Beagle", "Fang", "Hibiscus", "Lava"]);
+    }
+
+    #[test]
+    fn matches_term_respects_word_boundaries() {
+        assert!(matches_term("Кто такой Ли?", "Ли"));
+        assert!(matches_term("Кто лидер острова Родос?", "Родос"));
+        // «Ли» не должно ложно срабатывать внутри слова «лидер»
+        assert!(!matches_term("Кто лидер острова Родос?", "Ли"));
+        // «Amiya» в английском
+        assert!(matches_term("Who is Amiya?", "Amiya"));
+        assert!(!matches_term("Who is Amiyamart?", "Amiya"));
     }
 
     #[test]

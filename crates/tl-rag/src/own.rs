@@ -88,7 +88,13 @@ impl OwnModel {
     }
 
     pub fn load(model_path: &str, tokenizer_path: &str) -> Result<OwnModel> {
-        let (backend, vocab_size) = if model_path.contains("-q4") || model_path.contains("q4_0") {
+        let is_quant = model_path.contains("-q4")
+            || model_path.contains("q4_0")
+            || model_path.contains("-q3")
+            || model_path.contains("q3_k")
+            || model_path.contains("-mixed")
+            || model_path.contains("quant");
+        let (backend, vocab_size) = if is_quant {
             let qm = QuantizedModel::load(model_path).map_err(|e| format!("{model_path}: {e}"))?;
             let v = qm.cfg.vocab_size;
             (ModelBackend::Quant(qm), v)
@@ -177,9 +183,11 @@ impl Answerer for OwnModel {
             ModelBackend::Quant(qm) => {
                 let eot = self.tok.special_id("<|endoftext|>").map(|i| i as usize);
                 let ids: Vec<usize> = self.tok.encode(prompt).into_iter().map(|i| i as usize).collect();
-                let gen = qm.generate(&ids, self.max_answer_tokens, eot);
+                let mut session = tl_model::QuantizedSession::new(qm);
+                session.feed(&ids);
+                let (gen, _steps) = session.generate_with_lookup(self.max_answer_tokens, eot, 3, 5);
                 let gen_u32: Vec<u32> = gen.into_iter().map(|i| i as u32).collect();
-                Ok(self.tok.decode(&gen_u32))
+                Ok(self.tok.decode(&gen_u32).trim().to_string())
             }
         }
     }
