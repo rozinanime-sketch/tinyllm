@@ -134,12 +134,12 @@ if command -v kaggle >/dev/null 2>&1; then
     cp -v "$OUT_ROOT/amiya-1.5b.safetensors" "$KAGGLE_BUNDLE/" || true
     cat << EOF > "$KAGGLE_BUNDLE/dataset-metadata.json"
 {
-  "title": "tinyllm-1.5b-out",
-  "id": "$KAGGLE_USERNAME/tinyllm-1.5b-out",
+  "title": "tinyllm-15b-out",
+  "id": "$KAGGLE_USERNAME/tinyllm-15b-out",
   "licenses": [{"name": "CC0-1.0"}]
 }
 EOF
-    log "Публикация датасета $KAGGLE_USERNAME/tinyllm-1.5b-out на Kaggle..."
+    log "Публикация датасета $KAGGLE_USERNAME/tinyllm-15b-out на Kaggle..."
     kaggle datasets create -p "$KAGGLE_BUNDLE" -u || kaggle datasets version -p "$KAGGLE_BUNDLE" -m "Amiya 1.53B Q4 and SafeTensors" -q || true
 fi
 
