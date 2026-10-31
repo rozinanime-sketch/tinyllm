@@ -20,7 +20,7 @@ use crate::{Config, Model};
 const MAGIC: &[u8; 4] = b"TLLM";
 const VERSION: u32 = 1;
 const VERSION_Q8: u32 = 2;
-const VERSION_Q4: u32 = 3;
+pub(crate) const VERSION_Q4: u32 = 3;
 
 #[derive(Debug)]
 pub enum CheckpointError {
@@ -151,13 +151,13 @@ fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
 
-fn read_u32(r: &mut impl Read) -> io::Result<u32> {
+pub(crate) fn read_u32(r: &mut impl Read) -> io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_string(r: &mut impl Read, max: usize) -> Result<String, CheckpointError> {
+pub(crate) fn read_string(r: &mut impl Read, max: usize) -> Result<String, CheckpointError> {
     let len = read_u32(r)? as usize;
     if len > max {
         return Err(bad(format!("string of {len} bytes is too long")));
@@ -167,7 +167,7 @@ fn read_string(r: &mut impl Read, max: usize) -> Result<String, CheckpointError>
     String::from_utf8(buf).map_err(|_| bad("string is not UTF-8"))
 }
 
-fn read_header(r: &mut impl Read) -> Result<(Config, u32), CheckpointError> {
+pub(crate) fn read_header(r: &mut impl Read) -> Result<(Config, u32), CheckpointError> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC {

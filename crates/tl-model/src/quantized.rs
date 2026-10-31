@@ -4,12 +4,15 @@
 //! без распаковки весов в FP32, выполняя векторные умножения через AVX2+FMA прямо из
 //! 4-битных полубайтов весов.
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use tl_nn::Rope;
 use tl_tensor::QuantizedMatrixQ4;
 
-use crate::checkpoint::CheckpointError;
+use crate::checkpoint::{read_header, read_string, read_u32, CheckpointError, VERSION_Q4};
 use crate::{Config, KvCache, Model};
 
 /// Линейный слой с квантованными 4-битными весами Q4_0 и опциональным FP32 смещением.
@@ -131,9 +134,156 @@ impl QuantizedModel {
     }
 
     /// Загружает квантованную модель из файла `.tlm`.
+    /// Если файл сохранен в формате Q4_0, читает 4-битные блоки напрямую с диска
+    /// без распаковки в FP32 (требует всего ~900 МБ RAM вместо 6+ ГБ).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CheckpointError> {
-        let model = Model::load(path)?;
-        Ok(Self::from_model(&model))
+        let mut r = BufReader::new(File::open(&path)?);
+        let (cfg, version) = read_header(&mut r)?;
+        if version == VERSION_Q4 {
+            Self::load_q4_stream(&mut r, cfg)
+        } else {
+            let model = Model::load(&path)?;
+            Ok(Self::from_model(&model))
+        }
+    }
+
+    fn load_q4_stream(r: &mut impl Read, cfg: Config) -> Result<Self, CheckpointError> {
+        let n = read_u32(r)? as usize;
+        let mut tensors_q4: HashMap<String, (Vec<usize>, QuantizedMatrixQ4)> = HashMap::new();
+        let mut tensors_f32: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+
+        for _ in 0..n {
+            let name = read_string(r, 1024)?;
+            let ndim = read_u32(r)? as usize;
+            let mut shape = Vec::with_capacity(ndim);
+            let mut numel = 1;
+            for _ in 0..ndim {
+                let d = read_u32(r)? as usize;
+                numel *= d;
+                shape.push(d);
+            }
+            let dtype = read_u32(r)?;
+            if dtype == 2 {
+                // Q4_0: блоки по 32 числа (20 байт: 4 байта f32 scale + 16 байт qs)
+                let num_blocks = numel / tl_tensor::Q4_BLOCK_SIZE;
+                let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
+                let mut b_buf = [0u8; 20];
+                for b in &mut blocks {
+                    r.read_exact(&mut b_buf)?;
+                    b.d = f32::from_le_bytes([b_buf[0], b_buf[1], b_buf[2], b_buf[3]]);
+                    b.qs.copy_from_slice(&b_buf[4..20]);
+                }
+                let in_dim = shape.first().copied().unwrap_or(0);
+                let out_dim = shape.get(1).copied().unwrap_or(numel / in_dim.max(1));
+                tensors_q4.insert(name, (shape, QuantizedMatrixQ4 { in_features: in_dim, out_features: out_dim, blocks }));
+            } else if dtype == 0 {
+                // FP32: несжатые векторы (веса эмбеддингов, гамма норм)
+                let mut buf = vec![0u8; numel * 4];
+                r.read_exact(&mut buf)?;
+                let data: Vec<f32> = buf
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                tensors_f32.insert(name, (shape, data));
+            } else {
+                return Err(CheckpointError::Format(format!("unknown dtype {dtype} for {name}")));
+            }
+        }
+
+        let tok_emb = if let Some((_, qmat)) = tensors_q4.remove("tok_emb") {
+            let numel = qmat.in_features * qmat.out_features;
+            let mut floats = vec![0.0f32; numel];
+            tl_tensor::dequantize_q4(&qmat.blocks, &mut floats);
+            floats
+        } else if let Some((_, data)) = tensors_f32.remove("tok_emb") {
+            data
+        } else {
+            return Err(CheckpointError::Format("missing tok_emb in checkpoint".into()));
+        };
+
+        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            let prefix = format!("blocks.{i}");
+            let attn_norm = tensors_f32
+                .remove(&format!("{prefix}.attn_norm.gamma"))
+                .map(|(_, d)| d)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn_norm.gamma")))?;
+            let ffn_norm = tensors_f32
+                .remove(&format!("{prefix}.ffn_norm.gamma"))
+                .map(|(_, d)| d)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn_norm.gamma")))?;
+
+            let wq_mat = tensors_q4
+                .remove(&format!("{prefix}.attn.wq"))
+                .map(|(_, m)| m)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wq")))?;
+            let wk_mat = tensors_q4
+                .remove(&format!("{prefix}.attn.wk"))
+                .map(|(_, m)| m)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wk")))?;
+            let wv_mat = tensors_q4
+                .remove(&format!("{prefix}.attn.wv"))
+                .map(|(_, m)| m)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wv")))?;
+            let wo_mat = tensors_q4
+                .remove(&format!("{prefix}.attn.wo"))
+                .map(|(_, m)| m)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.attn.wo")))?;
+
+            let w_gate_mat = tensors_q4
+                .remove(&format!("{prefix}.ffn.w1"))
+                .map(|(_, m)| m)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn.w1")))?;
+            let w_up_mat = tensors_q4
+                .remove(&format!("{prefix}.ffn.w3"))
+                .map(|(_, m)| m)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn.w3")))?;
+            let w_down_mat = tensors_q4
+                .remove(&format!("{prefix}.ffn.w2"))
+                .map(|(_, m)| m)
+                .ok_or_else(|| CheckpointError::Format(format!("missing {prefix}.ffn.w2")))?;
+
+            let wq_bias = tensors_f32.remove(&format!("{prefix}.attn.bq")).map(|(_, d)| d);
+            let wk_bias = tensors_f32.remove(&format!("{prefix}.attn.bk")).map(|(_, d)| d);
+            let wv_bias = tensors_f32.remove(&format!("{prefix}.attn.bv")).map(|(_, d)| d);
+
+            blocks.push(QuantizedBlockQ4 {
+                attn_norm,
+                wq: QuantizedLinearQ4::new(wq_mat, wq_bias),
+                wk: QuantizedLinearQ4::new(wk_mat, wk_bias),
+                wv: QuantizedLinearQ4::new(wv_mat, wv_bias),
+                wo: QuantizedLinearQ4::new(wo_mat, None),
+                ffn_norm,
+                w_gate: QuantizedLinearQ4::new(w_gate_mat, None),
+                w_up: QuantizedLinearQ4::new(w_up_mat, None),
+                w_down: QuantizedLinearQ4::new(w_down_mat, None),
+            });
+        }
+
+        let norm = tensors_f32
+            .remove("norm.gamma")
+            .map(|(_, d)| d)
+            .ok_or_else(|| CheckpointError::Format("missing norm.gamma in checkpoint".into()))?;
+
+        let mut tok_emb_t = vec![0.0f32; cfg.d_model * cfg.vocab_size];
+        for v in 0..cfg.vocab_size {
+            for j in 0..cfg.d_model {
+                tok_emb_t[j * cfg.vocab_size + v] = tok_emb[v * cfg.d_model + j];
+            }
+        }
+        let lm_head = QuantizedMatrixQ4::from_f32(cfg.d_model, cfg.vocab_size, &tok_emb_t);
+
+        let mut rope = Rope::new(cfg.head_dim(), cfg.rope_base);
+        rope.scaling = cfg.rope_scaling.clone();
+
+        Ok(QuantizedModel {
+            cfg,
+            tok_emb,
+            blocks,
+            norm,
+            lm_head,
+            rope,
+        })
     }
 
     /// Один шаг инференса для одного токена: вычисляет логиты следующего токена напрямую из 4 бит.
