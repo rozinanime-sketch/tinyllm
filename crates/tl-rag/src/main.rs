@@ -259,7 +259,7 @@ fn run(args: Vec<String>) -> Result<()> {
             let questions = lore_eval::load(path)?;
             let mut answerer = OwnModel::load(&model_path, &tokenizer_path)?;
             answerer.gate = tl_rag::gate::AnswerGate::load_default(index.operator_names(&collection)?);
-            let device = if gpu { answerer.model.to_gpu()? } else { "CPU".to_string() };
+            let device = if gpu { answerer.to_gpu()? } else { "CPU".to_string() };
             let mut translator = tl_rag::translate::Translator::load_default();
             if let Some(t) = translator.as_mut().filter(|_| gpu) {
                 t.model.to_gpu()?;

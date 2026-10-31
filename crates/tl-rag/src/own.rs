@@ -34,6 +34,13 @@ impl OwnModel {
         }
     }
 
+    pub fn to_gpu(&self) -> Result<String> {
+        match &self.backend {
+            ModelBackend::Full(m) => m.to_gpu().map_err(|e| e.into()),
+            ModelBackend::Quant(_) => Err("GPU not supported for quantized model directly; using CPU AVX2".into()),
+        }
+    }
+
     /// Загружает модель и автоматически подбирает совместимый токенизатор по размеру словаря.
     pub fn load_auto(model_path: &str) -> Result<OwnModel> {
         let (backend, vocab_size) = if model_path.contains("-q4") || model_path.contains("q4_0") {

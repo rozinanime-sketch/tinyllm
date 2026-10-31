@@ -15,19 +15,78 @@ use tl_tensor::QuantizedMatrixQ4;
 use crate::checkpoint::{read_header, read_string, read_u32, CheckpointError, VERSION_Q4};
 use crate::{Config, KvCache, Model};
 
-/// Линейный слой с квантованными 4-битными весами Q4_0 и опциональным FP32 смещением.
+/// Низкоранговый адаптер LoRA для динамического расширения навыков модели.
+/// Delta_W = (alpha / r) * (A * B), где A in [in_dim, r], B in [r, out_dim].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraAdapter {
+    pub r: usize,
+    pub alpha: f32,
+    pub a: Vec<f32>, // [in_dim * r]
+    pub b: Vec<f32>, // [r * out_dim]
+}
+
+impl LoraAdapter {
+    pub fn new(in_dim: usize, out_dim: usize, r: usize, alpha: f32) -> Self {
+        Self {
+            r,
+            alpha,
+            a: vec![0.0f32; in_dim * r],
+            b: vec![0.0f32; r * out_dim],
+        }
+    }
+
+    /// Быстрое применение LoRA: out += (alpha / r) * ((x * A) * B).
+    #[inline]
+    pub fn apply(&self, in_dim: usize, out_dim: usize, x: &[f32], out: &mut [f32]) {
+        if self.r == 0 {
+            return;
+        }
+        let scale = self.alpha / (self.r as f32);
+        let mut h = vec![0.0f32; self.r];
+
+        // 1. h = x * A: O(in_dim * r)
+        for i in 0..in_dim {
+            let xi = x[i];
+            let a_row = &self.a[i * self.r..(i + 1) * self.r];
+            for (hj, &aij) in h.iter_mut().zip(a_row) {
+                *hj += xi * aij;
+            }
+        }
+
+        // 2. out += scale * (h * B): O(r * out_dim)
+        for j in 0..self.r {
+            let scaled_hj = h[j] * scale;
+            let b_row = &self.b[j * out_dim..(j + 1) * out_dim];
+            for (out_val, &b_val) in out.iter_mut().zip(b_row) {
+                *out_val += scaled_hj * b_val;
+            }
+        }
+    }
+}
+
+/// Линейный слой с квантованными 4-битными весами Q4_0, опциональным FP32 смещением и LoRA.
 #[derive(Clone, Debug)]
 pub struct QuantizedLinearQ4 {
     pub weight: QuantizedMatrixQ4,
     pub bias: Option<Vec<f32>>,
+    pub lora: Option<LoraAdapter>,
 }
 
 impl QuantizedLinearQ4 {
     pub fn new(weight: QuantizedMatrixQ4, bias: Option<Vec<f32>>) -> Self {
-        Self { weight, bias }
+        Self {
+            weight,
+            bias,
+            lora: None,
+        }
     }
 
-    /// Быстрое умножение y = x * W + bias через AVX2+FMA.
+    pub fn with_lora(mut self, lora: LoraAdapter) -> Self {
+        self.lora = Some(lora);
+        self
+    }
+
+    /// Быстрое умножение y = x * W + bias + LoRA(x) через AVX2+FMA.
     #[inline]
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
         self.weight.matvec(x, out);
@@ -35,6 +94,9 @@ impl QuantizedLinearQ4 {
             for (o, bv) in out.iter_mut().zip(b) {
                 *o += bv;
             }
+        }
+        if let Some(lora) = &self.lora {
+            lora.apply(self.weight.in_features, self.weight.out_features, x, out);
         }
     }
 }
@@ -61,9 +123,16 @@ pub struct QuantizedModel {
     pub norm: Vec<f32>,
     pub lm_head: QuantizedMatrixQ4,
     pub rope: Rope,
+    /// Порог энергии/жизнеспособности слоя (tau). Если вклад внимания в остаточный поток
+    /// меньше tau, тяжелый блок FFN пропускается транзитом: x = x (динамический байпас).
+    pub bypass_tau: f32,
 }
 
 impl QuantizedModel {
+    pub fn with_bypass_tau(mut self, tau: f32) -> Self {
+        self.bypass_tau = tau;
+        self
+    }
     /// Создает квантованную модель из существующей модели `Model`.
     pub fn from_model(model: &Model) -> Self {
         let cfg = model.cfg.clone();
@@ -130,6 +199,7 @@ impl QuantizedModel {
             norm,
             lm_head,
             rope,
+            bypass_tau: 0.0,
         }
     }
 
@@ -167,23 +237,22 @@ impl QuantizedModel {
                 // Q4_0: блоки по 32 числа (20 байт: 4 байта f32 scale + 16 байт qs)
                 let num_blocks = numel / tl_tensor::Q4_BLOCK_SIZE;
                 let mut blocks = vec![tl_tensor::BlockQ4::default(); num_blocks];
-                let mut b_buf = [0u8; 20];
-                for b in &mut blocks {
-                    r.read_exact(&mut b_buf)?;
-                    b.d = f32::from_le_bytes([b_buf[0], b_buf[1], b_buf[2], b_buf[3]]);
-                    b.qs.copy_from_slice(&b_buf[4..20]);
-                }
+                let byte_len = num_blocks * std::mem::size_of::<tl_tensor::BlockQ4>();
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
+                };
+                r.read_exact(byte_slice)?;
                 let in_dim = shape.first().copied().unwrap_or(0);
                 let out_dim = shape.get(1).copied().unwrap_or(numel / in_dim.max(1));
                 tensors_q4.insert(name, (shape, QuantizedMatrixQ4 { in_features: in_dim, out_features: out_dim, blocks }));
             } else if dtype == 0 {
                 // FP32: несжатые векторы (веса эмбеддингов, гамма норм)
-                let mut buf = vec![0u8; numel * 4];
-                r.read_exact(&mut buf)?;
-                let data: Vec<f32> = buf
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
+                let mut data = vec![0.0f32; numel];
+                let byte_len = numel * std::mem::size_of::<f32>();
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, byte_len)
+                };
+                r.read_exact(byte_slice)?;
                 tensors_f32.insert(name, (shape, data));
             } else {
                 return Err(CheckpointError::Format(format!("unknown dtype {dtype} for {name}")));
@@ -283,6 +352,7 @@ impl QuantizedModel {
             norm,
             lm_head,
             rope,
+            bypass_tau: 0.0,
         })
     }
 
@@ -372,26 +442,36 @@ impl QuantizedModel {
 
             // 6. Выходная проекция Wo
             block.wo.matvec(&attn_out, &mut norm_buf);
+            let mut attn_energy = 0.0f32;
+            let mut x_energy = 0.0f32;
             for i in 0..d {
+                attn_energy += norm_buf[i] * norm_buf[i];
+                x_energy += x[i] * x[i];
                 x[i] += norm_buf[i];
             }
 
-            // 7. RMSNorm перед FFN
-            Self::rms_norm_inplace(&x, &block.ffn_norm, self.cfg.norm_eps, &mut norm_buf);
+            // Динамический байпас FFN (адаптивная жизнеспособность)
+            // Если вклад внимания мал по сравнению с состоянием x,
+            // пропускаем вычисление FFN: a_k < tau => h = x
+            let vitality = (attn_energy / x_energy.max(1e-6)).sqrt();
+            if vitality >= self.bypass_tau {
+                // 7. RMSNorm перед FFN
+                Self::rms_norm_inplace(&x, &block.ffn_norm, self.cfg.norm_eps, &mut norm_buf);
 
-            // 8. SwiGLU FFN через AVX2 Q4_0
-            block.w_gate.matvec(&norm_buf, &mut ffn_gate);
-            block.w_up.matvec(&norm_buf, &mut ffn_up);
+                // 8. SwiGLU FFN через AVX2 Q4_0
+                block.w_gate.matvec(&norm_buf, &mut ffn_gate);
+                block.w_up.matvec(&norm_buf, &mut ffn_up);
 
-            for i in 0..self.cfg.d_ff {
-                let g = ffn_gate[i];
-                let silu = g / (1.0 + (-g).exp());
-                ffn_swiglu[i] = silu * ffn_up[i];
-            }
+                for i in 0..self.cfg.d_ff {
+                    let g = ffn_gate[i];
+                    let silu = g / (1.0 + (-g).exp());
+                    ffn_swiglu[i] = silu * ffn_up[i];
+                }
 
-            block.w_down.matvec(&ffn_swiglu, &mut ffn_down);
-            for i in 0..d {
-                x[i] += ffn_down[i];
+                block.w_down.matvec(&ffn_swiglu, &mut ffn_down);
+                for i in 0..d {
+                    x[i] += ffn_down[i];
+                }
             }
         }
 

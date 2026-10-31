@@ -63,3 +63,58 @@ fn quantized_model_inference_matches_standard_model() {
     let generated = qmodel.generate(&prompt, 10, None);
     assert_eq!(generated.len(), 10);
 }
+
+#[test]
+fn lora_adapter_modifies_linear_output() {
+    use tl_model::quantized::{LoraAdapter, QuantizedLinearQ4};
+    use tl_tensor::QuantizedMatrixQ4;
+
+    let in_dim = 64;
+    let out_dim = 32;
+    let weights = vec![0.1f32; in_dim * out_dim];
+    let qmat = QuantizedMatrixQ4::from_f32(in_dim, out_dim, &weights);
+    let mut linear = QuantizedLinearQ4::new(qmat, None);
+
+    let x = vec![1.0f32; in_dim];
+    let mut out_base = vec![0.0f32; out_dim];
+    linear.matvec(&x, &mut out_base);
+
+    // Добавляем LoRA с рангом 4
+    let r = 4;
+    let alpha = 8.0f32;
+    let mut lora = LoraAdapter::new(in_dim, out_dim, r, alpha);
+    lora.a.fill(0.05);
+    lora.b.fill(0.05);
+
+    linear = linear.with_lora(lora);
+    let mut out_lora = vec![0.0f32; out_dim];
+    linear.matvec(&x, &mut out_lora);
+
+    // LoRA должна сдвинуть выходной вектор в положительную сторону
+    for (base, with_lora) in out_base.iter().zip(&out_lora) {
+        assert!(*with_lora > *base, "LoRA output must add delta");
+    }
+}
+
+#[test]
+fn adaptive_bypass_tau_works() {
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel_standard = QuantizedModel::from_model(&model);
+    let qmodel_bypass = QuantizedModel::from_model(&model).with_bypass_tau(0.5);
+
+    let prompt = vec![1, 2, 3];
+    let mut cache_std = KvCache::new(&cfg);
+    let mut cache_byp = KvCache::new(&cfg);
+    let mut logits_std = vec![0.0f32; cfg.vocab_size];
+    let mut logits_byp = vec![0.0f32; cfg.vocab_size];
+
+    for (pos, &tok) in prompt.iter().enumerate() {
+        qmodel_standard.forward_step(tok, &mut cache_std, pos, &mut logits_std);
+        qmodel_bypass.forward_step(tok, &mut cache_byp, pos, &mut logits_byp);
+    }
+
+    assert_eq!(logits_std.len(), cfg.vocab_size);
+    assert_eq!(logits_byp.len(), cfg.vocab_size);
+    assert!(!logits_byp.iter().any(|v| v.is_nan()));
+}

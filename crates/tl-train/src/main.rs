@@ -289,7 +289,8 @@ fn run(args: Vec<String>) -> Result<()> {
             };
             let seed = a.get("seed", Rng::new(0).next_u64() ^ now_nanos())?;
             let speculative = a.flag("speculative");
-            let quant_q4 = a.flag("q4") || a.flag("quant");
+            let quant_q4 = a.flag("q4") || a.flag("quant") || model_path.contains("-q4") || model_path.contains("q4_0");
+            let bypass_tau = a.get("bypass-tau", 0.0f32)?;
             a.finish()?;
             let tok = Tokenizer::load(tok_path)?;
 
@@ -303,7 +304,10 @@ fn run(args: Vec<String>) -> Result<()> {
             let eot = tok.special_id("<|endoftext|>").map(|id| id as usize);
             let mut out = Utf8Stream::default();
             if quant_q4 {
-                let qmodel = QuantizedModel::load(model_path)?;
+                let mut qmodel = QuantizedModel::load(model_path)?;
+                if bypass_tau > 0.0 {
+                    qmodel = qmodel.with_bypass_tau(bypass_tau);
+                }
                 let t0 = std::time::Instant::now();
                 let generated = qmodel.generate(&prompt_ids, max_new, eot);
                 for &id in &generated {
