@@ -114,7 +114,6 @@ fn message(m: ChatMessage) -> impl IntoView {
     view! {
         <article class="message">
             <div class="user-row">
-                <div class="user-avatar-badge" title="Доктор">"👨‍⚕️"</div>
                 <div class="question">{m.question.clone()}</div>
             </div>
             {rewritten.map(|q| view! { <div class="muted small" style="margin-left: 42px;">{format!("понято как: {q}")}</div> })}
@@ -134,30 +133,12 @@ fn message(m: ChatMessage) -> impl IntoView {
     }
 }
 
-/// Вопросы тех видов, которым модель обучена отвечать (поля досье, сцены, реплики).
-const EXAMPLES: &[&str] = &[
-    "Какая раса у Амии?",
-    "Какой рост у Кальцит?",
-    "Откуда родом Техас?",
-    "К какому классу относится Экзусиай?",
-    "When is Lappland's birthday?",
-    "What happens in 0-1 Collapse (Before Operation)?",
-];
-
-fn help(ask: impl Fn(String) + Copy + 'static) -> impl IntoView {
+fn help() -> impl IntoView {
     view! {
         <div class="help">
-            <p>
-                "Это помощник по лору Arknights. Он ищет ответ в текстах игры (сюжет и досье оперативников) "
-                "и отвечает со ссылками на источники [1], [2], [3]. Поболтать с ним не получится: "
-                "спрашивайте о персонажах, местах и сценах. Имена можно писать по-русски."
+            <p class="muted">
+                "Напишите вопрос или сообщение, чтобы начать диалог."
             </p>
-            <p class="muted">"Лучше всего модель понимает такие вопросы — нажмите, чтобы спросить:"</p>
-            <div class="examples">
-                {EXAMPLES.iter().map(|q| view! {
-                    <button class="secondary" on:click=move |_| ask(q.to_string())>{*q}</button>
-                }).collect_view()}
-            </div>
         </div>
     }
 }
@@ -239,7 +220,7 @@ pub fn Chat() -> impl IntoView {
                 {move || {
                     let ms = messages.get();
                     if ms.is_empty() {
-                        help(send).into_any()
+                        help().into_any()
                     } else {
                         ms.into_iter().map(message).collect_view().into_any()
                     }
@@ -264,9 +245,6 @@ pub fn Chat() -> impl IntoView {
                 <button type="submit">"Спросить"</button>
             </form>
             {move || send_error.get().map(|e| view! { <div class="error">{e}</div> })}
-            {move || (!messages.get().is_empty()).then(|| view! {
-                <details class="more-examples"><summary>"примеры вопросов"</summary>{help(send)}</details>
-            })}
         </section>
     }
 }

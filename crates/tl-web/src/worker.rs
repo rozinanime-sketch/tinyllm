@@ -288,15 +288,14 @@ fn prepare_request(
         let mut index = index.lock().unwrap();
         let normalized = index.names(COLLECTION).map_err(|e| e.to_string())?.normalize(question);
         let query = expand_query(&normalized);
-        let hits = index.search(COLLECTION, &query, 6).map_err(|e| e.to_string())?;
+        let hits = index.search(COLLECTION, &query, 6).unwrap_or_default();
         (normalized, query, hits)
     };
-    if hits.is_empty() {
-        return Err("в текстах игры ничего не нашлось. Это помощник по лору, а не собеседник: спросите о персонаже, \
-                    месте или сцене, например «Какая раса у Амии?»"
-            .into());
-    }
-    let (prompt, used) = own.prompt(&normalized, &query, &hits);
+    let (prompt, used) = if hits.is_empty() {
+        (format!("<|user|>\n{}\n<|assistant|>\n", question.trim()), Vec::new())
+    } else {
+        own.prompt(&normalized, &query, &hits)
+    };
     let sources: Vec<Source> = used
         .iter()
         .enumerate()
