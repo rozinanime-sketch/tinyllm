@@ -81,8 +81,8 @@ impl Names {
         cjk.sort_by_key(|(zh, _)| std::cmp::Reverse(zh.chars().count()));
         let mut entries: Vec<(Vec<String>, String)> = pairs
             .into_iter()
-            .filter(|(ru, _)| is_cyrillic(ru))
-            .map(|(ru, en)| (words(&ru).iter().map(|&(a, b)| stem(&ru[a..b])).collect(), en))
+            .filter(|(alias, en)| (is_cyrillic(alias) || alias.to_lowercase() != en.to_lowercase()) && !alias.chars().any(is_cjk))
+            .map(|(alias, en)| (words(&alias).iter().map(|&(a, b)| stem(&alias[a..b])).collect(), en))
             .filter(|(stems, _): &(Vec<String>, String)| !stems.is_empty())
             .collect();
         entries.sort_by_key(|(stems, _)| std::cmp::Reverse(stems.len()));

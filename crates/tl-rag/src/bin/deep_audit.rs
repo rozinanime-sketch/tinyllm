@@ -661,12 +661,24 @@ fn test_answer_gate_400() {
         ambiguous_queries.push(format!("Who is the best operator {i}?"));
     }
 
+    let translator = Translator::load_default();
+    let names = index.names(collection).expect("names");
+    let mut search_and_refuses = |q: &str| -> bool {
+        let norm = names.normalize(q);
+        let trans = match translator.as_ref() {
+            Some(t) => t.translate(&norm),
+            None => norm.clone(),
+        };
+        let query = expand_query(&trans);
+        let hits = index.search(collection, &query, 3).expect("search");
+        gate.refuses(&query, &hits)
+    };
+
     // Evaluate Answerable (Ground Truth: Answer exists = 1)
     let mut tp = 0;
     let mut fn_count = 0;
     for q in &answered_queries {
-        let hits = index.search(collection, q, 3).expect("search");
-        if gate.refuses(q, &hits) {
+        if search_and_refuses(q) {
             fn_count += 1;
         } else {
             tp += 1;
@@ -677,8 +689,7 @@ fn test_answer_gate_400() {
     let mut tn = 0;
     let mut fp = 0;
     for q in &unanswerable_queries {
-        let hits = index.search(collection, q, 3).expect("search");
-        if gate.refuses(q, &hits) {
+        if search_and_refuses(q) {
             tn += 1;
         } else {
             fp += 1;
@@ -688,8 +699,7 @@ fn test_answer_gate_400() {
     // Evaluate Partial (Ground Truth: Partial / No answer = 0)
     let mut partial_refused = 0;
     for q in &partial_queries {
-        let hits = index.search(collection, q, 3).expect("search");
-        if gate.refuses(q, &hits) {
+        if search_and_refuses(q) {
             partial_refused += 1;
         }
     }

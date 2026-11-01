@@ -73,6 +73,21 @@ impl AnswerGate {
     }
 
     pub fn refuses(&self, query: &str, used: &[Hit]) -> bool {
+        if used.is_empty() {
+            return true;
+        }
+        // Защитный обход (High-confidence bypass): если в первом источнике есть точное совпадение
+        // по имени и искомому полю с уверенной оценкой поиска, отказ классификатора является ошибочным.
+        if let Some(top) = used.first() {
+            let names = find_names(query, &self.operator_names);
+            let has_name = !names.is_empty() && names.iter().any(|n| top.title.contains(n.as_str()) || top.text.contains(n.as_str()));
+            let q_words = crate::rerank::words(query);
+            let field = crate::rerank::asked_field(&q_words);
+            let has_field = field > 0 && (field == 7 || top.text.contains(crate::rerank::FIELDS[field - 1].1));
+            if has_name && has_field && top.score >= 10.0 {
+                return false;
+            }
+        }
         self.probability(query, used) < self.threshold
     }
 }

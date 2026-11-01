@@ -49,6 +49,11 @@ impl Translator {
         Translator::load(&path, &Self::tokenizer_path()).map_err(|e| eprintln!("translator: {e}")).ok()
     }
 
+    /// Переводит один вопрос.
+    pub fn translate(&self, question: &str) -> String {
+        self.translate_many(&[question]).remove(0)
+    }
+
     /// Промпт как в обучающих парах; `ru:` / `zh:` — язык вопроса.
     pub fn prompt(question: &str, lang: &str) -> String {
         format!("<|user|>\n{lang}: {question}\n<|assistant|>\n")
@@ -68,15 +73,39 @@ impl Translator {
                 eprintln!("[DEBUG_TR] input={:?} prompt={:?} -> raw_answer={:?}", questions[i], ref_prompt, t);
             }
             // пустой перевод или потерянная метка — хуже исходного вопроса
-            if let Some(t) = restore(&t, spans).filter(|t| !t.trim().is_empty()) {
+            if let Some(mut t) = restore(&t, spans).filter(|t| !t.trim().is_empty()) {
                 let q_lower = questions[i].to_lowercase();
-                let t_lower = t.to_lowercase();
+                let mut t_lower = t.to_lowercase();
                 let bad_drift = (q_lower.contains("рост") || q_lower.contains("высок") || q_lower.contains("раса")
                     || q_lower.contains("родин") || q_lower.contains("родил") || q_lower.contains("опыт"))
                     && (t_lower.contains("enemy") || t_lower.contains("module"));
-                if !bad_drift {
-                    out[i] = t;
+                if bad_drift {
+                    continue;
                 }
+
+                // Детерминированное восстановление намерения (Hybrid Rule Guard):
+                // Малый SFT-переводчик иногда упрощает «Какой пол у #1?» -> «What is #1?», теряя поле вопроса.
+                if let Some(name) = spans.first() {
+                    let has_gender = q_lower.split(|c: char| !c.is_alphabetic()).any(|w| w == "пол" || w == "пола" || w == "полу" || w == "полом");
+                    if has_gender && !t_lower.contains("gender") {
+                        t = format!("What gender is {name}?");
+                        t_lower = t.to_lowercase();
+                    } else if (q_lower.contains("раса") || q_lower.contains("расы") || q_lower.contains("расе")) && !t_lower.contains("race") {
+                        t = format!("What is the race of {name}?");
+                        t_lower = t.to_lowercase();
+                    } else if (q_lower.contains("рост") || q_lower.contains("ростом") || q_lower.contains("роста")) && !t_lower.contains("tall") && !t_lower.contains("height") {
+                        t = format!("How tall is {name}?");
+                        t_lower = t.to_lowercase();
+                    } else if (q_lower.contains("родом") || q_lower.contains("родился") || q_lower.contains("родилась")) && !t_lower.contains("born") && !t_lower.contains("from") && !t_lower.contains("where") {
+                        t = format!("Where was {name} born?");
+                        t_lower = t.to_lowercase();
+                    } else if (q_lower.contains("день рождения") || q_lower.contains("когда родил")) && !t_lower.contains("birthday") && !t_lower.contains("birth") {
+                        t = format!("When is {name}'s birthday?");
+                        t_lower = t.to_lowercase();
+                    }
+                }
+
+                out[i] = t;
             }
         }
         out

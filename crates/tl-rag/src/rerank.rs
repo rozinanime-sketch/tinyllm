@@ -32,7 +32,7 @@ pub const FEATURES: &[&str] = &[
 /// Что спрашивают: поле досье и слова вопроса (после `expand_query`), которые на него указывают.
 /// Порядок важен: «birth» есть и в дате, и в месте рождения, поэтому дата проверяется первой
 /// по «when/date», а место — по «where/from/born».
-const FIELDS: &[(&[&str], &str)] = &[
+pub const FIELDS: &[(&[&str], &str)] = &[
     (&["height", "tall", "рост", "ростом", "роста"], "[Height]"),
     (&["race", "раса", "расы", "расой", "расе"], "[Race]"),
     (&["birthday", "date", "when", "дата", "когда"], "[Date of Birth]"),
@@ -40,9 +40,9 @@ const FIELDS: &[(&[&str], &str)] = &[
     (&["gender", "male", "female", "пол"], "[Gender]"),
     (&["combat", "experience", "fighting", "опыт", "боевой"], "[Combat Experience]"),
 ];
-const CLASS_WORDS: &[&str] = &["class", "класс", "класса", "классу"];
+pub const CLASS_WORDS: &[&str] = &["class", "класс", "класса", "классу"];
 
-fn words(s: &str) -> Vec<String> {
+pub fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
@@ -65,7 +65,7 @@ pub fn asks_about_scene(query: &str) -> bool {
 }
 
 /// Номер спрашиваемого поля: 1..=6 — поля досье, 7 — класс, 0 — не поле.
-fn asked_field(q_words: &[String]) -> usize {
+pub fn asked_field(q_words: &[String]) -> usize {
     let has = |list: &[&str]| q_words.iter().any(|w| list.contains(&w.as_str()));
     if let Some(i) = FIELDS.iter().position(|(ws, _)| has(ws)) {
         return i + 1;
