@@ -12,17 +12,24 @@ fn greedy_and_filters() {
     let logits = [1.0, 3.0, 2.0, -1.0];
     assert_eq!(Sampler::greedy().probabilities(&logits), vec![0.0, 1.0, 0.0, 0.0]);
 
-    let top2 = Sampler { temperature: 1.0, top_k: 2, top_p: 1.0 }.probabilities(&logits);
+    let top2 = Sampler { temperature: 1.0, top_k: 2, top_p: 1.0, min_p: 0.0 }.probabilities(&logits);
     assert_eq!((top2[0], top2[3]), (0.0, 0.0));
     let e = 1f32.exp(); // p(3) / p(2) = e
     assert!((top2[1] - e / (e + 1.0)).abs() < 1e-6);
 
     // top_p маленький -> остаётся только самый вероятный токен
-    let p = Sampler { temperature: 1.0, top_k: 0, top_p: 0.1 }.probabilities(&logits);
+    let p = Sampler { temperature: 1.0, top_k: 0, top_p: 0.1, min_p: 0.0 }.probabilities(&logits);
     assert_eq!(p, vec![0.0, 1.0, 0.0, 0.0]);
 
+    // min_p: отсекает всё, чья вероятность меньше p_max * min_p
+    // В logits=[1.0, 3.0, 2.0, -1.0], max в индексе 1 (logit 3.0).
+    // exp(3) ~ 20.08, exp(2) ~ 7.39, exp(1) ~ 2.72, exp(-1) ~ 0.37.
+    // Если min_p = 0.5, то токен 2 имеет exp(2)/exp(3) = 1/e ~ 0.367 < 0.5, поэтому отсекается!
+    let mp = Sampler { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.5 }.probabilities(&logits);
+    assert_eq!(mp, vec![0.0, 1.0, 0.0, 0.0]);
+
     // без фильтров — обычный softmax, сумма 1
-    let all = Sampler { temperature: 1.0, top_k: 0, top_p: 1.0 }.probabilities(&logits);
+    let all = Sampler { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 }.probabilities(&logits);
     assert!((all.iter().sum::<f32>() - 1.0).abs() < 1e-6);
     assert!(all.iter().all(|&x| x > 0.0));
 }
@@ -30,7 +37,7 @@ fn greedy_and_filters() {
 #[test]
 fn sampling_follows_probabilities() {
     let logits = [0.0, (3.0f32).ln()]; // вероятности 1/4 и 3/4
-    let s = Sampler { temperature: 1.0, top_k: 0, top_p: 1.0 };
+    let s = Sampler { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
     let mut rng = Rng::new(3);
     let ones = (0..4000).filter(|_| s.sample(&logits, &mut rng) == 1).count();
     assert!((2800..3200).contains(&ones), "token 1 chosen {ones} times of 4000");

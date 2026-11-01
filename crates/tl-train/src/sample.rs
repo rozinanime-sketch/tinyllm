@@ -13,20 +13,22 @@ pub struct Sampler {
     pub top_k: usize,
     /// Выбирать из минимального набора токенов с суммарной вероятностью ≥ p (1.0 — без ограничения).
     pub top_p: f32,
+    /// Min-P (адаптивный порог от максимальной вероятности): отсекать токены с p < p_max * min_p (0.0 — без ограничения).
+    pub min_p: f32,
 }
 
 impl Default for Sampler {
     fn default() -> Self {
-        Sampler { temperature: 0.8, top_k: 40, top_p: 0.95 }
+        Sampler { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05 }
     }
 }
 
 impl Sampler {
     pub fn greedy() -> Sampler {
-        Sampler { temperature: 0.0, top_k: 0, top_p: 1.0 }
+        Sampler { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }
     }
 
-    /// Вероятности токенов после temperature, top-k и top-p (отсечённые = 0).
+    /// Вероятности токенов после temperature, top-k, top-p и min-p (отсечённые = 0).
     pub fn probabilities(&self, logits: &[f32]) -> Vec<f32> {
         let n = logits.len();
         let mut probs = vec![0.0f32; n];
@@ -62,6 +64,22 @@ impl Sampler {
                 }
             }
         }
+
+        // min-p: отсекаем токены с p < p_max * min_p
+        if self.min_p > 0.0 && !exps.is_empty() {
+            let p_max = exps[0] / sum;
+            let p_threshold = p_max * self.min_p;
+            let mut min_p_keep = 1;
+            for (j, e) in exps[..keep].iter().enumerate() {
+                if e / sum >= p_threshold {
+                    min_p_keep = j + 1;
+                } else {
+                    break;
+                }
+            }
+            keep = min_p_keep;
+        }
+
         let kept_sum: f32 = exps[..keep].iter().sum();
         for (j, &i) in order[..keep].iter().enumerate() {
             probs[i] = exps[j] / kept_sum;

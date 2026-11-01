@@ -288,6 +288,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 temperature: a.get("temperature", d.temperature)?,
                 top_k: a.get("top-k", d.top_k)?,
                 top_p: a.get("top-p", d.top_p)?,
+                min_p: a.get("min-p", d.min_p)?,
             };
             let seed = a.get("seed", Rng::new(0).next_u64() ^ now_nanos())?;
             let speculative = a.flag("speculative");
