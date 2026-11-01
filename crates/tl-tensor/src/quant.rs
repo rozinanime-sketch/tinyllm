@@ -160,6 +160,80 @@ unsafe fn vec_dot_q4_avx2(blocks: &[BlockQ4], x: &[f32]) -> f32 {
     _mm_cvtss_f32(v32)
 }
 
+/// Высокоскоростное целочисленное скалярное произведение W4A8 (веса Q4_0 на активации Q8_0).
+/// Использует AVX2 инструкцию `_mm256_maddubs_epi16`, ускоряя вычисления на CPU.
+#[inline]
+pub fn vec_dot_q4_q8(blocks_q4: &[BlockQ4], blocks_q8: &[BlockQ8]) -> f32 {
+    debug_assert_eq!(blocks_q4.len(), blocks_q8.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q4_q8_avx2(blocks_q4, blocks_q8) };
+        }
+    }
+    vec_dot_q4_q8_scalar(blocks_q4, blocks_q8)
+}
+
+pub fn vec_dot_q4_q8_scalar(blocks_q4: &[BlockQ4], blocks_q8: &[BlockQ8]) -> f32 {
+    let mut total = 0.0f32;
+    for (b4, b8) in blocks_q4.iter().zip(blocks_q8.iter()) {
+        let mut sum_i = 0i32;
+        for j in 0..16 {
+            let byte = b4.qs[j];
+            let q0 = (byte & 0x0F) as i32 - 8;
+            let q1 = (byte >> 4) as i32 - 8;
+            sum_i += q0 * (b8.qs[j] as i32) + q1 * (b8.qs[j + 16] as i32);
+        }
+        total += (b4.d * b8.d) * (sum_i as f32);
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_q4_q8_avx2(blocks_q4: &[BlockQ4], blocks_q8: &[BlockQ8]) -> f32 {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    unsafe fn hsum_ps256(v: __m256) -> f32 {
+        let vlow = _mm256_castps256_ps128(v);
+        let vhigh = _mm256_extractf128_ps(v, 1);
+        let v128 = _mm_add_ps(vlow, vhigh);
+        let v64 = _mm_add_ps(v128, _mm_movehl_ps(v128, v128));
+        let v32 = _mm_add_ss(v64, _mm_shuffle_ps(v64, v64, 0x55));
+        _mm_cvtss_f32(v32)
+    }
+
+    let mask_low = _mm_set1_epi8(0x0F);
+    let ones_u8 = _mm256_set1_epi8(1);
+    let ones_i16 = _mm256_set1_epi16(1);
+
+    let mut total_acc = _mm256_setzero_ps();
+
+    for (b4, b8) in blocks_q4.iter().zip(blocks_q8.iter()) {
+        let raw128 = _mm_loadu_si128(b4.qs.as_ptr() as *const __m128i);
+        let low_u8 = _mm_and_si128(raw128, mask_low);
+        let high_u8 = _mm_and_si128(_mm_srli_epi16(raw128, 4), mask_low);
+        let w_u8 = _mm256_set_m128i(high_u8, low_u8);
+
+        let a_i8 = _mm256_loadu_si256(b8.qs.as_ptr() as *const __m256i);
+
+        let prod_i16 = _mm256_maddubs_epi16(w_u8, a_i8);
+        let sum_i32 = _mm256_madd_epi16(prod_i16, ones_i16);
+
+        let sum_a_i16 = _mm256_maddubs_epi16(ones_u8, a_i8);
+        let sum_a_i32 = _mm256_madd_epi16(sum_a_i16, ones_i16);
+
+        let diff_i32 = _mm256_sub_epi32(sum_i32, _mm256_slli_epi32(sum_a_i32, 3));
+        let sum_f32 = _mm256_cvtepi32_ps(diff_i32);
+
+        let d = _mm256_set1_ps(b4.d * b8.d);
+        total_acc = _mm256_fmadd_ps(sum_f32, d, total_acc);
+    }
+
+    hsum_ps256(total_acc)
+}
+
 /// Квантованная матрица весов в формате Q4_0, оптимизированная для векторного умножения y = x * W.
 /// Веса сохраняются по колонкам исходной матрицы [in_features, out_features].
 /// Сжатие: 6.4x.
@@ -1851,5 +1925,33 @@ mod tests {
                 got[c]
             );
         }
+    }
+
+    #[test]
+    fn vec_dot_q4_q8_matches_scalar_and_approximates_f32() {
+        let n = 32 * 8; // 8 блоков = 256 весов
+        let w: Vec<f32> = (0..n).map(|i| ((i as f32 % 17.0) - 8.0) * 0.15).collect();
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32 % 19.0) - 9.0) * 0.1).collect();
+
+        let mut blocks_q4 = vec![BlockQ4::default(); n / Q4_BLOCK_SIZE];
+        quantize_q4(&w, &mut blocks_q4);
+
+        let mut blocks_q8 = vec![BlockQ8::default(); n / Q8_BLOCK_SIZE];
+        quantize_q8(&x, &mut blocks_q8);
+
+        let scalar = vec_dot_q4_q8_scalar(&blocks_q4, &blocks_q8);
+        let fast = vec_dot_q4_q8(&blocks_q4, &blocks_q8);
+
+        // Целочисленный AVX2 результат должен строго совпадать со скалярным целочисленным
+        assert!(
+            (scalar - fast).abs() < 1e-3,
+            "scalar {scalar} vs fast {fast} differ by {}",
+            (scalar - fast).abs()
+        );
+
+        // И должен быть очень близок к прямому dot product на f32
+        let f32_dot: f32 = w.iter().zip(&x).map(|(&a, &b)| a * b).sum();
+        let rel_err = (f32_dot - fast).abs() / (f32_dot.abs() + 1e-5);
+        assert!(rel_err < 0.1 || (f32_dot - fast).abs() < 1.0);
     }
 }

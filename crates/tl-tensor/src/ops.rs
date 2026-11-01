@@ -638,45 +638,66 @@ impl Tensor {
         let q_data = self.data();
         let k_data = k.data();
         let v_data = v.data();
+
         let mut out = vec![0.0f32; b * h_q * t * d];
+        let total_heads = b * h_q;
+        let mut o = vec![0.0f32; d];
 
-        for bi in 0..b {
-            for hq in 0..h_q {
-                let hkv = hq / groups;
-                for i in 0..t {
-                    let n = i + 1;
-                    let q_offset = ((bi * h_q + hq) * t + i) * d;
-                    let q_vec = &q_data[q_offset..q_offset + d];
-                    let k_base = (bi * h_kv + hkv) * t * d;
+        for bh in 0..total_heads {
+            let bi = bh / h_q;
+            let hq = bh % h_q;
+            let hkv = hq / groups;
+            let k_base = (bi * h_kv + hkv) * t * d;
 
-                    let mut sc = Vec::with_capacity(n);
-                    let mut max_s = f32::NEG_INFINITY;
-                    for j in 0..n {
+            for i in 0..t {
+                let n = i + 1;
+                let q_offset = (bh * t + i) * d;
+                let q_vec = &q_data[q_offset..q_offset + d];
+                let out_offset = (bh * t + i) * d;
+
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                o.fill(0.0);
+
+                // Tiled online softmax over blocks of size 64 (zero heap allocations)
+                const BLOCK_SIZE: usize = 64;
+                for chunk_start in (0..n).step_by(BLOCK_SIZE) {
+                    let chunk_end = (chunk_start + BLOCK_SIZE).min(n);
+                    let mut tile_m = f32::NEG_INFINITY;
+                    let mut scores = [0.0f32; BLOCK_SIZE];
+
+                    for j in chunk_start..chunk_end {
                         let kj = &k_data[k_base + j * d..k_base + (j + 1) * d];
-                        let s = q_vec.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale;
-                        if s > max_s {
-                            max_s = s;
+                        let s = q_vec.iter().zip(kj).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                        scores[j - chunk_start] = s;
+                        if s > tile_m {
+                            tile_m = s;
                         }
-                        sc.push(s);
                     }
 
-                    let mut sum_exp = 0.0f32;
-                    for s in &mut sc {
-                        *s = (*s - max_s).exp();
-                        sum_exp += *s;
+                    if tile_m > m {
+                        let alpha = (m - tile_m).exp();
+                        m = tile_m;
+                        l *= alpha;
+                        for x in o.iter_mut() {
+                            *x *= alpha;
+                        }
                     }
 
-                    let out_offset = ((bi * h_q + hq) * t + i) * d;
-                    let out_slice = &mut out[out_offset..out_offset + d];
-                    for (j, &weight) in sc.iter().enumerate() {
+                    for j in chunk_start..chunk_end {
+                        let p = (scores[j - chunk_start] - m).exp();
+                        l += p;
                         let vj = &v_data[k_base + j * d..k_base + (j + 1) * d];
-                        for (o, &val) in out_slice.iter_mut().zip(vj) {
-                            *o += weight * val;
+                        for k in 0..d {
+                            o[k] += p * vj[k];
                         }
                     }
-                    for o in out_slice.iter_mut() {
-                        *o /= sum_exp;
-                    }
+                }
+
+                let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+                let out_head = &mut out[out_offset..out_offset + d];
+                for k in 0..d {
+                    out_head[k] = o[k] * inv_l;
                 }
             }
         }

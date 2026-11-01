@@ -154,3 +154,36 @@ fn quantized_session_speculative_lookup_roundtrip() {
     assert_eq!(out.len(), 5);
     assert!(steps > 0);
 }
+
+#[test]
+fn quantized_session_prefix_caching_matches_fresh_feed() {
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel = QuantizedModel::from_model(&model);
+
+    let system_prompt = vec![10, 20, 30, 40, 50];
+    let query_suffix = vec![7, 8, 9];
+    let full_prompt: Vec<usize> = system_prompt.iter().chain(&query_suffix).copied().collect();
+
+    // 1. Прямой прогон без кэша
+    let mut fresh_session = tl_model::QuantizedSession::new(&qmodel);
+    let fresh_logits = fresh_session.feed(&full_prompt);
+
+    // 2. Прогон через Prefix Caching
+    let mut prefix_cache = tl_model::PrefixKvCache::new(4096);
+
+    // Первый запрос: сохраняет системный промпт
+    let mut session1 = tl_model::QuantizedSession::new(&qmodel);
+    let _ = session1.feed_with_prefix_cache(&mut prefix_cache, &system_prompt);
+    assert_eq!(prefix_cache.len(), 1);
+
+    // Второй запрос с тем же системным промптом + новым суффиксом
+    let mut session2 = tl_model::QuantizedSession::new(&qmodel);
+    let cached_logits = session2.feed_with_prefix_cache(&mut prefix_cache, &full_prompt);
+
+    // Логиты должны совпадать на 100%
+    assert_eq!(fresh_logits.len(), cached_logits.len());
+    for (a, b) in fresh_logits.iter().zip(&cached_logits) {
+        assert!((a - b).abs() < 1e-4, "fresh {a} vs cached {b} differ");
+    }
+}

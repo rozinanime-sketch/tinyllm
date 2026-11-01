@@ -17,6 +17,8 @@ mod checkpoint;
 mod copy;
 pub mod lookup;
 pub mod paged;
+pub mod prefix;
+pub mod quantized_cache;
 pub mod quantized;
 pub mod grammar;
 
@@ -29,6 +31,8 @@ pub use copy::CopyHead;
 pub use grammar::{JsonGrammar, FsmState};
 pub use lookup::PromptLookup;
 pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, PagedSession, DEFAULT_BLOCK_SIZE};
+pub use prefix::PrefixKvCache;
+pub use quantized_cache::{QuantizedKvCache, QuantizedLayerCache};
 pub use quantized::{QuantizedModel, QuantizedSession};
 pub use tl_nn::RopeScaling;
 use copy::CopyCache;
@@ -388,6 +392,7 @@ impl Attention {
 // ---------------------------------------------------------------------------
 
 /// Ключи и значения одного слоя для уже обработанных токенов, отдельно по головам.
+#[derive(Clone, Debug)]
 pub struct LayerCache {
     pub(crate) heads: usize,
     pub(crate) head_dim: usize,
@@ -444,6 +449,7 @@ impl LayerCache {
 }
 
 /// KV-кэш всей модели: генерация нового токена не пересчитывает весь контекст.
+#[derive(Clone, Debug)]
 pub struct KvCache {
     pub(crate) layers: Vec<LayerCache>,
     copy: CopyCache,

@@ -354,6 +354,26 @@ impl LoreGraph {
             .unwrap_or_default()
     }
 
+    /// Возвращает всех непосредственных соседей сущности (входящие и исходящие рёбра).
+    pub fn get_all_neighbors(&self, entity: &str) -> Vec<String> {
+        let mut neighbors = Vec::new();
+        if let Some(list) = self.edges.get(entity) {
+            for (_, t) in list {
+                if !neighbors.contains(t) {
+                    neighbors.push(t.clone());
+                }
+            }
+        }
+        if let Some(list) = self.reverse_edges.get(entity) {
+            for (_, s) in list {
+                if !neighbors.contains(s) {
+                    neighbors.push(s.clone());
+                }
+            }
+        }
+        neighbors
+    }
+
     /// Возвращает все источники узла `target` по отношению `rel`.
     pub fn get_sources(&self, target: &str, rel: Relation) -> Vec<String> {
         self.reverse_edges

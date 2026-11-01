@@ -727,6 +727,31 @@ impl<'m> QuantizedSession<'m> {
         logits
     }
 
+    /// Выполняет prefill с использованием префиксного кэша (Prefix Caching).
+    /// Если начало промпта уже закэшировано (например, системный промпт или RAG-документы),
+    /// KV-кэш восстанавливается мгновенно, а вычисления производятся только для нового суффикса.
+    pub fn feed_with_prefix_cache(
+        &mut self,
+        prefix_cache: &mut crate::PrefixKvCache,
+        new_tokens: &[usize],
+    ) -> Vec<f32> {
+        if self.tokens.is_empty() {
+            if let Some((matched_len, cached_kv)) = prefix_cache.match_longest(new_tokens) {
+                if matched_len > 0 {
+                    self.cache = cached_kv;
+                    self.tokens.extend_from_slice(&new_tokens[..matched_len]);
+                    let suffix = &new_tokens[matched_len..];
+                    let res = self.feed(suffix);
+                    prefix_cache.insert(&self.tokens, &self.cache);
+                    return res;
+                }
+            }
+        }
+        let res = self.feed(new_tokens);
+        prefix_cache.insert(&self.tokens, &self.cache);
+        res
+    }
+
     /// Спекулятивное декодирование (Prompt Lookup Decoding) для 4-битной квантованной модели.
     /// Верифицирует суффиксные n-граммы контекста, разгоняя инференс до 25-35+ токенов/сек без потери качества.
     pub fn generate_with_lookup(&mut self, max_new: usize, stop: Option<usize>, min_match: usize, max_draft: usize) -> (Vec<usize>, usize) {

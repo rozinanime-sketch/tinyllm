@@ -302,17 +302,72 @@ impl Collection {
         let bm25_hits = self.search_bm25(query, pool);
         let dense_hits = sem.search(q_vec, pool);
 
-        const RRF_K: f32 = 60.0;
-        let mut rrf: HashMap<usize, f32> = HashMap::new();
-        for (rank, h) in bm25_hits.iter().enumerate() {
-            *rrf.entry(h.chunk_id as usize).or_default() += 1.0 / (RRF_K + rank as f32);
-        }
-        for (rank, &(cid, _)) in dense_hits.iter().enumerate() {
-            *rrf.entry(cid).or_default() += 1.0 / (RRF_K + rank as f32);
+        let bm25_ids: Vec<usize> = bm25_hits.iter().map(|h| h.chunk_id as usize).collect();
+        let dense_ids: Vec<usize> = dense_hits.iter().map(|&(cid, _)| cid).collect();
+        let fused = reciprocal_rank_fusion(&[(&bm25_ids, 1.0), (&dense_ids, 1.0)], 60.0);
+        let candidates: Vec<Hit> = fused
+            .into_iter()
+            .take(limit.max(RERANK_CANDIDATES as usize))
+            .map(|(cid, s)| self.hit(cid, s))
+            .collect();
+
+        let mut hits = if let Some(reranker) = reranker {
+            reranker.rerank(query, &self.operators, candidates)
+        } else {
+            candidates
+        };
+        hits.truncate(limit);
+        self.summary_first(&mut hits);
+        hits
+    }
+
+    /// Трёхсторонний гибридный поиск (BM25 + Dense + Lore Graph Multi-hop) через RRF.
+    /// Объединяет ключевые слова, семантический вектор и граф взаимосвязей персонажей/фракций.
+    pub fn search_graph_rrf(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        limit: usize,
+        reranker: Option<&Reranker>,
+    ) -> Vec<Hit> {
+        let pool = limit.max(RERANK_CANDIDATES as usize * 2);
+        let bm25_hits = self.search_bm25(query, pool);
+        let bm25_ids: Vec<usize> = bm25_hits.iter().map(|h| h.chunk_id as usize).collect();
+
+        let mut rankings: Vec<(Vec<usize>, f32)> = vec![(bm25_ids, 1.0)];
+
+        if let (Some(sem), Some(q_vec)) = (&self.semantic, query_vec) {
+            let dense_hits = sem.search(q_vec, pool);
+            let dense_ids: Vec<usize> = dense_hits.iter().map(|&(cid, _)| cid).collect();
+            rankings.push((dense_ids, 1.0));
         }
 
-        let mut fused: Vec<(usize, f32)> = rrf.into_iter().collect();
-        fused.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Графовое расширение: находим упоминания сущностей и их соседей по Lore Graph
+        let names = find_names(query, &self.operators);
+        let mut graph_chunk_ids = Vec::new();
+        for name in &names {
+            let related = crate::graph::CANONICAL_GRAPH.get_all_neighbors(name);
+            for rel_entity in related {
+                for prefix in [OPERATOR_FILE, CHARACTER] {
+                    let title = format!("{prefix}{rel_entity}");
+                    if let Some(docs) = self.by_title.get(&title) {
+                        for &d in docs {
+                            let c = self.docs[d].first_chunk;
+                            if !graph_chunk_ids.contains(&c) {
+                                graph_chunk_ids.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !graph_chunk_ids.is_empty() {
+            rankings.push((graph_chunk_ids, 0.75));
+        }
+
+        let ref_rankings: Vec<(&[usize], f32)> = rankings.iter().map(|(ids, w)| (ids.as_slice(), *w)).collect();
+        let fused = reciprocal_rank_fusion(&ref_rankings, 60.0);
+
         let candidates: Vec<Hit> = fused
             .into_iter()
             .take(limit.max(RERANK_CANDIDATES as usize))
@@ -552,6 +607,20 @@ pub fn search_many(
     Ok(parts.into_iter().flatten().collect())
 }
 
+/// Вычисляет Reciprocal Rank Fusion (RRF) по набору ранжированных списков с весами.
+/// RRF(d) = sum_r ( w_r / (k + rank_r(d)) )
+pub fn reciprocal_rank_fusion(rankings: &[(&[usize], f32)], k: f32) -> Vec<(usize, f32)> {
+    let mut scores: HashMap<usize, f32> = HashMap::new();
+    for &(items, weight) in rankings {
+        for (rank, &item) in items.iter().enumerate() {
+            *scores.entry(item).or_default() += weight / (k + rank as f32);
+        }
+    }
+    let mut result: Vec<(usize, f32)> = scores.into_iter().collect();
+    result.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    result
+}
+
 const OPERATOR_FILE: &str = "Operator file: ";
 /// Карточка персонажа (биография с вики, `tl-data wiki-characters`) — тоже досье.
 const CHARACTER: &str = "Character: ";
@@ -687,5 +756,26 @@ mod tests {
         assert_eq!(loaded.dim, sem.dim);
         assert_eq!(loaded.vectors, sem.vectors);
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_reciprocal_rank_fusion() {
+        // Список 1: [10, 20, 30]
+        // Список 2: [20, 10, 40]
+        let list1 = vec![10, 20, 30];
+        let list2 = vec![20, 10, 40];
+        let fused = reciprocal_rank_fusion(&[(&list1, 1.0), (&list2, 1.0)], 60.0);
+
+        // 10 и 20 оба имеют rank 0 и rank 1 в разных списках: одинаковый суммарный скор
+        // 1/(60+0) + 1/(60+1) = 1/60 + 1/61
+        assert_eq!(fused[0].0, 10);
+        assert_eq!(fused[1].0, 20);
+        assert!((fused[0].1 - fused[1].1).abs() < 1e-6);
+
+        // 30 имеет rank 2 в списке 1 (1/(60+2))
+        // 40 имеет rank 2 в списке 2 (1/(60+2))
+        assert_eq!(fused[2].0, 30);
+        assert_eq!(fused[3].0, 40);
+        assert!((fused[2].1 - fused[3].1).abs() < 1e-6);
     }
 }

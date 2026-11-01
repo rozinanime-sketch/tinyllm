@@ -118,7 +118,7 @@ impl Module for CopyHead {
 }
 
 /// Ключи копирующей головы и токены всех позиций, уже прошедших через модель.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CopyCache {
     k: Vec<f32>,
     ids: Vec<usize>,
