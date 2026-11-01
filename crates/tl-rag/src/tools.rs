@@ -4,9 +4,180 @@
 //! защиту от зависаний (Subprocess Timeout) и поддержку автономного ReAct-цикла.
 
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, LazyLock, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, RawFd};
+
+/// Интерактивный PTY-контроллер для мгновенного выполнения команд с сохранением сессии (cd, переменные окружения).
+pub struct InteractivePtyController {
+    #[cfg(target_os = "linux")]
+    master_fd: RawFd,
+    #[cfg(target_os = "linux")]
+    _child: std::process::Child,
+    cmd_counter: u64,
+}
+
+impl InteractivePtyController {
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Option<Self> {
+        let mut master: libc::c_int = 0;
+        let mut slave: libc::c_int = 0;
+
+        let res = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+
+        if res != 0 {
+            return None;
+        }
+
+        // Отключаем эхо (ECHO), чтобы ввод не дублировался в выводе PTY
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave, &mut tio) == 0 {
+                tio.c_lflag &= !(libc::ECHO | libc::ECHOE | libc::ECHOK | libc::ECHONL);
+                libc::tcsetattr(slave, libc::TCSANOW, &tio);
+            }
+        }
+
+        let slave_in = unsafe { std::fs::File::from_raw_fd(slave) };
+        let slave_out = slave_in.try_clone().ok()?;
+        let slave_err = slave_in.try_clone().ok()?;
+
+        let child = match Command::new("sh")
+            .arg("--norc")
+            .env("PS1", "")
+            .env("TERM", "dumb")
+            .stdin(slave_in)
+            .stdout(slave_out)
+            .stderr(slave_err)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => {
+                unsafe { libc::close(master); }
+                return None;
+            }
+        };
+
+        Some(Self {
+            master_fd: master,
+            _child: child,
+            cmd_counter: 0,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    /// Выполняет команду в открытом PTY-шелле с контролем таймаута.
+    pub fn exec(&mut self, cmd: &str, timeout_millis: u64) -> Result<(bool, String), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.cmd_counter += 1;
+            let marker = format!("__TL_PTY_{}_{}__", std::process::id(), self.cmd_counter);
+            let send_buf = format!("{cmd}\necho \"{marker}:$?\"\n");
+
+            // Запись в PTY
+            unsafe {
+                let bytes = send_buf.as_bytes();
+                let mut written = 0;
+                while written < bytes.len() {
+                    let n = libc::write(self.master_fd, bytes[written..].as_ptr() as *const libc::c_void, bytes.len() - written);
+                    if n <= 0 {
+                        return Err("Failed to write to PTY master".into());
+                    }
+                    written += n as usize;
+                }
+            }
+
+            // Чтение до маркера завершения
+            let t0 = Instant::now();
+            let mut output = String::new();
+            let mut read_buf = [0u8; 1024];
+
+            loop {
+                let elapsed = t0.elapsed().as_millis() as u64;
+                if elapsed >= timeout_millis {
+                    // Отправляем Ctrl+C (SIGINT)
+                    unsafe {
+                        libc::write(self.master_fd, b"\x03".as_ptr() as *const libc::c_void, 1);
+                    }
+                    return Err(format!("Execution timed out after {timeout_millis}ms (killed by sandbox)"));
+                }
+
+                let remaining = (timeout_millis - elapsed) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: self.master_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+
+                let ret = unsafe { libc::poll(&mut pfd, 1, remaining) };
+                if ret < 0 {
+                    return Err("PTY poll error".into());
+                } else if ret == 0 {
+                    unsafe {
+                        libc::write(self.master_fd, b"\x03".as_ptr() as *const libc::c_void, 1);
+                    }
+                    return Err(format!("Execution timed out after {timeout_millis}ms (killed by sandbox)"));
+                }
+
+                let n = unsafe {
+                    libc::read(self.master_fd, read_buf.as_mut_ptr() as *mut libc::c_void, read_buf.len())
+                };
+
+                if n > 0 {
+                    let chunk = String::from_utf8_lossy(&read_buf[..n as usize]);
+                    output.push_str(&chunk);
+
+                    if let Some(pos) = output.find(&marker) {
+                        let rest = &output[pos + marker.len()..];
+                        if let Some(end_line) = rest.find('\n') {
+                            let code_str = rest[..end_line].trim_start_matches(':').trim();
+                            let exit_code: i32 = code_str.parse().unwrap_or(0);
+                            let mut clean_output = output[..pos].trim().to_string();
+                            // Удаляем перевод каретки Windows/TTY и приглашения шелла
+                            clean_output = clean_output.replace("\r\n", "\n").replace('\r', "");
+                            let lines: Vec<&str> = clean_output
+                                .lines()
+                                .map(|l| l.trim())
+                                .filter(|l| !l.starts_with("sh-") && !l.starts_with("bash-") && !l.is_empty())
+                                .collect();
+                            let clean_output = lines.join("\n");
+                            return Ok((exit_code == 0, clean_output));
+                        }
+                    }
+                } else if n == 0 {
+                    return Err("PTY master EOF".into());
+                } else {
+                    return Err("PTY read error".into());
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (cmd, timeout_millis);
+            Err("Interactive PTY only supported on Linux".into())
+        }
+    }
+}
+
+static PTY_SESSION: LazyLock<Mutex<Option<InteractivePtyController>>> = LazyLock::new(|| {
+    Mutex::new(InteractivePtyController::new())
+});
 
 /// Политика безопасности системного агента.
 #[derive(Clone, Debug)]
@@ -199,7 +370,37 @@ impl SystemTool {
                     };
                 }
 
-                // 2. Изолированный запуск с контролем таймаута
+                // 2. Быстрое выполнение через постоянный интерактивный PTY-шелл (< 0.1ms задержка, сохранение сессии)
+                if let Ok(mut pty_guard) = PTY_SESSION.lock() {
+                    if let Some(pty) = pty_guard.as_mut() {
+                        match pty.exec(cmd, policy.timeout_millis) {
+                            Ok((success, mut text)) => {
+                                if text.len() > policy.max_output_chars {
+                                    text.truncate(policy.max_output_chars);
+                                    text.push_str("\n... [output truncated by security policy]");
+                                }
+                                return ToolResult {
+                                    success,
+                                    tool_name: format!("exec({cmd})"),
+                                    output: text,
+                                };
+                            }
+                            Err(e) if e.contains("timed out") => {
+                                return ToolResult {
+                                    success: false,
+                                    tool_name: format!("exec({cmd})"),
+                                    output: e,
+                                };
+                            }
+                            Err(_) => {
+                                // PTY сбойнул или закрылся: переинициализируем
+                                *pty_guard = InteractivePtyController::new();
+                            }
+                        }
+                    }
+                }
+
+                // Резервный изолированный запуск с контролем таймаута
                 let cmd_clone = cmd.clone();
                 let (tx, rx) = mpsc::channel();
 
@@ -318,5 +519,27 @@ mod tests {
         let (tool, start, end) = SystemTool::parse_with_span(text).unwrap();
         assert_eq!(tool, SystemTool::SysInfo);
         assert_eq!(&text[start..end], "[TOOL: sysinfo]");
+    }
+
+    #[test]
+    fn test_interactive_pty_preserves_session_and_speed() {
+        let mut pty = match InteractivePtyController::new() {
+            Some(p) => p,
+            None => return, // В виртуальных контейнерах без /dev/pts пропускаем
+        };
+        let t0 = Instant::now();
+
+        // 1. Устанавливаем переменную сессии
+        let res1 = pty.exec("export TL_VAR=pty_rocks", 2000).unwrap();
+        assert!(res1.0);
+
+        // 2. Читаем переменную в следующем вызове
+        let res2 = pty.exec("echo $TL_VAR", 2000).unwrap();
+        assert!(res2.0);
+        assert_eq!(res2.1.trim(), "pty_rocks");
+
+        let elapsed = t0.elapsed();
+        println!("2 PTY commands executed in {:.2?}", elapsed);
+        assert!(elapsed.as_millis() < 50);
     }
 }

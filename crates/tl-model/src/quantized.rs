@@ -315,6 +315,12 @@ impl QuantizedModel {
                     std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
                 };
                 r.read_exact(byte_slice)?;
+                #[cfg(target_os = "linux")]
+                if byte_len >= 4096 {
+                    unsafe {
+                        libc::madvise(byte_slice.as_mut_ptr() as *mut libc::c_void, byte_len, libc::MADV_HUGEPAGE);
+                    }
+                }
                 tensors_q.insert(
                     name,
                     (shape, AnyQuantizedMatrix::Q4(QuantizedMatrixQ4 { in_features: in_dim, out_features: out_dim, blocks })),
@@ -328,6 +334,12 @@ impl QuantizedModel {
                     std::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, byte_len)
                 };
                 r.read_exact(byte_slice)?;
+                #[cfg(target_os = "linux")]
+                if byte_len >= 4096 {
+                    unsafe {
+                        libc::madvise(byte_slice.as_mut_ptr() as *mut libc::c_void, byte_len, libc::MADV_HUGEPAGE);
+                    }
+                }
                 tensors_q.insert(
                     name,
                     (shape, AnyQuantizedMatrix::Q3_K(QuantizedMatrixQ3_K { in_features: in_dim, out_features: out_dim, blocks })),
@@ -340,6 +352,12 @@ impl QuantizedModel {
                     std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, byte_len)
                 };
                 r.read_exact(byte_slice)?;
+                #[cfg(target_os = "linux")]
+                if byte_len >= 4096 {
+                    unsafe {
+                        libc::madvise(byte_slice.as_mut_ptr() as *mut libc::c_void, byte_len, libc::MADV_HUGEPAGE);
+                    }
+                }
                 tensors_f32.insert(name, (shape, data));
             } else {
                 return Err(CheckpointError::Format(format!("unknown dtype {dtype} for {name}")));

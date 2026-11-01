@@ -76,29 +76,76 @@ pub struct Rope {
     pub head_dim: usize,
     pub base: f32,
     pub scaling: Option<RopeScaling>,
+    /// Таблица предрассчитанных тригонометрических коэффициентов (LUT cos/sin).
+    lut: Vec<(f32, f32)>,
+    max_cached_pos: usize,
 }
 
 impl Rope {
+    fn build_lut(head_dim: usize, base: f32, scaling: Option<RopeScaling>, max_pos: usize) -> Vec<(f32, f32)> {
+        let (d, h) = (head_dim, head_dim / 2);
+        let mut lut = Vec::with_capacity(max_pos * h);
+        for pos in 0..max_pos {
+            for j in 0..h {
+                let i = (j % h) as f32;
+                let freq = base.powf(-2.0 * i / d as f32);
+                let (eff_freq, mscale) = match scaling {
+                    None => (freq, 1.0),
+                    Some(RopeScaling::Linear { factor }) => (freq / factor, 1.0),
+                    Some(RopeScaling::Yarn {
+                        factor,
+                        original_max_seq_len,
+                        beta_fast,
+                        beta_slow,
+                        mscale,
+                    }) => {
+                        let r = (original_max_seq_len as f32) * freq / (2.0 * std::f32::consts::PI);
+                        let gamma = if r >= beta_fast {
+                            1.0
+                        } else if r <= beta_slow {
+                            0.0
+                        } else {
+                            (r - beta_slow) / (beta_fast - beta_slow)
+                        };
+                        ((1.0 - gamma) * (freq / factor) + gamma * freq, mscale)
+                    }
+                };
+                let angle = pos as f32 * eff_freq;
+                lut.push((mscale * angle.cos(), mscale * angle.sin()));
+            }
+        }
+        lut
+    }
+
     pub fn new(head_dim: usize, base: f32) -> Rope {
         assert!(head_dim.is_multiple_of(2), "RoPE needs an even head dimension, got {head_dim}");
+        let max_cached_pos = 2048;
+        let lut = Self::build_lut(head_dim, base, None, max_cached_pos);
         Rope {
             head_dim,
             base,
             scaling: None,
+            lut,
+            max_cached_pos,
         }
     }
 
     pub fn with_scaling(head_dim: usize, base: f32, scaling: RopeScaling) -> Rope {
         assert!(head_dim.is_multiple_of(2), "RoPE needs an even head dimension, got {head_dim}");
+        let max_cached_pos = 2048;
+        let lut = Self::build_lut(head_dim, base, Some(scaling), max_cached_pos);
         Rope {
             head_dim,
             base,
             scaling: Some(scaling),
+            lut,
+            max_cached_pos,
         }
     }
 
     pub fn set_scaling(&mut self, scaling: Option<RopeScaling>) {
         self.scaling = scaling;
+        self.lut = Self::build_lut(self.head_dim, self.base, self.scaling, self.max_cached_pos);
     }
 
     /// Вычисляет эффективную частоту и температурный множитель mscale для j-го измерения (0..head_dim/2).
@@ -143,6 +190,7 @@ impl Rope {
     }
 
     /// Поворачивает срез `x` формы `[n_heads, head_dim]` in-place для одной позиции `pos`.
+    /// Использует предварительно рассчитанную таблицу LUT для исключения вызовов sin/cos в цикле.
     pub fn apply_to_slice(&self, x: &mut [f32], pos: usize, n_heads: usize) {
         let (d, h) = (self.head_dim, self.head_dim / 2);
         assert_eq!(
@@ -152,17 +200,31 @@ impl Rope {
             x.len(),
             n_heads * d
         );
-        for j in 0..h {
-            let (freq, mscale) = self.freq_and_mscale(j);
-            let angle = pos as f32 * freq;
-            let c = mscale * angle.cos();
-            let s = mscale * angle.sin();
-            for head in 0..n_heads {
-                let off = head * d;
-                let v0 = x[off + j];
-                let v1 = x[off + j + h];
-                x[off + j] = v0 * c - v1 * s;
-                x[off + j + h] = v0 * s + v1 * c;
+        if pos < self.max_cached_pos {
+            let offset = pos * h;
+            for j in 0..h {
+                let (c, s) = self.lut[offset + j];
+                for head in 0..n_heads {
+                    let off = head * d;
+                    let v0 = x[off + j];
+                    let v1 = x[off + j + h];
+                    x[off + j] = v0 * c - v1 * s;
+                    x[off + j + h] = v0 * s + v1 * c;
+                }
+            }
+        } else {
+            for j in 0..h {
+                let (freq, mscale) = self.freq_and_mscale(j);
+                let angle = pos as f32 * freq;
+                let c = mscale * angle.cos();
+                let s = mscale * angle.sin();
+                for head in 0..n_heads {
+                    let off = head * d;
+                    let v0 = x[off + j];
+                    let v1 = x[off + j + h];
+                    x[off + j] = v0 * c - v1 * s;
+                    x[off + j + h] = v0 * s + v1 * c;
+                }
             }
         }
     }

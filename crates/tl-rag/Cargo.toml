@@ -14,3 +14,5 @@ tl-nn = { path = "../tl-nn" }
 tl-model = { path = "../tl-model" }
 tl-tokenizer = { path = "../tl-tokenizer" }
 tl-train = { path = "../tl-train" }
+mimalloc = { workspace = true }
+libc = "0.2"

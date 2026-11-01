@@ -5,7 +5,6 @@
 //! в строго одинаковых условиях: одинаковые retrieved documents, промпты,
 //! настройки AnswerGate и greedy-параметры.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -104,6 +103,7 @@ fn token_f1(pred: &str, targets: &[String]) -> f32 {
     best_f1
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 struct FrozenInput {
     id: String,
@@ -139,6 +139,7 @@ struct QuestionResult {
     tok_per_sec: f32,
 }
 
+#[allow(dead_code)]
 struct ModelEvaluationSummary {
     model_tag: String,
     exact_match_all: f32,

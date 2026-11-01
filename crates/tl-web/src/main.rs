@@ -25,6 +25,9 @@ use tokio::sync::{broadcast, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::services::{ServeDir, ServeFile};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use worker::{Chat, Job};
 
 pub const COLLECTION: &str = "arknights";
@@ -129,8 +132,14 @@ async fn main() {
         .fallback_service(ui)
         .with_state(app);
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| panic!("cannot listen on {addr}: {e}"));
-    eprintln!("tinyllm web: http://{addr}");
+    use axum::serve::ListenerExt;
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .unwrap_or_else(|e| panic!("cannot listen on {addr}: {e}"))
+        .tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
+    eprintln!("tinyllm web: http://{addr} (TCP_NODELAY active)");
     axum::serve(listener, router).await.expect("server error");
 }
 

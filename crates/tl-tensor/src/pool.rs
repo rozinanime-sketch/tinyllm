@@ -48,6 +48,16 @@ impl ThreadPool {
             std::thread::Builder::new()
                 .name(format!("tl-worker-{worker_id}"))
                 .spawn(move || {
+                    // Привязка потока к физическому ядру CPU (Core Affinity) для предотвращения инвалидации L1/L2 кэша
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let num_cpus = libc::sysconf(libc::_SC_NPROCESSORS_ONLN).max(1) as usize;
+                        let target_cpu = (worker_id + 1) % num_cpus;
+                        let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_SET(target_cpu, &mut cpuset);
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset);
+                    }
+
                     let (lock, cvar_work, cvar_done) = &*state_clone;
                     let mut my_epoch = 0;
                     loop {

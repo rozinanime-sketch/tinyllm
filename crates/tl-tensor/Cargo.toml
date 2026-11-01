@@ -4,5 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+libc = "0.2"
 # своя: вычисления на видеокарте через Vulkan (сама без сторонних зависимостей)
 tl-gpu = { path = "../tl-gpu" }

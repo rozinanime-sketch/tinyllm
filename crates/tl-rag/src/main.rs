@@ -16,6 +16,9 @@ use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use tl_rag::{
     expand_query, lore_eval, needs_translation, own::select_sources, qa, translate_query, Answerer, ChunkConfig, ExternalLlm, Index, OpenAiCompatible,
     OwnModel, Result,

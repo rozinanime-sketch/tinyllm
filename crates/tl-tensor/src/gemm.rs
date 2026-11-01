@@ -153,6 +153,15 @@ fn gemv_1x_chunk(a: &[f32], b: &[f32], b_trans: bool, out: &mut [f32], j0: usize
     if b_trans {
         // B хранится как [n, k]: для каждого j строка B лежит подряд в памяти — скалярное произведение!
         for (idx, j) in (j0..j1).enumerate() {
+            // Software prefetch следующей строки матрицы B в кэш L1
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                if j + 1 < j1 {
+                    let next_row = b.as_ptr().add((j + 1) * k);
+                    core::arch::x86_64::_mm_prefetch(next_row as *const i8, core::arch::x86_64::_MM_HINT_T0);
+                }
+            }
+
             let b_row = &b[j * k..(j + 1) * k];
             let mut sum0 = 0.0f32;
             let mut sum1 = 0.0f32;
@@ -161,6 +170,13 @@ fn gemv_1x_chunk(a: &[f32], b: &[f32], b_trans: bool, out: &mut [f32], j0: usize
             let chunks = k / 16;
             for c in 0..chunks {
                 let off = c * 16;
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    if off + 32 < k {
+                        core::arch::x86_64::_mm_prefetch(b_row.as_ptr().add(off + 32) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+                    }
+                }
+
                 let a16: &[f32; 16] = a[off..off + 16].try_into().unwrap();
                 let b16: &[f32; 16] = b_row[off..off + 16].try_into().unwrap();
                 sum0 = a16[0].mul_add(b16[0], sum0);

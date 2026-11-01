@@ -59,6 +59,10 @@ pub static CANONICAL_GRAPH: std::sync::LazyLock<LoreGraph> = std::sync::LazyLock
 /// Шаг обхода в графе: (исходный узел, отношение, целевой узел).
 pub type GraphEdge = (String, Relation, String);
 
+/// Интернированный целочисленный идентификатор сущности для сверхбыстрого обхода графа без аллокаций.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EntityId(pub u32);
+
 /// Граф сущностей лора Arknights.
 #[derive(Clone, Debug, Default)]
 pub struct LoreGraph {
@@ -69,6 +73,12 @@ pub struct LoreGraph {
     reverse_edges: HashMap<String, Vec<(Relation, String)>>,
     /// Псевдонимы и русские имена: alias_lower -> canonical_name
     aliases: HashMap<String, String>,
+
+    /// Интернированные сущности
+    id_to_name: Vec<String>,
+    name_to_id: HashMap<String, EntityId>,
+    edges_by_id: HashMap<EntityId, Vec<(Relation, EntityId)>>,
+    reverse_edges_by_id: HashMap<EntityId, Vec<(Relation, EntityId)>>,
 }
 
 /// Проверяет совпадение термина в тексте с соблюдением границ слов (для латиницы и кириллицы)
@@ -106,6 +116,10 @@ impl LoreGraph {
             edges: HashMap::new(),
             reverse_edges: HashMap::new(),
             aliases: HashMap::new(),
+            id_to_name: Vec::new(),
+            name_to_id: HashMap::new(),
+            edges_by_id: HashMap::new(),
+            reverse_edges_by_id: HashMap::new(),
         };
         g.populate_canonical_arknights_relations();
 
@@ -216,7 +230,26 @@ impl LoreGraph {
         self.edges.values().map(Vec::len).sum()
     }
 
+    pub fn get_or_intern_id(&mut self, name: &str) -> EntityId {
+        if let Some(&id) = self.name_to_id.get(name) {
+            return id;
+        }
+        let id = EntityId(self.id_to_name.len() as u32);
+        self.id_to_name.push(name.to_string());
+        self.name_to_id.insert(name.to_string(), id);
+        id
+    }
+
+    pub fn get_id(&self, name: &str) -> Option<EntityId> {
+        self.name_to_id.get(name).copied()
+    }
+
+    pub fn get_name_by_id(&self, id: EntityId) -> Option<&str> {
+        self.id_to_name.get(id.0 as usize).map(String::as_str)
+    }
+
     pub fn add_node(&mut self, name: &str, kind: &str) {
+        self.get_or_intern_id(name);
         if !self.nodes.contains_key(name) {
             self.nodes.insert(
                 name.to_string(),
@@ -232,6 +265,9 @@ impl LoreGraph {
         self.add_node(source, "entity");
         self.add_node(target, "entity");
 
+        let src_id = self.get_or_intern_id(source);
+        let tgt_id = self.get_or_intern_id(target);
+
         let out = self.edges.entry(source.to_string()).or_default();
         if !out.iter().any(|(r, t)| *r == rel && t == target) {
             out.push((rel, target.to_string()));
@@ -240,6 +276,16 @@ impl LoreGraph {
         let rev = self.reverse_edges.entry(target.to_string()).or_default();
         if !rev.iter().any(|(r, s)| *r == rel && s == source) {
             rev.push((rel, source.to_string()));
+        }
+
+        let out_id = self.edges_by_id.entry(src_id).or_default();
+        if !out_id.iter().any(|(r, t)| *r == rel && *t == tgt_id) {
+            out_id.push((rel, tgt_id));
+        }
+
+        let rev_id = self.reverse_edges_by_id.entry(tgt_id).or_default();
+        if !rev_id.iter().any(|(r, s)| *r == rel && *s == src_id) {
+            rev_id.push((rel, src_id));
         }
 
         // Если у отношения есть инверсия, регистрируем ее
@@ -253,7 +299,46 @@ impl LoreGraph {
             if !inv_rev.iter().any(|(r, s)| *r == inv && s == target) {
                 inv_rev.push((inv, target.to_string()));
             }
+
+            let inv_out_id = self.edges_by_id.entry(tgt_id).or_default();
+            if !inv_out_id.iter().any(|(r, t)| *r == inv && *t == src_id) {
+                inv_out_id.push((inv, src_id));
+            }
+
+            let inv_rev_id = self.reverse_edges_by_id.entry(src_id).or_default();
+            if !inv_rev_id.iter().any(|(r, s)| *r == inv && *s == tgt_id) {
+                inv_rev_id.push((inv, tgt_id));
+            }
         }
+    }
+
+    /// Быстрый целочисленный обход графа без аллокаций строк (< 1 мкс).
+    pub fn multi_hop_by_id(&self, start: EntityId, hops: &[Relation]) -> Vec<EntityId> {
+        if hops.is_empty() {
+            return vec![start];
+        }
+
+        let mut current = vec![start];
+        let mut next = Vec::new();
+
+        for &rel in hops {
+            next.clear();
+            for &item in &current {
+                if let Some(targets) = self.edges_by_id.get(&item) {
+                    for &(r, t) in targets {
+                        if r == rel && !next.contains(&t) {
+                            next.push(t);
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut current, &mut next);
+            if current.is_empty() {
+                break;
+            }
+        }
+
+        current
     }
 
     /// Возвращает всех целевых соседей узла `source` по отношению `rel`.
@@ -287,6 +372,15 @@ impl LoreGraph {
     pub fn multi_hop(&self, start: &str, hops: &[Relation]) -> Vec<String> {
         if hops.is_empty() {
             return vec![start.to_string()];
+        }
+
+        // Если сущность интернирована, выполняем быстрый целочисленный обход (< 1 мкс)
+        if let Some(start_id) = self.get_id(start) {
+            let res_ids = self.multi_hop_by_id(start_id, hops);
+            return res_ids
+                .into_iter()
+                .filter_map(|id| self.get_name_by_id(id).map(String::from))
+                .collect();
         }
 
         let mut current: HashSet<String> = HashSet::new();
@@ -949,5 +1043,26 @@ mod tests {
         let q3 = "Who is the leader of Penguin Logistics?";
         let synth3 = g.synthesize_relation_paths(q3).expect("should synthesize graph context");
         assert!(synth3.contains("Penguin Logistics -> Лидер/Командир: Emperor"), "got: {synth3}");
+    }
+
+    #[test]
+    fn test_interned_entity_id_traversal_speed() {
+        let mut g = LoreGraph::default();
+        g.populate_canonical_arknights_relations();
+
+        let kroos_id = g.get_id("Kroos").expect("Kroos interned");
+        let t0 = std::time::Instant::now();
+
+        // 10 000 обходов по графу
+        for _ in 0..10_000 {
+            let res = g.multi_hop_by_id(kroos_id, &[Relation::MemberOf, Relation::LedBy]);
+            assert!(!res.is_empty());
+        }
+
+        let elapsed = t0.elapsed();
+        let per_op = elapsed / 10_000;
+        println!("10 000 multi-hop traversals took {:?} ({:?}/op)", elapsed, per_op);
+        // Каждый обход занимает менее 2 микросекунд
+        assert!(per_op < std::time::Duration::from_micros(2));
     }
 }

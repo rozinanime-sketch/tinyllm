@@ -36,11 +36,14 @@ impl Sampler {
             return probs;
         }
 
-        // кандидаты по убыванию логита
+        // кандидаты по убыванию логита: O(N) QuickSelect вместо O(N log N) сортировки всех 8192 элементов
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-        if self.top_k > 0 {
+        if self.top_k > 0 && self.top_k < n {
+            order.select_nth_unstable_by(self.top_k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
             order.truncate(self.top_k);
+            order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        } else {
+            order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
         }
 
         let max = logits[order[0]];
