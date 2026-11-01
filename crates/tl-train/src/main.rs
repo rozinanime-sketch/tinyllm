@@ -453,8 +453,20 @@ fn run(args: Vec<String>) -> Result<()> {
 fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
     let model = match a.opt("init") {
         Some(path) => {
-            let m = Model::load(&path)?;
+            let mut m = Model::load(&path)?;
             println!("continuing from {path} (optimizer state starts fresh)");
+            if let Some(ctx) = a.opt("ctx") {
+                let ctx_val: usize = ctx.parse().map_err(|_| "bad value for --ctx")?;
+                println!("overriding model max_seq_len: {} -> {ctx_val}", m.cfg.max_seq_len);
+                m.cfg.max_seq_len = ctx_val;
+            }
+            if let Some(yarn_scale) = a.opt("yarn") {
+                let factor: f32 = yarn_scale.parse().map_err(|_| "bad value for --yarn factor")?;
+                let orig_len = m.cfg.max_seq_len;
+                println!("applying YaRN RoPE scaling factor {factor} (orig context {orig_len})");
+                m.set_rope_scaling(Some(tl_model::RopeScaling::yarn(factor, orig_len)));
+                m.cfg.max_seq_len = (orig_len as f32 * factor) as usize;
+            }
             m
         }
         None => {

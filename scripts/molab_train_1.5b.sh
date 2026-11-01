@@ -163,6 +163,7 @@ if [[ " $STAGES " =~ " sft " ]]; then
         --tokenizer "$TOKENIZER" \
         --data "$SFT_DIR" \
         --gpu true \
+        --ctx "$CTX" \
         --batch "$BATCH" \
         --accum "$ACCUM" \
         --steps 4000 \
