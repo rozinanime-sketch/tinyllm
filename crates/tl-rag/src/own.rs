@@ -59,10 +59,14 @@ impl OwnModel {
             (ModelBackend::Full(m), v)
         };
 
-        let tok_path = if vocab_size == 8192 && std::path::Path::new("data/models/arknights-multilingual-8k.bpe").exists() {
+        let tok_path = if (model_path.contains("multilingual") || model_path.contains("1.5b") || model_path.contains("amiya-1.5b"))
+            && std::path::Path::new("data/models/arknights-multilingual-8k.bpe").exists()
+        {
             "data/models/arknights-multilingual-8k.bpe"
         } else if vocab_size == 8192 && std::path::Path::new("data/models/arknights-v3-8k.bpe").exists() {
             "data/models/arknights-v3-8k.bpe"
+        } else if vocab_size == 8192 && std::path::Path::new("data/models/arknights-multilingual-8k.bpe").exists() {
+            "data/models/arknights-multilingual-8k.bpe"
         } else if std::path::Path::new("data/models/arknights-ru-4k.bpe").exists() {
             "data/models/arknights-ru-4k.bpe"
         } else {
