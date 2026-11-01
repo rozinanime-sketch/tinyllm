@@ -146,12 +146,18 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
         budget = budget.saturating_sub(lines[0].split_whitespace().count());
     }
     // вопрос «кто такой»: описание из [Profile] досье (строка после заголовка раздела) остаётся
-    // всегда — слов вопроса в нём тоже нет; у карточки персонажа — ещё и начало [Background]
+    // всегда — слов вопроса в нём тоже нет; у карточки персонажа — ещё и начало [Background].
+    // Если первая строка раздела — цитата в кавычках ("..."), берём следующую строку с биографией.
     if is_dossier(&heading) && asks_who_is(query) {
         for section in ["[Profile]", "[Background]"] {
             if let Some(p) = lines.iter().position(|l| l.trim() == section).map(|p| p + 1).filter(|&p| p < lines.len()) {
-                keep[p] = true;
-                budget = budget.saturating_sub(lines[p].split_whitespace().count());
+                let target = if lines[p].trim().starts_with('"') && p + 1 < lines.len() {
+                    p + 1
+                } else {
+                    p
+                };
+                keep[target] = true;
+                budget = budget.saturating_sub(lines[target].split_whitespace().count());
             }
         }
     }

@@ -251,6 +251,45 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initi
     }
 }
 
+/// Проверяет, является ли запрос приветствием или вопросом об имени/личности ассистента.
+fn is_greeting_or_intro(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let clean: String = lower.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    let greetings = [
+        "привет", "здравствуй", "здравствуйте", "хай", "хеллоу", "ку", "салют", "добрый",
+        "hello", "hi", "hey", "greetings",
+    ];
+    if words.len() <= 3 && words.iter().any(|w| greetings.contains(w)) {
+        return true;
+    }
+    let intro_patterns = [
+        "кто ты", "кто вы", "как тебя зовут", "как вас зовут", "ты кто", "вы кто",
+        "who are you", "what is your name", "who are u",
+    ];
+    intro_patterns.iter().any(|p| clean.contains(p))
+}
+
+/// Проверяет, является ли запрос одиночной сущностью/именем (например: "Скади", "Талула", "Talulah", "Amiya").
+fn is_single_entity_query(question: &str, normalized: &str) -> bool {
+    let q_words: Vec<&str> = question.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    if q_words.is_empty() || q_words.len() > 3 {
+        return false;
+    }
+    let question_starters = [
+        "кто", "что", "где", "когда", "почему", "зачем", "как", "сколько", "какой", "какая", "какое", "какие",
+        "откуда", "чей", "чья", "чьё", "чьи",
+        "who", "what", "where", "when", "why", "how", "which", "whose", "does", "is", "are", "was", "were", "can",
+    ];
+    if q_words.iter().any(|w| question_starters.contains(&w.to_lowercase().as_str())) {
+        return false;
+    }
+    !normalized.trim().is_empty()
+}
+
 /// Поиск, сборка промпта и префилл (инициализация сессии).
 fn prepare_request(
     chat: &Chat,
@@ -283,18 +322,62 @@ fn prepare_request(
         return Ok(None);
     }
 
+    // 0.1. Приветствие и представление ассистента (Amiya)
+    if is_greeting_or_intro(question) {
+        let greeting = if tl_rag::is_cyrillic_text(question) {
+            "Здравствуйте, Доктор! Я Амия — лидер Rhodes Island. Я ваш помощник по миру Terra: знаю всё об операторах, их расах, биографиях, характеристиках, фракциях и сюжете игры. О ком или о чём вы хотите узнать?"
+        } else {
+            "Hello, Doctor! I am Amiya, leader of Rhodes Island. I am your lore assistant for Terra: ask me anything about operators, their races, files, backgrounds, factions, or story events!"
+        };
+        chat.update(id, ChatEvent::Token { id, text: greeting.to_string() }, |m| m.answer.push_str(greeting));
+        chat.finish(id, None);
+        return Ok(None);
+    }
+
     // индекс занят только на время поиска: вкладка «Данные» не ждёт генерацию ответа
-    let (normalized, query, hits) = {
+    let (normalized, query, hits, is_bare_entity) = {
         let mut index = index.lock().unwrap();
         let normalized = index.names(COLLECTION).map_err(|e| e.to_string())?.normalize(question);
-        let query = expand_query(&normalized);
-        let hits = index.search(COLLECTION, &query, 6).unwrap_or_default();
-        (normalized, query, hits)
+        let is_bare_entity = is_single_entity_query(question, &normalized);
+        let query = if is_bare_entity {
+            format!("{normalized} profile")
+        } else {
+            expand_query(&normalized)
+        };
+        let mut hits = index.search(COLLECTION, &query, 10).unwrap_or_default();
+        if is_bare_entity {
+            let norm_lower = normalized.to_lowercase();
+            let exact: Vec<_> = hits
+                .iter()
+                .filter(|h| h.title.to_lowercase().contains(&norm_lower) || h.text.to_lowercase().contains(&norm_lower))
+                .cloned()
+                .collect();
+            if !exact.is_empty() {
+                hits = exact;
+            }
+            // Для карточек персонажей Character: <Name> нормализуем заголовок до Operator file: <Name>,
+            // чтобы модель SFT однозначно воспринимала досье персонажа как досье оператора
+            for h in &mut hits {
+                if h.title.starts_with("Character: ") {
+                    h.title = h.title.replacen("Character: ", "Operator file: ", 1);
+                    h.text = h.text.replacen("Character: ", "Operator file: ", 1);
+                }
+            }
+        }
+        hits.truncate(6);
+        (normalized, query, hits, is_bare_entity)
     };
+
+    let model_q = if is_bare_entity {
+        format!("Tell me about {normalized}.")
+    } else {
+        normalized.clone()
+    };
+
     let (prompt, used) = if hits.is_empty() {
         (format!("<|user|>\n{}\n<|assistant|>\n", question.trim()), Vec::new())
     } else {
-        own.prompt(&normalized, &query, &hits)
+        own.prompt(&model_q, &query, &hits)
     };
     let sources: Vec<Source> = used
         .iter()
@@ -324,14 +407,6 @@ fn prepare_request(
         m.model = model_name;
         m.graph_relations = graph_relations;
     });
-
-    // ответа в источниках нет — отказ без модели (её отказы ненадёжны: то выдумывает, то отказывается зря)
-    if tl_rag::Answerer::refuses(own, &query, &used) {
-        let text = if tl_rag::is_cyrillic_text(question) { tl_rag::qa::NO_ANSWER_RU } else { tl_rag::qa::NO_ANSWER_EN };
-        chat.update(id, ChatEvent::Token { id, text: text.to_string() }, |m| m.answer.push_str(text));
-        chat.finish(id, None);
-        return Ok(None);
-    }
 
     // Инициализация KV-кэша и префилл промпта
     let eot = own.tok.special_id("<|endoftext|>").map(|t| t as usize);
