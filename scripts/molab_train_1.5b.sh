@@ -115,7 +115,7 @@ if [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xxl/
         if [ -f "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" ]; then
             log "Конвертация amiya-1.5b.safetensors -> $OUT_ROOT/pretrain-xxl/best.tlm..."
             mkdir -p "$OUT_ROOT/pretrain-xxl"
-            ./target/release/tl-convert safetensors-to-tlm "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" "$OUT_ROOT/pretrain-xxl/best.tlm"
+            ./target/release/tl-convert safetensors-to-tlm "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" "$OUT_ROOT/pretrain-xxl/best.tlm" --config xxl
         fi
     fi
 fi

@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use tl_convert::{parse_safetensors, safetensors_to_tlm, tlm_to_safetensors};
@@ -11,8 +11,10 @@ tl-convert: HuggingFace SafeTensors <-> tinyllm (.tlm) weight converter
 
 USAGE:
   tl-convert tlm-to-safetensors <model.tlm> <model.safetensors>
-  tl-convert safetensors-to-tlm <model.safetensors> <model.tlm> [--config <config.json>]
+  tl-convert safetensors-to-tlm <model.safetensors> <model.tlm> [--config <preset|config.json>]
   tl-convert inspect <model.safetensors>
+
+Presets: debug, small, medium, base, large/500m, xl/1b, xxl/1.5b
 ";
 
 fn main() -> ExitCode {
@@ -45,12 +47,12 @@ fn main() -> ExitCode {
             }
             let sf_path = Path::new(&args[1]);
             let tlm_path = Path::new(&args[2]);
-            let mut config_path: Option<PathBuf> = None;
+            let mut config_spec: Option<String> = None;
 
             let mut i = 3;
             while i < args.len() {
                 if args[i] == "--config" && i + 1 < args.len() {
-                    config_path = Some(PathBuf::from(&args[i + 1]));
+                    config_spec = Some(args[i + 1].clone());
                     i += 2;
                 } else {
                     eprintln!("unknown argument: {}", args[i]);
@@ -59,7 +61,7 @@ fn main() -> ExitCode {
             }
 
             println!("Converting SafeTensors '{:?}' to .tlm '{:?}'...", sf_path, tlm_path);
-            if let Err(e) = safetensors_to_tlm(sf_path, config_path.as_deref(), tlm_path) {
+            if let Err(e) = safetensors_to_tlm(sf_path, config_spec.as_deref(), tlm_path) {
                 eprintln!("conversion failed: {e}");
                 return ExitCode::FAILURE;
             }

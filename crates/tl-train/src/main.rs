@@ -470,15 +470,10 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
             m
         }
         None => {
-            let mut cfg = match a.get("config", "debug".to_string())?.as_str() {
-                "debug" => Config::debug(tok.vocab_size()),
-                "small" => Config::small(tok.vocab_size()),
-                "medium" => Config::medium(tok.vocab_size()),
-                "base" => Config::base(tok.vocab_size()),
-                "large" | "500m" => Config::large(tok.vocab_size()),
-                "xl" | "1b" => Config::xl(tok.vocab_size()),
-                "xxl" | "1.5b" => Config::xxl(tok.vocab_size()),
-                other => return Err(format!("unknown --config '{other}' (debug, small, medium, base, large/500m, xl/1b)").into()),
+            let config_name = a.get("config", "debug".to_string())?;
+            let mut cfg = match Config::from_preset(&config_name, tok.vocab_size()) {
+                Some(cfg) => cfg,
+                None => return Err(format!("unknown --config '{config_name}' (debug, small, medium, base, large/500m, xl/1b, xxl/1.5b)").into()),
             };
             cfg.max_seq_len = a.get("ctx", cfg.max_seq_len)?;
             if let Some(kv) = a.opt("kv-heads") {

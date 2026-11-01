@@ -88,3 +88,48 @@ fn test_tlm_and_safetensors_roundtrip() {
     let _ = fs::remove_file(tlm_path2);
     let _ = fs::remove_dir(dir);
 }
+
+#[test]
+fn test_gqa_conversion_and_preset_inference() {
+    let dir = std::env::temp_dir().join("tl_convert_gqa_test");
+    fs::create_dir_all(&dir).unwrap();
+
+    let tlm_path1 = dir.join("gqa_initial.tlm");
+    let sf_path = dir.join("gqa.safetensors");
+    let tlm_path2 = dir.join("gqa_restored.tlm");
+
+    // 1. Модель с GQA: 4 query головы, 1 kv голова (4:1)
+    let mut cfg = Config::debug(128);
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 1;
+    let mut rng = Rng::new(123);
+    let model = Model::new(cfg.clone(), &mut rng);
+    model.save(&tlm_path1).unwrap();
+
+    // 2. Экспорт в SafeTensors
+    tlm_to_safetensors(&tlm_path1, &sf_path).unwrap();
+
+    // 3. Автоматическое определение GQA из SafeTensors (wk: [128, 32], wq: [128, 128])
+    safetensors_to_tlm(&sf_path, None, &tlm_path2).unwrap();
+    let m2 = Model::load(&tlm_path2).unwrap();
+    assert_eq!(m2.cfg.n_heads, 4);
+    assert_eq!(m2.cfg.n_kv_heads, 1);
+
+    // 4. Проверка разбора пресетов
+    let sf_bytes = fs::read(&sf_path).unwrap();
+    let parsed = parse_safetensors(&sf_bytes).unwrap();
+    let xxl_cfg = tl_convert::parse_config_spec("xxl", &parsed).unwrap();
+    assert_eq!(xxl_cfg.d_model, 2048);
+    assert_eq!(xxl_cfg.n_layers, 28);
+    assert_eq!(xxl_cfg.n_heads, 16);
+    assert_eq!(xxl_cfg.n_kv_heads, 2);
+    assert_eq!(xxl_cfg.vocab_size, 128);
+    assert_eq!(xxl_cfg.attn_logit_soft_cap, Some(15.0));
+    assert_eq!(xxl_cfg.final_logit_soft_cap, Some(30.0));
+
+    // Очистка
+    let _ = fs::remove_file(tlm_path1);
+    let _ = fs::remove_file(sf_path);
+    let _ = fs::remove_file(tlm_path2);
+    let _ = fs::remove_dir(dir);
+}

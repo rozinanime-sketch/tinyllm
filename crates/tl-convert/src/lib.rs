@@ -282,6 +282,45 @@ pub fn config_from_hf_json(json_str: &str) -> Result<Config, String> {
     })
 }
 
+/// Разбирает спецификацию конфигурации: имя пресета (debug, small, medium, base, large, xl, xxl)
+/// или путь к файлу конфигурации JSON (HuggingFace config.json).
+pub fn parse_config_spec(
+    spec: &str,
+    tensors: &HashMap<String, (Vec<usize>, Vec<f32>)>,
+) -> Result<Config, String> {
+    let mut vocab_size = 32000;
+    let mut has_bias = false;
+
+    for (name, (shape, _)) in tensors {
+        if (name == "model.embed_tokens.weight" || name == "tok_emb.weight" || name == "tok_emb")
+            && shape.len() == 2
+        {
+            vocab_size = shape[0];
+        }
+        if name.ends_with(".q_proj.bias") || name.ends_with(".attn.bq") {
+            has_bias = true;
+        }
+    }
+
+    if let Some(mut preset_cfg) = Config::from_preset(spec, vocab_size) {
+        if has_bias {
+            preset_cfg.qkv_bias = true;
+        }
+        return Ok(preset_cfg);
+    }
+
+    let path = Path::new(spec);
+    if path.exists() || spec.ends_with(".json") {
+        let json_str = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read config file '{spec}': {e}"))?;
+        return config_from_hf_json(&json_str);
+    }
+
+    Err(format!(
+        "unknown config preset or file not found: '{spec}' (presets: debug, small, medium, base, large/500m, xl/1b, xxl/1.5b or path to config.json)"
+    ))
+}
+
 /// Автоматически выводит параметры модели из размерностей тензоров SafeTensors.
 pub fn infer_config_from_safetensors(
     tensors: &HashMap<String, (Vec<usize>, Vec<f32>)>,
@@ -291,6 +330,8 @@ pub fn infer_config_from_safetensors(
     let mut d_ff = 0;
     let mut max_layer = 0;
     let mut has_bias = false;
+    let mut wq_shape: Option<Vec<usize>> = None;
+    let mut wk_shape: Option<Vec<usize>> = None;
 
     for (name, (shape, _)) in tensors {
         if (name == "model.embed_tokens.weight" || name == "tok_emb.weight" || name == "tok_emb")
@@ -307,6 +348,18 @@ pub fn infer_config_from_safetensors(
             if d_model == 0 {
                 d_model = shape[0].min(shape[1]);
             }
+        }
+        if (name.ends_with(".attn.wq") || name.ends_with(".self_attn.q_proj.weight"))
+            && shape.len() == 2
+            && wq_shape.is_none()
+        {
+            wq_shape = Some(shape.clone());
+        }
+        if (name.ends_with(".attn.wk") || name.ends_with(".self_attn.k_proj.weight"))
+            && shape.len() == 2
+            && wk_shape.is_none()
+        {
+            wk_shape = Some(shape.clone());
         }
         if let Some(rest) = name.strip_prefix("model.layers.") {
             if let Some((idx_str, _)) = rest.split_once('.') {
@@ -332,29 +385,69 @@ pub fn infer_config_from_safetensors(
     if max_layer == 0 {
         return Err("unable to deduce n_layers from SafeTensors".into());
     }
-    if d_ff == 0 {
-        d_ff = d_model * 4;
+
+    // Проверяем точные архитектурные пресеты tinyllm или общий случай
+    let mut cfg = if d_model == 2048 && max_layer == 28 {
+        Config::xxl(vocab_size)
+    } else if d_model == 2048 && max_layer == 20 {
+        Config::xl(vocab_size)
+    } else if d_model == 1280 && max_layer == 24 {
+        Config::large(vocab_size)
+    } else if d_model == 768 && max_layer == 12 {
+        Config::base(vocab_size)
+    } else if d_model == 512 && max_layer == 8 {
+        Config::medium(vocab_size)
+    } else if d_model == 256 && max_layer == 4 {
+        Config::small(vocab_size)
+    } else if d_model == 128 && max_layer == 2 {
+        Config::debug(vocab_size)
+    } else {
+        let q_dim = wq_shape.as_ref().map(|s| if s[0] == d_model { s[1] } else { s[0] }).unwrap_or(d_model);
+        let head_dim = if q_dim > 0 && q_dim % 128 == 0 && (d_model >= 2048 || q_dim / 128 <= 16) {
+            128
+        } else {
+            64
+        };
+        let n_heads = (q_dim / head_dim).max(1);
+        let n_kv_heads = if let Some(s) = &wk_shape {
+            let kv_dim = if s[0] == d_model { s[1] } else { s[0] };
+            (kv_dim / head_dim).max(1)
+        } else {
+            n_heads
+        };
+        let eff_d_ff = if d_ff > 0 { d_ff } else { d_model * 4 };
+
+        Config {
+            vocab_size,
+            d_model,
+            n_layers: max_layer,
+            n_heads,
+            n_kv_heads,
+            d_ff: eff_d_ff,
+            max_seq_len: 2048,
+            rope_base: 10000.0,
+            norm_eps: 1e-5,
+            copy_head: false,
+            qkv_bias: has_bias,
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
+            rope_scaling: None,
+        }
+    };
+
+    // Уточняем параметры из фактических тензоров, если они отличаются от дефолтов пресета
+    if let Some(s) = &wk_shape {
+        let kv_dim = if s[0] == d_model { s[1] } else { s[0] };
+        if cfg.head_dim() > 0 {
+            cfg.n_kv_heads = (kv_dim / cfg.head_dim()).max(1);
+        }
     }
+    if d_ff > 0 {
+        cfg.d_ff = d_ff;
+    }
+    cfg.qkv_bias = has_bias;
 
-    let n_heads = (d_model / 64).max(1);
-    let n_kv_heads = n_heads;
-
-    Ok(Config {
-        vocab_size,
-        d_model,
-        n_layers: max_layer,
-        n_heads,
-        n_kv_heads,
-        d_ff,
-        max_seq_len: 2048,
-        rope_base: 10000.0,
-        norm_eps: 1e-5,
-        copy_head: false,
-        qkv_bias: has_bias,
-        attn_logit_soft_cap: None,
-        final_logit_soft_cap: None,
-        rope_scaling: None,
-    })
+    Ok(cfg)
 }
 
 /// Загружает модель из формата .tlm и сохраняет в SafeTensors.
@@ -376,7 +469,7 @@ pub fn tlm_to_safetensors(tlm_path: &Path, safetensors_path: &Path) -> Result<()
 /// Загружает веса из SafeTensors и сохраняет их в формате .tlm.
 pub fn safetensors_to_tlm(
     safetensors_path: &Path,
-    config_path: Option<&Path>,
+    config_spec: Option<&str>,
     tlm_path: &Path,
 ) -> Result<(), String> {
     let mut sf_file = File::open(safetensors_path).map_err(|e| format!("cannot open safetensors: {e}"))?;
@@ -385,9 +478,8 @@ pub fn safetensors_to_tlm(
 
     let parsed = parse_safetensors(&sf_bytes)?;
 
-    let cfg = if let Some(cp) = config_path {
-        let json_str = std::fs::read_to_string(cp).map_err(|e| format!("cannot read config: {e}"))?;
-        config_from_hf_json(&json_str)?
+    let cfg = if let Some(spec) = config_spec {
+        parse_config_spec(spec, &parsed)?
     } else {
         infer_config_from_safetensors(&parsed)?
     };

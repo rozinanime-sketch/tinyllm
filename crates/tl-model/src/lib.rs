@@ -214,6 +214,20 @@ impl Config {
         }
     }
 
+    /// Ищет встроенный пресет конфигурации по имени (`debug`, `small`, `medium`, `base`, `large`, `xl`, `xxl`).
+    pub fn from_preset(name: &str, vocab_size: usize) -> Option<Config> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "debug" => Some(Config::debug(vocab_size)),
+            "small" => Some(Config::small(vocab_size)),
+            "medium" => Some(Config::medium(vocab_size)),
+            "base" => Some(Config::base(vocab_size)),
+            "large" | "500m" => Some(Config::large(vocab_size)),
+            "xl" | "1b" => Some(Config::xl(vocab_size)),
+            "xxl" | "1.5b" => Some(Config::xxl(vocab_size)),
+            _ => None,
+        }
+    }
+
     pub fn head_dim(&self) -> usize {
         self.d_model / self.n_heads
     }
