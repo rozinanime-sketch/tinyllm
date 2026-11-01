@@ -557,7 +557,12 @@ impl QuantizedModel {
                     }
                     for t in 0..total_len {
                         let k_t = &k_head[t * dh..(t + 1) * dh];
-                        let s = q_head.iter().zip(k_t).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                        let mut s = q_head.iter().zip(k_t).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                        if let Some(cap) = self.cfg.attn_logit_soft_cap {
+                            if cap > 0.0 {
+                                s = (s / cap).tanh() * cap;
+                            }
+                        }
                         if s > max_s {
                             max_s = s;
                         }
@@ -630,6 +635,14 @@ impl QuantizedModel {
 
             // Проекция в словарь
             self.lm_head.matvec(&sc.norm_buf, out_logits);
+
+            if let Some(cap) = self.cfg.final_logit_soft_cap {
+                if cap > 0.0 {
+                    for l in out_logits.iter_mut() {
+                        *l = (*l / cap).tanh() * cap;
+                    }
+                }
+            }
         });
     }
 

@@ -312,12 +312,21 @@ fn canonicalize_for_model(question: &str, normalized: &str, hits: &[tl_rag::Hit]
 
     // Вспомогательная функция для разрешения точного названия сцены из найденных источников
     let resolve_scene = |tgt: &str| -> String {
+        let tgt_lower = tgt.to_lowercase();
+        let tgt_dash = tgt_lower.replace(' ', "-");
         if let Some(hit) = hits.iter().find(|h| {
-            let short = h.title.split_once(" — ").map_or(h.title.as_str(), |(_, r)| r);
-            short.to_lowercase().contains(&tgt.to_lowercase())
+            let short = h.title.split_once(" — ").map_or(h.title.as_str(), |(_, r)| r).to_lowercase();
+            short.contains(&tgt_lower) || (!tgt_dash.is_empty() && short.contains(&tgt_dash))
         }) {
             let short = hit.title.split_once(" — ").map_or(hit.title.as_str(), |(_, r)| r);
             short.to_string()
+        } else if tgt_lower.contains("chernobog") || tgt_lower.contains("чернобог") {
+            if let Some(hit) = hits.iter().find(|h| h.title.contains(" — ")) {
+                let short = hit.title.split_once(" — ").map_or(hit.title.as_str(), |(_, r)| r);
+                short.to_string()
+            } else {
+                tgt.to_string()
+            }
         } else {
             tgt.to_string()
         }
