@@ -184,6 +184,21 @@ pub struct QuantizedBlockQ4 {
     pub w_down: QuantizedLinear,
 }
 
+#[derive(Default)]
+struct StepScratch {
+    x: Vec<f32>,
+    norm_buf: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    ffn_gate: Vec<f32>,
+    ffn_up: Vec<f32>,
+    ffn_swiglu: Vec<f32>,
+    ffn_down: Vec<f32>,
+    scores: Vec<f32>,
+}
+
 /// Полноразмерная модель для инференса прямо из квантованных весов (Q4_0, Q3_K, Mixed).
 pub struct QuantizedModel {
     pub cfg: Config,
@@ -474,8 +489,13 @@ impl QuantizedModel {
         })
     }
 
-    /// Один шаг инференса для одного токена: вычисляет логиты следующего токена напрямую из 4 бит.
+    /// Один шаг инференса для одного токена: вычисляет логиты следующего токена напрямую из 4/3 бит без аллокаций в куче.
     pub fn forward_step(&self, tok: usize, cache: &mut KvCache, pos: usize, out_logits: &mut [f32]) {
+        use std::cell::RefCell;
+        thread_local! {
+            static SCRATCH: RefCell<StepScratch> = RefCell::new(StepScratch::default());
+        }
+
         let d = self.cfg.d_model;
         let dh = self.cfg.head_dim();
         let h_q = self.cfg.n_heads;
@@ -483,127 +503,134 @@ impl QuantizedModel {
         let groups = h_q / h_kv;
         let scale = 1.0 / (dh as f32).sqrt();
 
-        // Буферы одного токена
-        let mut x = vec![0.0f32; d];
-        let emb_offset = tok * d;
-        x.copy_from_slice(&self.tok_emb[emb_offset..emb_offset + d]);
-
-        let mut norm_buf = vec![0.0f32; d];
-        let mut q = vec![0.0f32; d];
-        let mut k = vec![0.0f32; h_kv * dh];
-        let mut v = vec![0.0f32; h_kv * dh];
-        let mut attn_out = vec![0.0f32; d];
-        let mut ffn_gate = vec![0.0f32; self.cfg.d_ff];
-        let mut ffn_up = vec![0.0f32; self.cfg.d_ff];
-        let mut ffn_swiglu = vec![0.0f32; self.cfg.d_ff];
-        let mut ffn_down = vec![0.0f32; d];
-
-        for (l_idx, block) in self.blocks.iter().enumerate() {
-            // 1. RMSNorm перед вниманием
-            Self::rms_norm_inplace(&x, &block.attn_norm, self.cfg.norm_eps, &mut norm_buf);
-
-            // 2. Wq, Wk, Wv через AVX2 Q4_0
-            block.wq.matvec(&norm_buf, &mut q);
-            block.wk.matvec(&norm_buf, &mut k);
-            block.wv.matvec(&norm_buf, &mut v);
-
-            // 3. RoPE поворот по позиции pos
-            self.apply_rope_heads(&mut q, pos, h_q, dh);
-            self.apply_rope_heads(&mut k, pos, h_kv, dh);
-
-            // 4. Запись k и v в KV-кэш слоя
-            cache.layers[l_idx].append(&k, &v, 1);
-            let total_len = cache.layers[l_idx].len;
-
-            // 5. Внимание по KV-кэшу (GQA: h_q запросов смотрят на h_kv ключей)
-            let layer_k = &cache.layers[l_idx].k;
-            let layer_v = &cache.layers[l_idx].v;
-
-            for hq in 0..h_q {
-                let hkv = hq / groups;
-                let q_head = &q[hq * dh..(hq + 1) * dh];
-                let k_head = &layer_k[hkv];
-                let v_head = &layer_v[hkv];
-
-                // Скалярные произведения с ключами 0..total_len
-                let mut max_s = f32::NEG_INFINITY;
-                let mut scores = Vec::with_capacity(total_len);
-                for t in 0..total_len {
-                    let k_t = &k_head[t * dh..(t + 1) * dh];
-                    let s = q_head.iter().zip(k_t).map(|(&a, &b)| a * b).sum::<f32>() * scale;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                    scores.push(s);
-                }
-
-                // Softmax
-                let mut sum_exp = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - max_s).exp();
-                    sum_exp += *s;
-                }
-                for s in &mut scores {
-                    *s /= sum_exp;
-                }
-
-                // Взвешенное суммирование V
-                let out_head = &mut attn_out[hq * dh..(hq + 1) * dh];
-                out_head.fill(0.0);
-                for (t, &weight) in scores.iter().enumerate() {
-                    let v_t = &v_head[t * dh..(t + 1) * dh];
-                    for (o, &val) in out_head.iter_mut().zip(v_t) {
-                        *o += weight * val;
-                    }
-                }
+        SCRATCH.with(|sc_cell| {
+            let mut sc = sc_cell.borrow_mut();
+            if sc.x.len() != d {
+                sc.x.resize(d, 0.0);
+                sc.norm_buf.resize(d, 0.0);
+                sc.q.resize(d, 0.0);
+                sc.k.resize(h_kv * dh, 0.0);
+                sc.v.resize(h_kv * dh, 0.0);
+                sc.attn_out.resize(d, 0.0);
+                sc.ffn_gate.resize(self.cfg.d_ff, 0.0);
+                sc.ffn_up.resize(self.cfg.d_ff, 0.0);
+                sc.ffn_swiglu.resize(self.cfg.d_ff, 0.0);
+                sc.ffn_down.resize(d, 0.0);
             }
 
-            // 6. Выходная проекция Wo
-            block.wo.matvec(&attn_out, &mut norm_buf);
-            let mut attn_energy = 0.0f32;
-            let mut x_energy = 0.0f32;
-            for i in 0..d {
-                attn_energy += norm_buf[i] * norm_buf[i];
-                x_energy += x[i] * x[i];
-                x[i] += norm_buf[i];
-            }
+            let sc = &mut *sc;
+            let emb_offset = tok * d;
+            sc.x.copy_from_slice(&self.tok_emb[emb_offset..emb_offset + d]);
 
-            // Динамический байпас FFN (адаптивная жизнеспособность)
-            // Если вклад внимания мал по сравнению с состоянием x,
-            // пропускаем вычисление FFN: a_k < tau => h = x
-            let vitality = (attn_energy / x_energy.max(1e-6)).sqrt();
-            if vitality >= self.bypass_tau {
-                // 7. RMSNorm перед FFN
-                Self::rms_norm_inplace(&x, &block.ffn_norm, self.cfg.norm_eps, &mut norm_buf);
+            for (l_idx, block) in self.blocks.iter().enumerate() {
+                // 1. RMSNorm перед вниманием
+                Self::rms_norm_inplace(&sc.x, &block.attn_norm, self.cfg.norm_eps, &mut sc.norm_buf);
 
-                // 8. SwiGLU FFN через AVX2 Q4_0
-                block.w_gate.matvec(&norm_buf, &mut ffn_gate);
-                block.w_up.matvec(&norm_buf, &mut ffn_up);
+                // 2. Wq, Wk, Wv через квантованные matvec
+                block.wq.matvec(&sc.norm_buf, &mut sc.q);
+                block.wk.matvec(&sc.norm_buf, &mut sc.k);
+                block.wv.matvec(&sc.norm_buf, &mut sc.v);
 
-                for i in 0..self.cfg.d_ff {
-                    let g = ffn_gate[i];
-                    let silu = if g >= 10.0 {
-                        g
-                    } else if g <= -10.0 {
-                        0.0
-                    } else {
-                        g / (1.0 + (-g).exp())
-                    };
-                    ffn_swiglu[i] = silu * ffn_up[i];
+                // 3. RoPE поворот по позиции pos
+                self.apply_rope_heads(&mut sc.q, pos, h_q, dh);
+                self.apply_rope_heads(&mut sc.k, pos, h_kv, dh);
+
+                // 4. Запись k и v в KV-кэш слоя
+                cache.layers[l_idx].append(&sc.k, &sc.v, 1);
+                let total_len = cache.layers[l_idx].len;
+
+                // 5. Внимание по KV-кэшу (GQA: h_q запросов смотрят на h_kv ключей)
+                let layer_k = &cache.layers[l_idx].k;
+                let layer_v = &cache.layers[l_idx].v;
+
+                for hq in 0..h_q {
+                    let hkv = hq / groups;
+                    let q_head = &sc.q[hq * dh..(hq + 1) * dh];
+                    let k_head = &layer_k[hkv];
+                    let v_head = &layer_v[hkv];
+
+                    // Скалярные произведения с ключами 0..total_len (переиспользуем буфер scores)
+                    let mut max_s = f32::NEG_INFINITY;
+                    sc.scores.clear();
+                    if sc.scores.capacity() < total_len {
+                        sc.scores.reserve(total_len - sc.scores.capacity());
+                    }
+                    for t in 0..total_len {
+                        let k_t = &k_head[t * dh..(t + 1) * dh];
+                        let s = q_head.iter().zip(k_t).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        sc.scores.push(s);
+                    }
+
+                    // Softmax
+                    let mut sum_exp = 0.0f32;
+                    for s in &mut sc.scores {
+                        *s = (*s - max_s).exp();
+                        sum_exp += *s;
+                    }
+                    let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                    for s in &mut sc.scores {
+                        *s *= inv_sum;
+                    }
+
+                    // Взвешенное суммирование V
+                    let out_head = &mut sc.attn_out[hq * dh..(hq + 1) * dh];
+                    out_head.fill(0.0);
+                    for (t, &weight) in sc.scores.iter().enumerate() {
+                        let v_t = &v_head[t * dh..(t + 1) * dh];
+                        for (o, &val) in out_head.iter_mut().zip(v_t) {
+                            *o += weight * val;
+                        }
+                    }
                 }
 
-                block.w_down.matvec(&ffn_swiglu, &mut ffn_down);
+                // 6. Выходная проекция Wo
+                block.wo.matvec(&sc.attn_out, &mut sc.norm_buf);
+                let mut attn_energy = 0.0f32;
+                let mut x_energy = 0.0f32;
                 for i in 0..d {
-                    x[i] += ffn_down[i];
+                    attn_energy += sc.norm_buf[i] * sc.norm_buf[i];
+                    x_energy += sc.x[i] * sc.x[i];
+                    sc.x[i] += sc.norm_buf[i];
+                }
+
+                // Динамический байпас FFN (адаптивная жизнеспособность)
+                let vitality = (attn_energy / x_energy.max(1e-6)).sqrt();
+                if vitality >= self.bypass_tau {
+                    // 7. RMSNorm перед FFN
+                    Self::rms_norm_inplace(&sc.x, &block.ffn_norm, self.cfg.norm_eps, &mut sc.norm_buf);
+
+                    // 8. SwiGLU FFN
+                    block.w_gate.matvec(&sc.norm_buf, &mut sc.ffn_gate);
+                    block.w_up.matvec(&sc.norm_buf, &mut sc.ffn_up);
+
+                    for i in 0..self.cfg.d_ff {
+                        let g = sc.ffn_gate[i];
+                        let silu = if g >= 10.0 {
+                            g
+                        } else if g <= -10.0 {
+                            0.0
+                        } else {
+                            g / (1.0 + (-g).exp())
+                        };
+                        sc.ffn_swiglu[i] = silu * sc.ffn_up[i];
+                    }
+
+                    block.w_down.matvec(&sc.ffn_swiglu, &mut sc.ffn_down);
+                    for i in 0..d {
+                        sc.x[i] += sc.ffn_down[i];
+                    }
                 }
             }
-        }
 
-        // Финальный RMSNorm
-        Self::rms_norm_inplace(&x, &self.norm, self.cfg.norm_eps, &mut norm_buf);
+            // Финальный RMSNorm
+            Self::rms_norm_inplace(&sc.x, &self.norm, self.cfg.norm_eps, &mut sc.norm_buf);
 
-        // Проекция в словарь через Q4_0 lm_head
-        self.lm_head.matvec(&norm_buf, out_logits);
+            // Проекция в словарь
+            self.lm_head.matvec(&sc.norm_buf, out_logits);
+        });
     }
 
     /// Генерация продолжения последовательности жадным выбором.

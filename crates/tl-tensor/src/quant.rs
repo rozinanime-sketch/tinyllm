@@ -1019,25 +1019,55 @@ unsafe fn vec_dot_q3_k_avx2(blocks: &[BlockQ3_K], x: &[f32]) -> f32 {
         _mm_cvtss_f32(v32)
     }
 
-    let mut total_sum = 0.0f32;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
     let mut x_ptr = x.as_ptr();
-    let four = _mm256_set1_ps(4.0);
+
+    let count_low = _mm256_set_epi32(14, 12, 10, 8, 6, 4, 2, 0);
+    let count_high = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let mask_low = _mm256_set1_epi32(0x03);
+    let mask_high = _mm256_set1_epi32(0x01);
+    let four_i32 = _mm256_set1_epi32(4);
 
     for b in blocks {
         let sc = b.get_scales();
+        let base_d = b.d;
+
         for s in 0..16 {
-            let eff_scale = b.d * (sc[s] as f32);
+            let eff_scale = base_d * (sc[s] as f32);
+            let eff_scale_vec = _mm256_set1_ps(eff_scale);
 
-            let mut q_arr = [0.0f32; 16];
-            for i in 0..16 {
-                let w = s * 16 + i;
-                let low_2 = (b.qs[w / 4] >> ((w % 4) * 2)) & 0x03;
-                let high_1 = (b.hmask[w / 8] >> (w % 8)) & 0x01;
-                q_arr[i] = (low_2 | (high_1 << 2)) as f32;
-            }
+            // 4 байта qs содержат 16 2-битных значений
+            let qs_bytes = *(b.qs.as_ptr().add(s * 4) as *const [u8; 4]);
+            let qs_lo_val = u16::from_le_bytes([qs_bytes[0], qs_bytes[1]]) as i32;
+            let qs_hi_val = u16::from_le_bytes([qs_bytes[2], qs_bytes[3]]) as i32;
 
-            let q0 = _mm256_sub_ps(_mm256_loadu_ps(q_arr.as_ptr()), four);
-            let q1 = _mm256_sub_ps(_mm256_loadu_ps(q_arr.as_ptr().add(8)), four);
+            // 2 байта hmask содержат 16 1-битных значений
+            let hmask_bytes = *(b.hmask.as_ptr().add(s * 2) as *const [u8; 2]);
+            let h_lo_val = hmask_bytes[0] as i32;
+            let h_hi_val = hmask_bytes[1] as i32;
+
+            // Первые 8 весов: параллельная распаковка low и high бит через AVX2
+            let qs_lo_vec = _mm256_set1_epi32(qs_lo_val);
+            let low0 = _mm256_and_si256(_mm256_srlv_epi32(qs_lo_vec, count_low), mask_low);
+
+            let h_lo_vec = _mm256_set1_epi32(h_lo_val);
+            let high0 = _mm256_and_si256(_mm256_srlv_epi32(h_lo_vec, count_high), mask_high);
+
+            let q0_i32 = _mm256_or_si256(low0, _mm256_slli_epi32(high0, 2));
+            let q0_centered = _mm256_sub_epi32(q0_i32, four_i32);
+            let q0 = _mm256_cvtepi32_ps(q0_centered);
+
+            // Вторые 8 весов: параллельная распаковка low и high бит через AVX2
+            let qs_hi_vec = _mm256_set1_epi32(qs_hi_val);
+            let low1 = _mm256_and_si256(_mm256_srlv_epi32(qs_hi_vec, count_low), mask_low);
+
+            let h_hi_vec = _mm256_set1_epi32(h_hi_val);
+            let high1 = _mm256_and_si256(_mm256_srlv_epi32(h_hi_vec, count_high), mask_high);
+
+            let q1_i32 = _mm256_or_si256(low1, _mm256_slli_epi32(high1, 2));
+            let q1_centered = _mm256_sub_epi32(q1_i32, four_i32);
+            let q1 = _mm256_cvtepi32_ps(q1_centered);
 
             let x0 = _mm256_loadu_ps(x_ptr);
             let x1 = _mm256_loadu_ps(x_ptr.add(8));
@@ -1045,12 +1075,18 @@ unsafe fn vec_dot_q3_k_avx2(blocks: &[BlockQ3_K], x: &[f32]) -> f32 {
             let dot0 = _mm256_mul_ps(q0, x0);
             let dot1 = _mm256_fmadd_ps(q1, x1, dot0);
 
-            total_sum += eff_scale * hsum_ps256(dot1);
+            if s % 2 == 0 {
+                acc0 = _mm256_fmadd_ps(dot1, eff_scale_vec, acc0);
+            } else {
+                acc1 = _mm256_fmadd_ps(dot1, eff_scale_vec, acc1);
+            }
+
             x_ptr = x_ptr.add(16);
         }
     }
 
-    total_sum
+    let total_acc = _mm256_add_ps(acc0, acc1);
+    hsum_ps256(total_acc)
 }
 
 /// Квантованная матрица весов в формате Q3_K (256-весовые суперблоки, 3.5 бита/вес).
@@ -1294,13 +1330,15 @@ unsafe fn vec_dot_q6_k_avx2(blocks: &[BlockQ6_K], x: &[f32]) -> f32 {
         _mm_cvtss_f32(v32)
     }
 
-    let mut total_sum = 0.0f32;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
     let mut x_ptr = x.as_ptr();
     let thirty_two = _mm256_set1_ps(32.0);
 
     for b in blocks {
         for s in 0..16 {
             let eff_scale = b.d * (b.scales[s] as f32);
+            let eff_scale_vec = _mm256_set1_ps(eff_scale);
 
             let mut q_arr = [0.0f32; 16];
             for (i, slot) in q_arr.iter_mut().enumerate() {
@@ -1325,12 +1363,17 @@ unsafe fn vec_dot_q6_k_avx2(blocks: &[BlockQ6_K], x: &[f32]) -> f32 {
             let dot0 = _mm256_mul_ps(q0, x0);
             let dot1 = _mm256_fmadd_ps(q1, x1, dot0);
 
-            total_sum += eff_scale * hsum_ps256(dot1);
+            if s % 2 == 0 {
+                acc0 = _mm256_fmadd_ps(dot1, eff_scale_vec, acc0);
+            } else {
+                acc1 = _mm256_fmadd_ps(dot1, eff_scale_vec, acc1);
+            }
             x_ptr = x_ptr.add(16);
         }
     }
 
-    total_sum
+    let total_acc = _mm256_add_ps(acc0, acc1);
+    hsum_ps256(total_acc)
 }
 
 /// Квантованная матрица весов в формате Q6_K.
@@ -1719,10 +1762,11 @@ mod tests {
 
     #[test]
     fn vec_dot_q3_k_scalar_matches_fast() {
-        let w: Vec<f32> = (0..256).map(|i| ((i as f32 % 23.0) - 11.0) * 0.15).collect();
-        let x: Vec<f32> = (0..256).map(|i| ((i as f32 % 19.0) - 9.0) * 0.1).collect();
+        let n = 256 * 16; // 16 blocks (4096 elements)
+        let w: Vec<f32> = (0..n).map(|i| ((i as f32 % 23.0) - 11.0) * 0.15).collect();
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32 % 19.0) - 9.0) * 0.1).collect();
 
-        let mut blocks = vec![BlockQ3_K::default(); 1];
+        let mut blocks = vec![BlockQ3_K::default(); n / QK_K];
         quantize_q3_k(&w, &mut blocks);
 
         let scalar = vec_dot_q3_k_scalar(&blocks, &x);
@@ -1733,6 +1777,44 @@ mod tests {
             "scalar {scalar} vs fast {fast}, diff {}",
             (scalar - fast).abs()
         );
+    }
+
+    #[test]
+    fn vec_dot_q3_k_speed_benchmark() {
+        use std::time::Instant;
+
+        let n = 256 * 64; // 64 blocks = 16384 elements
+        let w: Vec<f32> = (0..n).map(|i| ((i as f32 % 31.0) - 15.0) * 0.1).collect();
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32 % 17.0) - 8.0) * 0.2).collect();
+
+        let mut blocks = vec![BlockQ3_K::default(); n / QK_K];
+        quantize_q3_k(&w, &mut blocks);
+
+        let iters = if cfg!(debug_assertions) { 100 } else { 2000 };
+
+        let t0 = Instant::now();
+        let mut s_acc = 0.0f32;
+        for _ in 0..iters {
+            s_acc += vec_dot_q3_k_scalar(&blocks, &x);
+        }
+        let t_scalar = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut f_acc = 0.0f32;
+        for _ in 0..iters {
+            f_acc += vec_dot_q3_k(&blocks, &x);
+        }
+        let t_fast = t1.elapsed();
+
+        assert!((s_acc - f_acc).abs() < 1.0);
+        let speedup = t_scalar.as_secs_f64() / t_fast.as_secs_f64();
+        println!(
+            "\n[Q3_K Benchmark] Scalar: {:?}, AVX2 Fast: {:?}, Speedup: {:.2}x",
+            t_scalar, t_fast, speedup
+        );
+        if !cfg!(debug_assertions) {
+            assert!(speedup > 1.2, "Expected SIMD speedup > 1.2x in release, got {:.2}x", speedup);
+        }
     }
 
     #[test]
