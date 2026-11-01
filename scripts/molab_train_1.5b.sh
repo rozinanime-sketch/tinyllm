@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Обучение 1.53B модели-собеседника (Amiya Multilingual) в Molab на NVIDIA RTX GPU:
-# Архитектура: Config::xxl (1.53B параметров, ctx 2048, d_model 2048, 28 слоёв, 16 голов, 2 KV-головы GQA 8:1, d_ff 7168)
-# Данные: Мультиязычный трилингвальный корпус 46.2M токенов (Arknights CN + EN + Terra Lorebook + Tatoeba RU + FineWeb-Edu)
+# Обучение и SFT дообучение 1.53B модели-собеседника (Amiya Multilingual) в Molab на NVIDIA RTX GPU:
+# Архитектура: Config::xxl (1.53B параметров, ctx 1024, d_model 2048, 28 слоёв, 16 голов, 2 KV-головы GQA 8:1, d_ff 7168)
+# Данные: Мультиязычный трилингвальный корпус (46.2M токенов) + SFT пары с цитированием (35.5 MB)
 #
 # Запуск:
 #   KAGGLE_USERNAME=… KAGGLE_KEY=… bash scripts/molab_train_1.5b.sh
+#   STAGES="sft quantize" KAGGLE_USERNAME=… KAGGLE_KEY=… bash scripts/molab_train_1.5b.sh
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -12,7 +13,7 @@ cd "$(dirname "$0")/.."
 log() { echo "$(date +%T) $*"; }
 
 log "================================================================="
-log "Запуск обучения 1.53B модели tinyllm (Config::xxl) на GPU"
+log "Запуск пайплайна обучения 1.53B модели tinyllm (Config::xxl)"
 log "================================================================="
 
 # Настройка путей
@@ -25,9 +26,10 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/cuda/bin:$PATH"
 case "$KAGGLE_KEY" in KGAT_*) export KAGGLE_API_TOKEN="$KAGGLE_KEY" ;; esac
 export DATA=${DATA:-/root/data}
 OUT_ROOT=${OUT_ROOT:-/root/out}
+STAGES=${STAGES:-"pretrain sft quantize upload"}
 mkdir -p "$DATA" "$OUT_ROOT"
 
-# 1. Проверка системных пакетов glslc / Vulkan (для сборки шейдеров tl-gpu)
+# 1. Проверка системных пакетов glslc / Vulkan (для сборки tl-gpu / шейдеров)
 if ! command -v glslc >/dev/null || ! [ -e /usr/include/vulkan/vulkan.h ]; then
     log "Установка системных пакетов (glslc, shaderc, libvulkan-dev)..."
     SUDO=$([ "$(id -u)" = 0 ] && echo "" || echo sudo)
@@ -38,7 +40,7 @@ fi
 
 # 2. Проверка и установка Rust toolchain (cargo)
 if ! command -v cargo >/dev/null; then
-    log "Rust/cargo не найден. Установка минимального Rust toolchain..."
+    log "Rust/cargo не найден. Установка Rust toolchain..."
     curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable >/dev/null 2>&1 || \
     curl -sSf https://sh.rustup.rs | sh -s -- -y >/dev/null 2>&1
     [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
@@ -83,55 +85,138 @@ else
     TOKENS_DIR="$DATA/tokens-trilingual"
 fi
 
-export TL_GPU_BACKEND=${TL_GPU_BACKEND:-cuda}
-
-log "Сборка релиза tl-train (backend $TL_GPU_BACKEND)..."
-cargo build --release -p tl-train
-
-BATCH=${BATCH:-1}
-ACCUM=${ACCUM:-32}
-CTX=${CTX:-1024}
-
-if [ -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
-    log "== [ЭТАП 1] Чекпоинт $OUT_ROOT/pretrain-xxl/best.tlm уже существует (обучение завершено), пропускаем повторный трейн!"
-else
-    log "== [ЭТАП 1] Претрейнинг 1.53B модели на трилингвальном корпусе (batch $BATCH × accum $ACCUM, ctx $CTX)..."
-    ./target/release/tl-train train \
-        --config xxl \
-        --tokenizer "$TOKENIZER" \
-        --data "$TOKENS_DIR" \
-        --gpu true \
-        --ctx "$CTX" \
-        --batch "$BATCH" \
-        --accum "$ACCUM" \
-        --steps 3000 \
-        --lr 3e-4 \
-        --warmup 200 \
-        --eval-every 250 \
-        --fp16 true \
-        --out "$OUT_ROOT/pretrain-xxl"
+# Подготовка директории SFT данных
+SFT_DIR="$OUT_ROOT/sft-data"
+mkdir -p "$SFT_DIR"
+if [ -f "$DATA/sft-train.jsonl" ]; then
+    cp -u "$DATA/sft-train.jsonl" "$SFT_DIR/train.jsonl"
+    cp -u "$DATA/sft-eval.jsonl" "$SFT_DIR/eval.jsonl"
+elif [ -f "$DATA/train.jsonl" ]; then
+    cp -u "$DATA/train.jsonl" "$SFT_DIR/train.jsonl"
+    cp -u "$DATA/eval.jsonl" "$SFT_DIR/eval.jsonl"
 fi
 
+export TL_GPU_BACKEND=${TL_GPU_BACKEND:-cuda}
+
+log "Сборка релизных бинарников (tl-train, tl-convert)..."
+cargo build --release -p tl-train -p tl-convert
+
+BATCH=${BATCH:-2}
+ACCUM=${ACCUM:-16}
+CTX=${CTX:-1024}
+
+# --- ЭТАП 1: PRETRAINING 1.53B (или скачивание готового) ---
+if [[ " $STAGES " =~ " pretrain " ]]; then
+    if [ -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
+        log "== [ЭТАП 1] Чекпоинт $OUT_ROOT/pretrain-xxl/best.tlm уже существует локально, пропускаем pretrain!"
+    else
+        # Проверяем, есть ли готовый pretrain в Kaggle tinyllm-15b-out
+        PRETRAIN_FOUND=false
+        log "Поиск опубликованного pretrain в Kaggle $KAGGLE_USERNAME/tinyllm-15b-out..."
+        if kaggle datasets files -d "$KAGGLE_USERNAME/tinyllm-15b-out" 2>/dev/null | grep -q "amiya-1.5b.safetensors"; then
+            log "Найден amiya-1.5b.safetensors в Kaggle! Загрузка..."
+            mkdir -p "$OUT_ROOT/kaggle-pretrain"
+            kaggle datasets download -d "$KAGGLE_USERNAME/tinyllm-15b-out" -p "$OUT_ROOT/kaggle-pretrain" --unzip -q || true
+            if [ -f "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" ]; then
+                log "Конвертация amiya-1.5b.safetensors -> $OUT_ROOT/pretrain-xxl/best.tlm..."
+                mkdir -p "$OUT_ROOT/pretrain-xxl"
+                ./target/release/tl-convert safetensors-to-tlm "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" "$OUT_ROOT/pretrain-xxl/best.tlm"
+                PRETRAIN_FOUND=true
+            fi
+        fi
+
+        if [ "$PRETRAIN_FOUND" = false ]; then
+            log "== [ЭТАП 1] Запуск полного претрейнинга 1.53B модели (Config::xxl) на GPU..."
+            ./target/release/tl-train train \
+                --config xxl \
+                --tokenizer "$TOKENIZER" \
+                --data "$TOKENS_DIR" \
+                --gpu true \
+                --ctx "$CTX" \
+                --batch "$BATCH" \
+                --accum "$ACCUM" \
+                --steps 3000 \
+                --lr 3e-4 \
+                --warmup 200 \
+                --eval-every 250 \
+                --fp16 true \
+                --out "$OUT_ROOT/pretrain-xxl"
+        fi
+    fi
+fi
+
+# Определение весов pretrain для SFT
 if [ -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
     PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/best.tlm"
 elif [ -f "$OUT_ROOT/pretrain-xxl/last.tlm" ]; then
     PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/last.tlm"
-else
+elif [ -f "$OUT_ROOT/pretrain-xxl/model.tlm" ]; then
     PRETRAIN_WEIGHTS="$OUT_ROOT/pretrain-xxl/model.tlm"
+else
+    echo "Ошибка: веса претрейна не найдены в $OUT_ROOT/pretrain-xxl/"; exit 1
 fi
 
-log "== [ЭТАП 2] Квантование модели в Q4_0 ($PRETRAIN_WEIGHTS)..."
-./target/release/tl-train quantize-q4 "$PRETRAIN_WEIGHTS" "$OUT_ROOT/amiya-1.5b-q4.tlm"
+# --- ЭТАП 2: SFT FINE-TUNING (ДИАЛОГОВОЕ ОБУЧЕНИЕ С ЦИТИРОВАНИЕМ) ---
+if [[ " $STAGES " =~ " sft " ]]; then
+    log "================================================================="
+    log "== [ЭТАП 2] Запуск SFT диалогового дообучения 1.53B модели..."
+    log "   Инициализация: $PRETRAIN_WEIGHTS"
+    log "   Данные: $SFT_DIR (train.jsonl: $(wc -l < "$SFT_DIR/train.jsonl") строк)"
+    log "================================================================="
 
-log "== [ЭТАП 3] Конвертация в SafeTensors..."
-cargo run --release -p tl-convert -- tlm-to-safetensors "$PRETRAIN_WEIGHTS" "$OUT_ROOT/amiya-1.5b.safetensors"
+    ./target/release/tl-train sft \
+        --init "$PRETRAIN_WEIGHTS" \
+        --tokenizer "$TOKENIZER" \
+        --data "$SFT_DIR" \
+        --gpu true \
+        --batch "$BATCH" \
+        --accum "$ACCUM" \
+        --steps 4000 \
+        --lr 1.2e-4 \
+        --warmup 100 \
+        --eval-every 250 \
+        --eval-qa 50 \
+        --fp16 true \
+        --out "$OUT_ROOT/sft-xxl"
+fi
 
-log "== [ЭТАП 4] Загрузка готовой 1.53B модели в Kaggle..."
-if command -v kaggle >/dev/null 2>&1; then
+# Определение финальных весов SFT
+if [ -f "$OUT_ROOT/sft-xxl/best.tlm" ]; then
+    FINAL_WEIGHTS="$OUT_ROOT/sft-xxl/best.tlm"
+elif [ -f "$OUT_ROOT/sft-xxl/last.tlm" ]; then
+    FINAL_WEIGHTS="$OUT_ROOT/sft-xxl/last.tlm"
+else
+    FINAL_WEIGHTS="$PRETRAIN_WEIGHTS"
+fi
+
+# --- ЭТАП 3: КВАНТОВАНИЕ И КОНВЕРТАЦИЯ В SAFETENSORS ---
+if [[ " $STAGES " =~ " quantize " ]]; then
+    log "================================================================="
+    log "== [ЭТАП 3] Квантование обученной модели ($FINAL_WEIGHTS)..."
+    log "================================================================="
+
+    log "1. Квантование в INT8 Q8_0 -> $OUT_ROOT/amiya-1.5b-q8.tlm..."
+    ./target/release/tl-train quantize "$FINAL_WEIGHTS" "$OUT_ROOT/amiya-1.5b-q8.tlm"
+
+    log "2. Квантование в 4-бит Q4_0 -> $OUT_ROOT/amiya-1.5b-q4.tlm..."
+    ./target/release/tl-train quantize-q4 "$FINAL_WEIGHTS" "$OUT_ROOT/amiya-1.5b-q4.tlm"
+
+    log "3. Конвертация FP32 в SafeTensors -> $OUT_ROOT/amiya-1.5b.safetensors..."
+    ./target/release/tl-convert tlm-to-safetensors "$FINAL_WEIGHTS" "$OUT_ROOT/amiya-1.5b.safetensors"
+fi
+
+# --- ЭТАП 4: ВЫГРУЗКА В KAGGLE DATASET ---
+if [[ " $STAGES " =~ " upload " ]] && command -v kaggle >/dev/null 2>&1; then
+    log "================================================================="
+    log "== [ЭТАП 4] Публикация готовой 1.53B SFT модели на Kaggle..."
+    log "================================================================="
+
     KAGGLE_BUNDLE="$OUT_ROOT/kaggle-bundle"
     mkdir -p "$KAGGLE_BUNDLE"
-    cp -v "$OUT_ROOT/amiya-1.5b-q4.tlm" "$KAGGLE_BUNDLE/" || true
-    cp -v "$OUT_ROOT/amiya-1.5b.safetensors" "$KAGGLE_BUNDLE/" || true
+    [ -f "$OUT_ROOT/amiya-1.5b-q4.tlm" ] && cp -v "$OUT_ROOT/amiya-1.5b-q4.tlm" "$KAGGLE_BUNDLE/"
+    [ -f "$OUT_ROOT/amiya-1.5b-q8.tlm" ] && cp -v "$OUT_ROOT/amiya-1.5b-q8.tlm" "$KAGGLE_BUNDLE/"
+    [ -f "$OUT_ROOT/amiya-1.5b.safetensors" ] && cp -v "$OUT_ROOT/amiya-1.5b.safetensors" "$KAGGLE_BUNDLE/"
+    [ -f "$OUT_ROOT/sft-xxl/train.log" ] && cp -v "$OUT_ROOT/sft-xxl/train.log" "$KAGGLE_BUNDLE/sft-train.log"
     cat << EOF > "$KAGGLE_BUNDLE/dataset-metadata.json"
 {
   "title": "tinyllm-15b-out",
@@ -139,11 +224,11 @@ if command -v kaggle >/dev/null 2>&1; then
   "licenses": [{"name": "CC0-1.0"}]
 }
 EOF
-    log "Публикация датасета $KAGGLE_USERNAME/tinyllm-15b-out на Kaggle..."
-    kaggle datasets create -p "$KAGGLE_BUNDLE" -u || kaggle datasets version -p "$KAGGLE_BUNDLE" -m "Amiya 1.53B Q4 and SafeTensors" -q || true
+    log "Публикация $KAGGLE_USERNAME/tinyllm-15b-out на Kaggle..."
+    kaggle datasets create -p "$KAGGLE_BUNDLE" -u || kaggle datasets version -p "$KAGGLE_BUNDLE" -m "Amiya 1.53B SFT Q8, Q4 and SafeTensors" -q || true
 fi
 
 log "================================================================="
-log "Обучение и упаковка 1.53B модели завершены успешно!"
+log "Обучение и упаковка 1.53B модели успешно завершены!"
 ls -lh "$OUT_ROOT"
 log "================================================================="

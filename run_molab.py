@@ -74,9 +74,15 @@ if not os.path.isdir(repo_dir):
 else:
     run_cmd("git pull origin main", cwd=repo_dir)
 
-# 5. Launch 1B training pipeline
-print("\n" + "=" * 60)
-print("Starting 1B Training Pipeline (RTX PRO 6000 Blackwell sm_120)")
-print("=" * 60 + "\n", flush=True)
-
-run_cmd("bash scripts/molab_train_1b.sh", cwd=repo_dir)
+# 5. Launch Training Pipeline (1.53B SFT by default, or 1B)
+model_target = os.environ.get("MODEL_TARGET", "1.5b").lower()
+if model_target in ("1.5b", "xxl", "amiya"):
+    print("\n" + "=" * 60)
+    print("Starting 1.53B SFT Pipeline (RTX PRO 6000 / RTX 5090 Blackwell)")
+    print("=" * 60 + "\n", flush=True)
+    run_cmd("bash scripts/molab_train_1.5b.sh", cwd=repo_dir)
+else:
+    print("\n" + "=" * 60)
+    print("Starting 1B Training Pipeline (RTX PRO 6000 Blackwell sm_120)")
+    print("=" * 60 + "\n", flush=True)
+    run_cmd("bash scripts/molab_train_1b.sh", cwd=repo_dir)
