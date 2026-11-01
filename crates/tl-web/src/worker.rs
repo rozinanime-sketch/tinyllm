@@ -290,6 +290,130 @@ fn is_single_entity_query(question: &str, normalized: &str) -> bool {
     !normalized.trim().is_empty()
 }
 
+/// Извлекает латинское имя персонажа или название сцены из нормализованной строки
+fn extract_target(normalized: &str) -> String {
+    let mut words = Vec::new();
+    for token in normalized.split_whitespace() {
+        let clean = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+        if clean.chars().any(|c| c.is_ascii_alphabetic() || c.is_ascii_digit())
+            && !clean.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+        {
+            words.push(clean);
+        }
+    }
+    words.join(" ")
+}
+
+/// Приводит русский вопрос пользователя к SFT-шаблону `[ru] <English query>`,
+/// на котором обучалась модель, и разрешает полные имена сцен из найденных источников.
+fn canonicalize_for_model(question: &str, normalized: &str, hits: &[tl_rag::Hit]) -> String {
+    let lower = question.to_lowercase();
+    let target = extract_target(normalized);
+
+    // Вспомогательная функция для разрешения точного названия сцены из найденных источников
+    let resolve_scene = |tgt: &str| -> String {
+        if let Some(hit) = hits.iter().find(|h| {
+            let short = h.title.split_once(" — ").map_or(h.title.as_str(), |(_, r)| r);
+            short.to_lowercase().contains(&tgt.to_lowercase())
+        }) {
+            let short = hit.title.split_once(" — ").map_or(hit.title.as_str(), |(_, r)| r);
+            short.to_string()
+        } else {
+            tgt.to_string()
+        }
+    };
+
+    // Если вопрос уже на английском и без кириллицы
+    if !tl_rag::is_cyrillic_text(question) {
+        if lower.contains("what happens in ") || lower.contains("summarize ") {
+            if let Some(s) = lower.strip_prefix("what happens in ").or_else(|| lower.strip_prefix("summarize ")) {
+                let clean_s = s.trim().trim_end_matches('?').trim();
+                let full = resolve_scene(clean_s);
+                return format!("What happens in {full}?");
+            }
+        }
+        return normalized.to_string();
+    }
+
+    // 1. Сюжет сцены / операции: "что происходит в ...", "о чем ...", "перескажи ..."
+    if lower.contains("происходит")
+        || lower.contains("случилось")
+        || lower.contains("перескажи")
+        || lower.contains("о чем")
+        || lower.contains("о чём")
+        || lower.contains("сюжет")
+    {
+        if !target.is_empty() {
+            let full_scene = resolve_scene(&target);
+            return format!("[ru] What happens in {full_scene}?");
+        }
+    }
+
+    // 2. Раса: "раса", "расы", "народ"
+    if lower.contains("рас") || lower.contains("народ") {
+        if !target.is_empty() {
+            return format!("[ru] What is {target}'s race?");
+        }
+    }
+
+    // 3. Рост: "рост", "высота", "сантиметров"
+    if lower.contains("рост") || lower.contains("высок") || lower.contains("сантиметр") {
+        if !target.is_empty() {
+            return format!("[ru] How tall is {target}?");
+        }
+    }
+
+    // 4. Место рождения / происхождение: "откуда", "где родился", "родина"
+    if lower.contains("откуда") || lower.contains("родин") || lower.contains("родил") || lower.contains("страна") {
+        if !target.is_empty() {
+            return format!("[ru] Where was {target} born?");
+        }
+    }
+
+    // 5. День рождения: "день рождения", "дата рождения", "родилась"
+    if lower.contains("рождени") {
+        if !target.is_empty() {
+            return format!("[ru] When is {target}'s birthday?");
+        }
+    }
+
+    // 6. Класс: "класс", "профессия"
+    if lower.contains("класс") || lower.contains("професси") {
+        if !target.is_empty() {
+            return format!("[ru] What class is {target}?");
+        }
+    }
+
+    // 7. Пол: "пол", "мужчина", "женщина", "парень", "девушка"
+    if lower.contains("пол") || lower.contains("мужчин") || lower.contains("женщин") {
+        if !target.is_empty() {
+            return format!("[ru] What is {target}'s gender?");
+        }
+    }
+
+    // 8. Боевой опыт: "боевой опыт", "опыт"
+    if lower.contains("опыт") || lower.contains("сражается") {
+        if !target.is_empty() {
+            return format!("[ru] How many years of combat experience does {target} have?");
+        }
+    }
+
+    // 9. Кто такой / расскажи про / одиночное имя: "кто такой", "расскажи"
+    if lower.contains("кто") || lower.contains("расскажи") || is_single_entity_query(question, normalized) {
+        if !target.is_empty() {
+            return format!("Tell me about {target}.");
+        }
+    }
+
+    // Если шаблон не подошел, но есть латинская цель и мало слов — запрос о персонаже
+    if !target.is_empty() && is_single_entity_query(question, normalized) {
+        return format!("Tell me about {target}.");
+    }
+
+    // Дефолт для русского вопроса: префикс [ru]
+    format!("[ru] {normalized}")
+}
+
 /// Поиск, сборка промпта и префилл (инициализация сессии).
 fn prepare_request(
     chat: &Chat,
@@ -335,7 +459,7 @@ fn prepare_request(
     }
 
     // индекс занят только на время поиска: вкладка «Данные» не ждёт генерацию ответа
-    let (normalized, query, hits, is_bare_entity) = {
+    let (normalized, query, hits, _is_bare_entity) = {
         let mut index = index.lock().unwrap();
         let normalized = index.names(COLLECTION).map_err(|e| e.to_string())?.normalize(question);
         let is_bare_entity = is_single_entity_query(question, &normalized);
@@ -368,11 +492,7 @@ fn prepare_request(
         (normalized, query, hits, is_bare_entity)
     };
 
-    let model_q = if is_bare_entity {
-        format!("Tell me about {normalized}.")
-    } else {
-        normalized.clone()
-    };
+    let model_q = canonicalize_for_model(question, &normalized, &hits);
 
     let (prompt, used) = if hits.is_empty() {
         (format!("<|user|>\n{}\n<|assistant|>\n", question.trim()), Vec::new())
