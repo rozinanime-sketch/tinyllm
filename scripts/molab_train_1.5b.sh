@@ -101,48 +101,42 @@ export TL_GPU_BACKEND=${TL_GPU_BACKEND:-cuda}
 log "Сборка релизных бинарников (tl-train, tl-convert)..."
 cargo build --release -p tl-train -p tl-convert
 
-BATCH=${BATCH:-2}
-ACCUM=${ACCUM:-16}
+BATCH=${BATCH:-1}
+ACCUM=${ACCUM:-32}
 CTX=${CTX:-1024}
 
-# --- ЭТАП 1: PRETRAINING 1.53B (или скачивание готового) ---
-if [[ " $STAGES " =~ " pretrain " ]]; then
-    if [ -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
-        log "== [ЭТАП 1] Чекпоинт $OUT_ROOT/pretrain-xxl/best.tlm уже существует локально, пропускаем pretrain!"
-    else
-        # Проверяем, есть ли готовый pretrain в Kaggle tinyllm-15b-out
-        PRETRAIN_FOUND=false
-        log "Поиск опубликованного pretrain в Kaggle $KAGGLE_USERNAME/tinyllm-15b-out..."
-        if kaggle datasets files -d "$KAGGLE_USERNAME/tinyllm-15b-out" 2>/dev/null | grep -q "amiya-1.5b.safetensors"; then
-            log "Найден amiya-1.5b.safetensors в Kaggle! Загрузка..."
-            mkdir -p "$OUT_ROOT/kaggle-pretrain"
-            kaggle datasets download -d "$KAGGLE_USERNAME/tinyllm-15b-out" -p "$OUT_ROOT/kaggle-pretrain" --unzip -q || true
-            if [ -f "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" ]; then
-                log "Конвертация amiya-1.5b.safetensors -> $OUT_ROOT/pretrain-xxl/best.tlm..."
-                mkdir -p "$OUT_ROOT/pretrain-xxl"
-                ./target/release/tl-convert safetensors-to-tlm "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" "$OUT_ROOT/pretrain-xxl/best.tlm"
-                PRETRAIN_FOUND=true
-            fi
-        fi
-
-        if [ "$PRETRAIN_FOUND" = false ]; then
-            log "== [ЭТАП 1] Запуск полного претрейнинга 1.53B модели (Config::xxl) на GPU..."
-            ./target/release/tl-train train \
-                --config xxl \
-                --tokenizer "$TOKENIZER" \
-                --data "$TOKENS_DIR" \
-                --gpu true \
-                --ctx "$CTX" \
-                --batch "$BATCH" \
-                --accum "$ACCUM" \
-                --steps 3000 \
-                --lr 3e-4 \
-                --warmup 200 \
-                --eval-every 250 \
-                --fp16 true \
-                --out "$OUT_ROOT/pretrain-xxl"
+# Проверяем, есть ли локальные pretrain весы
+if [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xxl/last.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xxl/model.tlm" ]; then
+    log "Локальный pretrain не найден. Проверка Kaggle $KAGGLE_USERNAME/tinyllm-15b-out..."
+    if kaggle datasets files -d "$KAGGLE_USERNAME/tinyllm-15b-out" 2>/dev/null | grep -q "amiya-1.5b.safetensors"; then
+        log "Найден amiya-1.5b.safetensors в Kaggle! Загрузка..."
+        mkdir -p "$OUT_ROOT/kaggle-pretrain"
+        kaggle datasets download -d "$KAGGLE_USERNAME/tinyllm-15b-out" -p "$OUT_ROOT/kaggle-pretrain" --unzip -q || true
+        if [ -f "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" ]; then
+            log "Конвертация amiya-1.5b.safetensors -> $OUT_ROOT/pretrain-xxl/best.tlm..."
+            mkdir -p "$OUT_ROOT/pretrain-xxl"
+            ./target/release/tl-convert safetensors-to-tlm "$OUT_ROOT/kaggle-pretrain/amiya-1.5b.safetensors" "$OUT_ROOT/pretrain-xxl/best.tlm"
         fi
     fi
+fi
+
+# --- ЭТАП 1: PRETRAINING 1.53B (если весов все еще нет или этап задан явно) ---
+if [[ " $STAGES " =~ " pretrain " ]] && [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
+    log "== [ЭТАП 1] Запуск полного претрейнинга 1.53B модели (Config::xxl) на GPU..."
+    ./target/release/tl-train train \
+        --config xxl \
+        --tokenizer "$TOKENIZER" \
+        --data "$TOKENS_DIR" \
+        --gpu true \
+        --ctx "$CTX" \
+        --batch "$BATCH" \
+        --accum "$ACCUM" \
+        --steps 3000 \
+        --lr 3e-4 \
+        --warmup 200 \
+        --eval-every 250 \
+        --fp16 true \
+        --out "$OUT_ROOT/pretrain-xxl"
 fi
 
 # Определение весов pretrain для SFT
