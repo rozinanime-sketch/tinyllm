@@ -275,12 +275,18 @@ impl PagedKvCache {
 
     /// Реализует политику StreamingLLM (Attention Sinks + Sliding Window) для всех слоёв кэша и CopyCache.
     pub fn evict_streaming(&mut self, pool: &mut BlockPool, sink_blocks: usize, window_blocks: usize) {
+        let before_len = self.len();
         for l in &mut self.layers {
             l.evict_streaming(pool, sink_blocks, window_blocks);
         }
-        let copy_dim = self.layers.first().map_or(0, |l| l.head_dim);
-        let block_size = self.layers.first().map_or(16, |l| l.block_size);
-        self.copy.evict_streaming(sink_blocks * block_size, window_blocks * block_size, copy_dim);
+        let after_len = self.len();
+        let tokens_evicted = before_len.saturating_sub(after_len);
+        if tokens_evicted > 0 {
+            let copy_dim = self.layers.first().map_or(0, |l| l.head_dim);
+            let block_size = self.layers.first().map_or(16, |l| l.block_size);
+            let sink_tokens = sink_blocks * block_size;
+            self.copy.evict_range(sink_tokens, tokens_evicted, copy_dim);
+        }
     }
 
     /// Откатывает все слои страничного кэша и CopyCache до `new_len` токенов с освобождением хвостовых блоков в пул.

@@ -566,3 +566,68 @@ fn copy_head_matches_between_standard_and_paged_attention() {
     }
     assert_eq!(paged_session.cache.copy.len(), std_cache.copy_cache().len());
 }
+
+#[test]
+fn copy_head_streaming_eviction_sync_on_incomplete_blocks() {
+    let mut rng = tl_tensor::Rng::new(202);
+    let cfg = Config {
+        vocab_size: 16,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 64,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        qkv_bias: false,
+        copy_head: true,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg.clone(), &mut rng);
+    let block_size = 4;
+    let sink_blocks = 1;
+    let window_blocks = 2;
+
+    let mut pool = BlockPool::new(16, block_size, cfg.actual_n_kv_heads(), cfg.head_dim());
+    let mut session = PagedSession::new(&model, block_size);
+
+    // Добавляем ровно 17 токенов (5 блоков: 4 полных по 4 токена, 1 неполный с 1 токеном)
+    let tokens: Vec<usize> = (0..17).map(|i| (i % 14) + 1).collect();
+    session.prefill(&mut pool, &tokens);
+
+    assert_eq!(session.cache.len(), 17);
+    assert_eq!(session.tokens.len(), 17);
+    assert_eq!(session.cache.copy.len(), 17);
+    assert_eq!(session.cache.layers[0].block_table.len(), 5);
+
+    // Вытесняем средние блоки:
+    // Из 5 блоков вытесняются blocks 1 и 2 (8 токенов).
+    // Должно остаться: block 0 (4 токена) + blocks 3, 4 (5 токенов) = 9 токенов!
+    session.evict_streaming(&mut pool, sink_blocks, window_blocks);
+
+    assert_eq!(session.cache.len(), 9, "PagedKvCache must have 9 tokens");
+    assert_eq!(session.tokens.len(), 9, "session.tokens must have 9 tokens");
+    assert_eq!(
+        session.cache.copy.len(),
+        9,
+        "CopyCache must have exactly 9 tokens in sync with PagedKvCache on incomplete trailing blocks!"
+    );
+    assert_eq!(
+        session.cache.copy.ids(),
+        session.tokens.as_slice(),
+        "CopyCache.ids must exactly match session.tokens"
+    );
+
+    // Делаем шаг декодирования следующего токена после вытеснения
+    let logits = session.step(&mut pool, 3);
+    assert_eq!(session.cache.len(), 10);
+    assert_eq!(session.tokens.len(), 10);
+    assert_eq!(session.cache.copy.len(), 10);
+    assert_eq!(logits.len(), cfg.vocab_size);
+    for &l in &logits {
+        assert!(!l.is_nan() && !l.is_infinite());
+    }
+}

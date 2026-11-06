@@ -132,28 +132,38 @@ impl CopyCache {
         }
     }
 
+    /// Удаляет ровно `count` токенов и соответствующих векторов ключей начиная с позиции `start`.
+    pub fn evict_range(&mut self, start: usize, count: usize, dim: usize) {
+        if count == 0 || start >= self.ids.len() {
+            return;
+        }
+        let end = (start + count).min(self.ids.len());
+        self.ids.drain(start..end);
+
+        if dim > 0 {
+            let start_k = start * dim;
+            let end_k = end * dim;
+            if start_k < self.k.len() {
+                let actual_end_k = end_k.min(self.k.len());
+                self.k.drain(start_k..actual_end_k);
+            }
+        }
+    }
+
     /// Применяет политику StreamingLLM (Attention Sinks) к кэшу копирующей головы:
     /// сохраняет первые `sink_tokens` (якоря) и скользящее окно последних `window_tokens`,
     /// удаляя вытесненные токены и их векторы ключей.
     pub fn evict_streaming(&mut self, sink_tokens: usize, window_tokens: usize, dim: usize) {
-        if self.ids.len() <= sink_tokens + window_tokens {
-            return;
-        }
-        let evict_count = self.ids.len() - sink_tokens - window_tokens;
-        let start_tok = sink_tokens;
-        let end_tok = sink_tokens + evict_count;
-
-        self.ids.drain(start_tok..end_tok);
-
-        if dim > 0 {
-            let start_k = start_tok * dim;
-            let end_k = end_tok * dim;
-            self.k.drain(start_k..end_k);
-        }
+        let evict_count = self.ids.len().saturating_sub(sink_tokens + window_tokens);
+        self.evict_range(sink_tokens, evict_count, dim);
     }
 
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    pub fn ids(&self) -> &[usize] {
+        &self.ids
     }
 
     pub fn is_empty(&self) -> bool {
