@@ -463,3 +463,45 @@ fn n_kv_heads_zero_and_exceeding_defaults_to_mha() {
     }
 }
 
+#[test]
+fn copy_cache_evicts_streaming_in_sync_with_kv_cache() {
+    let mut cfg = tiny();
+    cfg.copy_head = true;
+    cfg.max_seq_len = 64;
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let mut cache = tl_model::KvCache::new(&cfg);
+
+    // Добавляем 20 токенов по одному
+    for i in 0..20 {
+        let tok = (i % (cfg.vocab_size - 1)) + 1;
+        let logits = model.forward_cached(&[tok], &mut cache);
+        assert_eq!(logits.len(), cfg.vocab_size);
+    }
+
+    assert_eq!(cache.len(), 20);
+    assert_eq!(cache.copy_cache().len(), 20);
+
+    // Применяем StreamingLLM: сохраняем 2 sink-токена и 6 window-токенов
+    let sink_tokens = 2;
+    let window_tokens = 6;
+    cache.evict_streaming(sink_tokens, window_tokens);
+
+    // Проверяем, что кэш слоев и CopyCache синхронно сократились до 8 токенов
+    assert_eq!(cache.len(), 8);
+    assert_eq!(cache.copy_cache().len(), 8);
+
+    // Продолжаем генерацию после вытеснения
+    for i in 0..5 {
+        let tok = (i % (cfg.vocab_size - 1)) + 1;
+        let logits = model.forward_cached(&[tok], &mut cache);
+        assert_eq!(logits.len(), cfg.vocab_size);
+        // Проверяем, что логиты являются валидными числами (без NaN/Inf)
+        for &l in &logits {
+            assert!(!l.is_nan() && !l.is_infinite());
+        }
+    }
+
+    assert_eq!(cache.len(), 13);
+    assert_eq!(cache.copy_cache().len(), 13);
+}
+

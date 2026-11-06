@@ -43,6 +43,62 @@ impl NumState {
     }
 }
 
+/// Состояния проверки корректности многобайтовых последовательностей UTF-8 (RFC 3629).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Utf8Cont {
+    /// Ожидается 1 байт продолжения в диапазоне [min, max]
+    Tail1 { min: u8, max: u8 },
+    /// Ожидается 1 байт в [min, max], затем 1 байт в [0x80, 0xBF]
+    Tail2 { min: u8, max: u8 },
+    /// Ожидается 1 байт в [min, max], затем 2 байта в [0x80, 0xBF]
+    Tail3 { min: u8, max: u8 },
+}
+
+impl Utf8Cont {
+    #[inline]
+    pub fn step(self, b: u8) -> Option<Option<Utf8Cont>> {
+        match self {
+            Utf8Cont::Tail1 { min, max } => {
+                if (min..=max).contains(&b) {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+            Utf8Cont::Tail2 { min, max } => {
+                if (min..=max).contains(&b) {
+                    Some(Some(Utf8Cont::Tail1 { min: 0x80, max: 0xBF }))
+                } else {
+                    None
+                }
+            }
+            Utf8Cont::Tail3 { min, max } => {
+                if (min..=max).contains(&b) {
+                    Some(Some(Utf8Cont::Tail2 { min: 0x80, max: 0xBF }))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn classify_utf8_lead(b: u8) -> Option<Option<Utf8Cont>> {
+    match b {
+        0x00..=0x1F => None,
+        0x20..=0x7F => Some(None),
+        0xC2..=0xDF => Some(Some(Utf8Cont::Tail1 { min: 0x80, max: 0xBF })),
+        0xE0 => Some(Some(Utf8Cont::Tail2 { min: 0xA0, max: 0xBF })),
+        0xE1..=0xEC | 0xEE..=0xEF => Some(Some(Utf8Cont::Tail2 { min: 0x80, max: 0xBF })),
+        0xED => Some(Some(Utf8Cont::Tail2 { min: 0x80, max: 0x9F })),
+        0xF0 => Some(Some(Utf8Cont::Tail3 { min: 0x90, max: 0xBF })),
+        0xF1..=0xF3 => Some(Some(Utf8Cont::Tail3 { min: 0x80, max: 0xBF })),
+        0xF4 => Some(Some(Utf8Cont::Tail3 { min: 0x80, max: 0x8F })),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsmState {
     Start,
@@ -52,6 +108,7 @@ pub enum FsmState {
     InKey,
     InKeyEscape,
     InKeyUnicode(u8),
+    InKeyUtf8(Utf8Cont),
     ExpectColon,
     ExpectValue,
     ExpectCommaOrEnd,
@@ -63,6 +120,7 @@ pub enum FsmState {
     InString,
     InStringEscape,
     InStringUnicode(u8),
+    InStringUtf8(Utf8Cont),
     InNumber(NumState),
     // Ключевые слова
     True(u8),
@@ -232,9 +290,26 @@ impl JsonGrammar {
                     self.state = FsmState::ExpectColon;
                     true
                 }
-                // RFC 8259 Section 7: управляющие символы (0x00..=0x1F) запрещены без экранирования
-                0x00..=0x1F => false,
-                _ => true,
+                _ => match classify_utf8_lead(b) {
+                    Some(None) => true,
+                    Some(Some(cont)) => {
+                        self.state = FsmState::InKeyUtf8(cont);
+                        true
+                    }
+                    None => false,
+                },
+            },
+
+            FsmState::InKeyUtf8(cont) => match cont.step(b) {
+                Some(None) => {
+                    self.state = FsmState::InKey;
+                    true
+                }
+                Some(Some(next_cont)) => {
+                    self.state = FsmState::InKeyUtf8(next_cont);
+                    true
+                }
+                None => false,
             },
 
             FsmState::InKeyEscape => match b {
@@ -448,9 +523,26 @@ impl JsonGrammar {
                     self.finish_primitive();
                     true
                 }
-                // RFC 8259 Section 7: управляющие символы (0x00..=0x1F) запрещены без экранирования
-                0x00..=0x1F => false,
-                _ => true,
+                _ => match classify_utf8_lead(b) {
+                    Some(None) => true,
+                    Some(Some(cont)) => {
+                        self.state = FsmState::InStringUtf8(cont);
+                        true
+                    }
+                    None => false,
+                },
+            },
+
+            FsmState::InStringUtf8(cont) => match cont.step(b) {
+                Some(None) => {
+                    self.state = FsmState::InString;
+                    true
+                }
+                Some(Some(next_cont)) => {
+                    self.state = FsmState::InStringUtf8(next_cont);
+                    true
+                }
+                None => false,
             },
 
             FsmState::InStringEscape => match b {

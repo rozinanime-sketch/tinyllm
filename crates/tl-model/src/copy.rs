@@ -131,6 +131,34 @@ impl CopyCache {
             self.k.truncate(new_len * dim);
         }
     }
+
+    /// Применяет политику StreamingLLM (Attention Sinks) к кэшу копирующей головы:
+    /// сохраняет первые `sink_tokens` (якоря) и скользящее окно последних `window_tokens`,
+    /// удаляя вытесненные токены и их векторы ключей.
+    pub fn evict_streaming(&mut self, sink_tokens: usize, window_tokens: usize, dim: usize) {
+        if self.ids.len() <= sink_tokens + window_tokens {
+            return;
+        }
+        let evict_count = self.ids.len() - sink_tokens - window_tokens;
+        let start_tok = sink_tokens;
+        let end_tok = sink_tokens + evict_count;
+
+        self.ids.drain(start_tok..end_tok);
+
+        if dim > 0 {
+            let start_k = start_tok * dim;
+            let end_k = end_tok * dim;
+            self.k.drain(start_k..end_k);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
 }
 
 fn softmax_in_place(xs: &mut [f32]) {

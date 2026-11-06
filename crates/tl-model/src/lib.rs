@@ -30,7 +30,7 @@ pub use checkpoint::CheckpointError;
 pub use batch::{greedy_no_repeat, LOOP_MAX_PERIOD};
 pub use copy::CopyHead;
 pub use mla::{MlaAttention, MlaCache, MlaConfig};
-pub use grammar::{JsonGrammar, FsmState, NumState};
+pub use grammar::{JsonGrammar, FsmState, NumState, Utf8Cont};
 pub use lookup::PromptLookup;
 pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, PagedSession, DEFAULT_BLOCK_SIZE};
 pub use prefix::PrefixKvCache;
@@ -508,11 +508,18 @@ impl KvCache {
         self.copy.truncate(new_len, copy_dim);
     }
 
-    /// Применяет политику StreamingLLM (Attention Sinks) ко всем слоям модели.
+    /// Применяет политику StreamingLLM (Attention Sinks) ко всем слоям модели и к CopyCache.
     pub fn evict_streaming(&mut self, sink_tokens: usize, window_tokens: usize) {
         for l in &mut self.layers {
             l.evict_streaming(sink_tokens, window_tokens);
         }
+        let copy_dim = self.layers.first().map_or(0, |l| l.head_dim);
+        self.copy.evict_streaming(sink_tokens, window_tokens, copy_dim);
+    }
+
+    /// Ссылка на кэш копирующей головы.
+    pub fn copy_cache(&self) -> &CopyCache {
+        &self.copy
     }
 
     /// Сколько токенов уже в кэше.

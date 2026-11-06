@@ -269,3 +269,86 @@ fn paged_session_streaming_bounds_tokens_and_preserves_absolute_position() {
     );
     assert!(session.cache.len() <= max_expected_tokens);
 }
+
+#[test]
+fn paged_attention_matches_standard_model_across_streaming_eviction_cycles() {
+    let mut rng = tl_tensor::Rng::new(999);
+    let cfg = Config {
+        vocab_size: 32,
+        d_model: 64,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 128,
+        max_seq_len: 128,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: Some(15.0),
+        final_logit_soft_cap: Some(15.0),
+        qkv_bias: false,
+        copy_head: false,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg.clone(), &mut rng);
+    let block_size = 4;
+    let sink_blocks = 1; // 4 токена
+    let window_blocks = 2; // 8 токенов
+    let max_blocks = sink_blocks + window_blocks; // 3 блока = 12 токенов
+    let evict_threshold = (max_blocks + 1) * block_size; // 16 токенов
+
+    let mut pool = BlockPool::new(32, block_size, cfg.actual_n_kv_heads(), cfg.head_dim());
+    let mut paged_session = PagedSession::new(&model, block_size);
+    let mut std_cache = tl_model::KvCache::new(&cfg);
+
+    // Префилл: 4 токена (ровно 1 блок)
+    let prompt = vec![3, 7, 12, 19];
+    let mut std_logits = Vec::new();
+    for &tok in &prompt {
+        std_logits = model.forward_cached(&[tok], &mut std_cache);
+    }
+    let paged_logits = paged_session.prefill(&mut pool, &prompt);
+
+    for (i, (&p, &s)) in paged_logits.iter().zip(&std_logits).enumerate() {
+        assert!((p - s).abs() < 1e-4, "prefill mismatch at logit {i}: {p} vs {s}");
+    }
+
+    // Генерируем 40 токенов (10 полных циклов вытеснения блоков)
+    for step_i in 0..40 {
+        let tok = (step_i * 7 + 11) % (cfg.vocab_size - 1) + 1;
+
+        // 1. Вытеснение в стандартной модели, синхронное с PagedAttention
+        if std_cache.len() >= evict_threshold {
+            std_cache.evict_streaming(sink_blocks * block_size, window_blocks * block_size);
+        }
+        let std_out = model.forward_cached(&[tok], &mut std_cache);
+
+        // 2. Шаг в PagedSession с вытеснением
+        let paged_out = paged_session.step_streaming(
+            &mut pool,
+            tok,
+            evict_threshold,
+            sink_blocks,
+            window_blocks,
+        );
+
+        // 3. Проверяем строгое совпадение длины и абсолютной позиции
+        assert_eq!(
+            std_cache.len(),
+            paged_session.cache.len(),
+            "cache len mismatch at step {step_i}"
+        );
+        assert_eq!(
+            std_cache.absolute_position(),
+            paged_session.absolute_position(),
+            "absolute position mismatch at step {step_i}"
+        );
+
+        // 4. Проверяем полную математическую эквивалентность логитов после вытеснения
+        for (idx, (&p, &s)) in paged_out.iter().zip(&std_out).enumerate() {
+            assert!(
+                (p - s).abs() < 1e-4,
+                "eviction cycle mismatch at step {step_i}, logit {idx}: paged {p} vs std {s}"
+            );
+        }
+    }
+}

@@ -215,3 +215,55 @@ fn accepts_valid_escapes_and_unicode_sequences() {
         assert!(grammar.is_done(), "should be complete: {val}");
     }
 }
+
+#[test]
+fn validates_valid_utf8_strings_and_keys() {
+    let valid_multibyte = [
+        "\"Привет, мир!\"",
+        "\"阿米娅 (Amiya)\"",
+        "\"アーミヤ\"",
+        "\"Родос Айленд 🌟 🐱 🚀\"",
+        r#"{"оператор": "Амия", "город": "Лунмэнь", "ранг": "⭐⭐⭐⭐⭐⭐"}"#,
+    ];
+
+    for s in valid_multibyte {
+        let mut grammar = JsonGrammar::new();
+        assert!(grammar.feed_bytes(s.as_bytes()), "failed to accept valid UTF-8: {s}");
+        assert!(grammar.is_done(), "grammar should be done for valid UTF-8: {s}");
+    }
+}
+
+#[test]
+fn rejects_invalid_or_truncated_utf8_sequences() {
+    // 1. Недопустимые байты в строке (0xFF, 0xC0 overlong, изолированный continuation 0x80)
+    let bad_byte_cases: Vec<Vec<u8>> = vec![
+        vec![b'"', 0xFF, b'"'],
+        vec![b'"', 0xC0, 0x80, b'"'],
+        vec![b'"', 0xC1, 0x80, b'"'],
+        vec![b'"', 0x80, b'"'],
+        vec![b'"', 0xF5, 0x80, 0x80, 0x80, b'"'],
+    ];
+
+    for bad in bad_byte_cases {
+        let mut grammar = JsonGrammar::new();
+        let valid = grammar.feed_bytes(&bad) && grammar.is_done();
+        assert!(!valid, "grammar falsely accepted invalid UTF-8 bytes: {bad:?}");
+    }
+
+    // 2. Оборванный UTF-8 символ перед закрывающей кавычкой
+    // 'П' в UTF-8 — это [0xD0, 0x9F]. Передаём только 0xD0 и сразу кавычку.
+    let truncated_before_quote = vec![b'"', 0xD0, b'"'];
+    let mut grammar = JsonGrammar::new();
+    assert!(!grammar.feed_bytes(&truncated_before_quote));
+
+    // 3. Оборванный 3-байтовый символ (китайский '阿': [0xE9, 0x98, 0xBF])
+    let truncated_3byte = vec![b'"', 0xE9, 0x98, b'"'];
+    let mut grammar = JsonGrammar::new();
+    assert!(!grammar.feed_bytes(&truncated_3byte));
+
+    // 4. Оборванный UTF-8 на конце ввода без кавычки
+    let truncated_eof = vec![b'"', 0xD0];
+    let mut grammar = JsonGrammar::new();
+    assert!(grammar.feed_bytes(&truncated_eof));
+    assert!(!grammar.is_done(), "truncated UTF-8 at EOF must not be done");
+}
