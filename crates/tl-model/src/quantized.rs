@@ -214,11 +214,25 @@ pub struct QuantizedModel {
     /// Порог энергии/жизнеспособности слоя (tau). Если вклад внимания в остаточный поток
     /// меньше tau, тяжелый блок FFN пропускается транзитом: x = x (динамический байпас).
     pub bypass_tau: f32,
+    /// Предварительно вычисленный или зафиксированный идентификатор модели для префиксного кэша.
+    pub precomputed_model_id: Option<u64>,
 }
 
 impl QuantizedModel {
     pub fn with_bypass_tau(mut self, tau: f32) -> Self {
         self.bypass_tau = tau;
+        self
+    }
+
+    /// Предварительно вычисляет и кэширует идентификатор модели, исключая повторный обход весов при инференсе.
+    pub fn with_precomputed_model_id(mut self) -> Self {
+        self.precomputed_model_id = Some(self.model_id());
+        self
+    }
+
+    /// Явно задаёт идентификатор модели для префиксного кэша.
+    pub fn with_model_id(mut self, model_id: u64) -> Self {
+        self.precomputed_model_id = Some(model_id);
         self
     }
     /// Создает квантованную модель из существующей модели `Model`.
@@ -301,6 +315,7 @@ impl QuantizedModel {
             rope,
             copy,
             bypass_tau: 0.0,
+            precomputed_model_id: None,
         }
     }
 
@@ -524,6 +539,7 @@ impl QuantizedModel {
             rope,
             copy,
             bypass_tau: 0.0,
+            precomputed_model_id: None,
         })
     }
 
@@ -826,6 +842,9 @@ impl QuantizedModel {
 
     /// Уникальный 64-битный идентификатор квантованной модели (архитектура + веса).
     pub fn model_id(&self) -> u64 {
+        if let Some(id) = self.precomputed_model_id {
+            return id;
+        }
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.cfg.model_id().hash(&mut hasher);
@@ -845,16 +864,36 @@ pub struct QuantizedSession<'m> {
     pub cache: KvCache,
     pub tokens: Vec<usize>,
     pub last_logits: Option<Vec<f32>>,
+    model_id: u64,
 }
 
 impl<'m> QuantizedSession<'m> {
     pub fn new(model: &'m QuantizedModel) -> Self {
+        let model_id = model.model_id();
         Self {
             model,
             cache: KvCache::new(&model.cfg),
             tokens: Vec::new(),
             last_logits: None,
+            model_id,
         }
+    }
+
+    /// Закэшированный идентификатор модели для поиска в PrefixKvCache без повторного обхода весов.
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.model_id
+    }
+
+    /// Обновляет закэшированный идентификатор модели (например, если веса модели изменились).
+    pub fn refresh_model_id(&mut self) {
+        self.model_id = self.model.model_id();
+    }
+
+    /// Позволяет явно переопределить идентификатор модели в сессии.
+    pub fn with_model_id(mut self, model_id: u64) -> Self {
+        self.model_id = model_id;
+        self
     }
 
     pub fn tokens(&self) -> &[usize] {
@@ -912,7 +951,7 @@ impl<'m> QuantizedSession<'m> {
         prefix_cache: &mut crate::PrefixKvCache,
         new_tokens: &[usize],
     ) -> Vec<f32> {
-        let model_id = self.model.model_id();
+        let model_id = self.model_id;
         if self.tokens.is_empty() {
             if let Some((matched_len, cached_kv, cached_logits)) =
                 prefix_cache.match_longest_for_model(model_id, new_tokens)

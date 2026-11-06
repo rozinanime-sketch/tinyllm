@@ -29,12 +29,18 @@ impl PrefixKvCache {
     /// Создает новый префиксный кэш с лимитом на суммарное число кэшированных токенов.
     pub fn new(max_tokens: usize) -> Self {
         Self {
-            max_tokens: max_tokens.max(512),
+            max_tokens: max_tokens.max(1),
             entries: Vec::new(),
         }
     }
 
-    /// Ищет самый длинный закэшированный префикс для переданной последовательности токенов.
+    /// Максимальный бюджет токенов в кэше.
+    #[inline]
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    /// Ищет самый длинный закэшированный префикс для переданной последовательности токенов (устаревший одномодельный API).
     /// Возвращает длину совпавшего префикса и соответствующий снимок KV-кэша.
     pub fn match_longest(&mut self, tokens: &[usize]) -> Option<(usize, KvCache)> {
         self.match_longest_for_model(0, tokens).map(|(len, kv, _)| (len, kv))
@@ -56,7 +62,9 @@ impl PrefixKvCache {
         let mut best_match_len = 0;
 
         for (idx, entry) in self.entries.iter().enumerate() {
-            if model_id != 0 && entry.model_id != 0 && entry.model_id != model_id {
+            // Строгая изоляция: запись подходит только если model_id совпадает в точности.
+            // Старые записи с model_id = 0 не подмешиваются к конкретным моделям (model_id != 0).
+            if entry.model_id != model_id {
                 continue;
             }
 
@@ -98,7 +106,7 @@ impl PrefixKvCache {
         None
     }
 
-    /// Сохраняет последовательность токенов и её KV-кэш в префиксный кэш.
+    /// Сохраняет последовательность токенов и её KV-кэш в префиксный кэш (устаревший одномодельный API).
     pub fn insert(&mut self, tokens: &[usize], cache: &KvCache) {
         self.insert_for_model(0, tokens, cache, None);
     }
@@ -111,15 +119,16 @@ impl PrefixKvCache {
         cache: &KvCache,
         last_logits: Option<&[f32]>,
     ) {
-        if tokens.is_empty() {
+        // Если последовательность пуста или превышает весь бюджет кэша, отклоняем вставку.
+        // Это предотвращает бессмысленное вытеснение всех существующих записей и гарантирует лимит max_tokens.
+        if tokens.is_empty() || tokens.len() > self.max_tokens {
             return;
         }
 
-        // Проверяем, нет ли уже идентичной записи для этой модели
+        // Проверяем, нет ли уже идентичной записи строго для этой модели
         if let Some(entry) = self.entries.iter_mut().find(|e| {
-            (model_id == 0 || e.model_id == 0 || e.model_id == model_id) && e.tokens.as_slice() == tokens
+            e.model_id == model_id && e.tokens.as_slice() == tokens
         }) {
-            entry.model_id = model_id;
             entry.cache = cache.clone();
             entry.last_logits = last_logits.map(|l| l.to_vec());
             entry.last_accessed = Instant::now();
@@ -242,5 +251,72 @@ mod tests {
         p_cache.insert(&t3, &kv);
         assert!(p_cache.total_tokens() <= 600);
         assert_eq!(p_cache.len(), 2);
+    }
+
+    #[test]
+    fn test_prefix_cache_isolates_legacy_and_model_specific_entries() {
+        let cfg = Config::debug(100);
+        let mut p_cache = PrefixKvCache::new(1000);
+        let kv = KvCache::new(&cfg);
+
+        let t_legacy = vec![1, 2, 3, 4];
+        let t_model_a = vec![1, 2, 3, 5];
+
+        // 1. Вставляем legacy запись (model_id = 0)
+        p_cache.insert(&t_legacy, &kv);
+
+        // match_longest_for_model с ненулевым model_id НЕ должен матчить запись с model_id = 0
+        assert!(p_cache.match_longest_for_model(100, &t_legacy).is_none());
+        assert!(p_cache.match_longest(&t_legacy).is_some());
+
+        // 2. Вставляем запись для модели 100
+        p_cache.insert_for_model(100, &t_model_a, &kv, None);
+
+        // Legacy match_longest (model_id = 0) НЕ должен матчить запись модели 100
+        let (matched_len, _) = p_cache.match_longest(&t_model_a).expect("matches common prefix with legacy");
+        assert_eq!(matched_len, 3); // совпали только [1, 2, 3] из legacy, но не 5!
+
+        // Модель 200 не должна матчить запись модели 100
+        assert!(p_cache.match_longest_for_model(200, &t_model_a).is_none());
+
+        // Модель 100 успешно матчит свою запись
+        let (m_len, _, _) = p_cache.match_longest_for_model(100, &t_model_a).expect("matches model 100");
+        assert_eq!(m_len, 4);
+
+        // 3. Вставляем запись для модели 200
+        let t_model_c = vec![9, 8, 7, 6];
+        p_cache.insert_for_model(200, &t_model_c, &kv, None);
+        // Модель 100 не должна матчить запись модели 200
+        assert!(p_cache.match_longest_for_model(100, &t_model_c).is_none());
+        // Зато модель 200 находит полный префикс
+        let (m_len_c, _, _) = p_cache.match_longest_for_model(200, &t_model_c).expect("matches model 200");
+        assert_eq!(m_len_c, 4);
+    }
+
+    #[test]
+    fn test_prefix_cache_rejects_oversized_entries_and_preserves_memory_bound() {
+        let cfg = Config::debug(100);
+        let mut p_cache = PrefixKvCache::new(100);
+        let kv = KvCache::new(&cfg);
+
+        // Заполняем кэш валидной записью на 40 токенов
+        let valid_tokens = vec![1usize; 40];
+        p_cache.insert(&valid_tokens, &kv);
+        assert_eq!(p_cache.len(), 1);
+        assert_eq!(p_cache.total_tokens(), 40);
+
+        // Пытаемся вставить запись на 120 токенов (> max_tokens = 100)
+        let oversized = vec![2usize; 120];
+        p_cache.insert(&oversized, &kv);
+
+        // Запись должна быть отклонена без вытеснения существующей
+        assert_eq!(p_cache.len(), 1, "Oversized entry must not be inserted");
+        assert_eq!(p_cache.total_tokens(), 40, "Existing entries must not be evicted for oversized request");
+
+        // То же самое для insert_for_model
+        p_cache.insert_for_model(42, &oversized, &kv, None);
+        assert_eq!(p_cache.len(), 1);
+        assert_eq!(p_cache.total_tokens(), 40);
+        assert!(p_cache.total_tokens() <= p_cache.max_tokens());
     }
 }

@@ -259,3 +259,158 @@ fn fmt_duration(secs: f32) -> String {
         _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
     }
 }
+
+/// Конфигурация для запуска тренировочного цикла GRPO.
+#[derive(Clone, Debug)]
+pub struct GrpoTrainConfig {
+    pub steps: usize,
+    pub lr: f32,
+    pub weight_decay: f32,
+    pub clip_grad: f32,
+    pub log_every: usize,
+    pub eval_every: usize,
+    pub out_dir: PathBuf,
+    pub seed: u64,
+}
+
+impl Default for GrpoTrainConfig {
+    fn default() -> Self {
+        GrpoTrainConfig {
+            steps: 200,
+            lr: 1e-5,
+            weight_decay: 0.01,
+            clip_grad: 1.0,
+            log_every: 10,
+            eval_every: 50,
+            out_dir: PathBuf::from("data/models/grpo_run"),
+            seed: 42,
+        }
+    }
+}
+
+/// Цикл обучения с подкреплением по алгоритму GRPO (Group Relative Policy Optimization).
+/// Генерирует группы ответов на промпты, оценивает их по правилам/наградам,
+/// нормализует преимущества в группе и обновляет веса модели клипированным градиентом политики.
+pub fn train_grpo(
+    model: &Model,
+    ref_model: Option<&Model>,
+    tok: &Tokenizer,
+    prompts: &[(String, Option<String>)],
+    grpo_cfg: &crate::grpo::GrpoConfig,
+    train_cfg: &GrpoTrainConfig,
+    mut on_log: impl FnMut(usize, f32, f32),
+) -> Result<f32> {
+    grpo_cfg.validate();
+    if prompts.is_empty() {
+        return Err("no prompts provided for GRPO training".into());
+    }
+
+    fs::create_dir_all(&train_cfg.out_dir)?;
+    let mut log = File::create(train_cfg.out_dir.join("grpo_log.csv"))?;
+    writeln!(log, "step,loss,avg_reward,avg_advantage")?;
+
+    let mut opt = AdamW::new(
+        model.parameters(),
+        AdamWConfig {
+            lr: train_cfg.lr,
+            weight_decay: train_cfg.weight_decay,
+            ..AdamWConfig::default()
+        },
+    );
+
+    let mut rng = Rng::new(train_cfg.seed);
+    let mut last_loss = 0.0f32;
+    let started = Instant::now();
+
+    for step in 1..=train_cfg.steps {
+        // 1. Выбираем случайный промпт (и эталонный ответ при наличии)
+        let prompt_idx = rng.gen_range(prompts.len());
+        let (prompt_text, target) = &prompts[prompt_idx];
+
+        // 2. Генерируем группу rollouts (G вариантов)
+        let rollouts = crate::grpo::generate_group_rollouts(
+            model,
+            tok,
+            prompt_text,
+            target.as_deref(),
+            grpo_cfg,
+            &mut rng,
+        );
+
+        let n_rollouts = rollouts.len();
+        if n_rollouts == 0 {
+            continue;
+        }
+
+        let avg_reward: f32 = rollouts.iter().map(|r| r.reward).sum::<f32>() / n_rollouts as f32;
+        let avg_adv: f32 = rollouts.iter().map(|r| r.advantage).sum::<f32>() / n_rollouts as f32;
+
+        opt.zero_grad();
+        let mut step_loss_val = 0.0f32;
+
+        for rollout in &rollouts {
+            // Для вычисления KL дивергенции получаем лог-вероятности опорной модели
+            let ref_log_probs = if let Some(ref_m) = ref_model {
+                if grpo_cfg.kl_coeff > 0.0 {
+                    let ref_logits = ref_m.forward(&rollout.token_ids, 1);
+                    let logits_d = ref_logits.data();
+                    let vocab = ref_logits.shape()[1];
+                    let mut r_probs = Vec::with_capacity(rollout.token_ids.len().saturating_sub(rollout.prompt_len));
+                    for (i, &tok_id) in rollout.token_ids[rollout.prompt_len..].iter().enumerate() {
+                        let l_idx = rollout.prompt_len - 1 + i;
+                        if l_idx < ref_logits.shape()[0] {
+                            let row = &logits_d[l_idx * vocab..(l_idx + 1) * vocab];
+                            r_probs.push(crate::grpo::token_log_prob(row, tok_id, grpo_cfg.temperature));
+                        }
+                    }
+                    Some(r_probs)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Прямой проход текущей модели
+            let logits = model.forward(&rollout.token_ids, 1);
+
+            let (loss, _surr) = crate::grpo::grpo_completion_loss(
+                &logits,
+                rollout,
+                grpo_cfg,
+                ref_log_probs.as_deref(),
+            );
+
+            step_loss_val += loss.item();
+            // Накапливаем градиент с нормализацией на размер группы
+            let scaled_loss = loss.mul_scalar(1.0 / n_rollouts as f32);
+            scaled_loss.backward();
+        }
+
+        step_loss_val /= n_rollouts as f32;
+        last_loss = step_loss_val;
+
+        if train_cfg.clip_grad > 0.0 {
+            clip_grad_norm(&model.parameters(), train_cfg.clip_grad);
+        }
+        opt.step();
+
+        if step % train_cfg.log_every == 0 || step == train_cfg.steps {
+            println!(
+                "step {:4}/{}: loss {:.4}, avg reward {:.2}, avg adv {:.2}",
+                step, train_cfg.steps, step_loss_val, avg_reward, avg_adv
+            );
+            writeln!(log, "{step},{step_loss_val},{avg_reward},{avg_adv}")?;
+            log.flush()?;
+            on_log(step, step_loss_val, avg_reward);
+        }
+
+        if step % train_cfg.eval_every == 0 || step == train_cfg.steps {
+            let last_path = train_cfg.out_dir.join("grpo_last.tlm");
+            model.save(&last_path)?;
+        }
+    }
+
+    println!("GRPO training finished in {}", fmt_duration(started.elapsed().as_secs_f32()));
+    Ok(last_loss)
+}

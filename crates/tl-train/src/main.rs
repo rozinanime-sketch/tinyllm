@@ -31,6 +31,9 @@ const USAGE: &str = "usage:
       same training options; defaults: --steps 2000 --batch 8 --lr 3e-4 --warmup 50 --eval-every 250
       --pad fixed|longest (fixed on GPU): pad every batch to the longest example of the data, or of the batch
   tl-train orpo --init <model.tlm> --tokenizer <tok.bpe> --data <prefs.jsonl> [--lambda F (0.1)] [--steps N (500)] [--lr F (1e-4)] [--out <out.tlm>]
+  tl-train grpo --init <model.tlm> --tokenizer <tok.bpe> [--data <prompts.jsonl>] [--prompt TEXT]
+      [--ref <ref.tlm>] [--steps N (100)] [--group-size N (4)] [--temperature F (0.8)]
+      [--lr F (1e-5)] [--kl-coeff F (0.04)] [--clip-eps F (0.2)] [--max-tokens N (128)] [--out <out.tlm>]
   tl-train eval-qa <model.tlm> <tokenizer.bpe> <eval.jsonl> [--n N (200)] [--show N (5)] [--gpu true]
   tl-train generate <model.tlm> <tokenizer.bpe> [--prompt TEXT] [--max-tokens N (200)]
       [--temperature F (0.8)] [--top-k N (40)] [--top-p F (0.95)] [--seed N] [--speculative] [--q4]
@@ -262,6 +265,79 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             model.save(&out_file)?;
             println!("saved ORPO aligned model to {}", out_file);
+        }
+        ["grpo"] => {
+            let tok = Tokenizer::load(a.opt("tokenizer").ok_or("--tokenizer is required")?)?;
+            let model = model_from_args(&mut a, &tok)?;
+            let ref_model = if let Some(ref_path) = a.opt("ref") {
+                Some(Model::load(&ref_path)?)
+            } else {
+                None
+            };
+            let data_file = a.opt("data");
+            let prompt_text = a.opt("prompt");
+            let steps = a.get("steps", 100usize)?;
+            let lr = a.get("lr", 1e-5f32)?;
+            let group_size = a.get("group-size", 4usize)?;
+            let temperature = a.get("temperature", 0.8f32)?;
+            let clip_eps = a.get("clip-eps", 0.2f32)?;
+            let kl_coeff = a.get("kl-coeff", 0.04f32)?;
+            let max_new_tokens = a.get("max-tokens", 128usize)?;
+            let log_every = a.get("log-every", 5usize)?;
+            let eval_every = a.get("eval-every", 25usize)?;
+            let out_file = a.opt("out").unwrap_or_else(|| "data/models/grpo.tlm".to_string());
+            a.finish()?;
+
+            let prompts = if let Some(path) = data_file {
+                tl_train::load_grpo_prompts(path)?
+            } else if let Some(p) = prompt_text {
+                vec![(p, None)]
+            } else {
+                vec![
+                    ("Explain why the sky is blue. <think>".to_string(), None),
+                    ("Solve 2 + 2: <think>".to_string(), Some("4".to_string())),
+                ]
+            };
+
+            let grpo_cfg = tl_train::GrpoConfig {
+                group_size,
+                clip_eps,
+                kl_coeff,
+                temperature,
+                max_new_tokens,
+            };
+
+            let out_dir = match std::path::Path::new(&out_file).parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => std::path::PathBuf::from("."),
+            };
+
+            let train_cfg = tl_train::GrpoTrainConfig {
+                steps,
+                lr,
+                weight_decay: 0.01,
+                clip_grad: 1.0,
+                log_every,
+                eval_every,
+                out_dir,
+                seed: 42,
+            };
+
+            tl_train::train_grpo(
+                &model,
+                ref_model.as_ref(),
+                &tok,
+                &prompts,
+                &grpo_cfg,
+                &train_cfg,
+                |_step, _loss, _reward| {},
+            )?;
+
+            if let Some(parent) = std::path::Path::new(&out_file).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            model.save(&out_file)?;
+            println!("saved GRPO model to {}", out_file);
         }
         ["eval-qa", model_path, tok_path, file] => {
             let n = a.get("n", 200usize)?;

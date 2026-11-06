@@ -49,6 +49,26 @@ impl Default for GrpoConfig {
     }
 }
 
+impl GrpoConfig {
+    /// Проверяет валидность параметров обучения GRPO.
+    /// Строго запрещает температуру <= 0 или NaN/Inf: стохастическое исследование политики
+    /// и дифференцируемый градиент PPO требуют конечной ненулевой температуры (T > 0).
+    pub fn validate(&self) {
+        assert!(
+            self.temperature.is_finite() && self.temperature > 0.0,
+            "GRPO requires finite temperature > 0.0 for stochastic policy exploration, got {}",
+            self.temperature
+        );
+        assert!(self.group_size > 0, "GRPO group_size must be > 0");
+        assert!(
+            self.clip_eps > 0.0 && self.clip_eps < 1.0,
+            "GRPO clip_eps must be in (0, 1), got {}",
+            self.clip_eps
+        );
+        assert!(self.kl_coeff >= 0.0, "GRPO kl_coeff must be non-negative, got {}", self.kl_coeff);
+    }
+}
+
 /// Вычисляет групповые относительные преимущества (Group Relative Advantages):
 /// A_i = (R_i - mean(R)) / (std(R) + eps).
 ///
@@ -139,8 +159,11 @@ pub struct GrpoRollout {
 /// Обеспечивает согласованность распределения вероятностей между этапом сбора ответов (`old_log_probs`)
 /// и этапом вычисления градиентов PPO (`log_pi_curr`), гарантируя `ratio = 1.0` на шаге 0.
 pub fn token_log_prob(logits: &[f32], token: usize, temperature: f32) -> f32 {
-    let temp = if temperature > 0.0 { temperature } else { 1.0 };
-    let inv_t = 1.0 / temp;
+    assert!(
+        temperature.is_finite() && temperature > 0.0,
+        "token_log_prob requires finite temperature > 0.0, got {temperature}"
+    );
+    let inv_t = 1.0 / temperature;
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let scaled_max = max_l * inv_t;
     let sum_exp: f32 = logits.iter().map(|&x| (x * inv_t - scaled_max).exp()).sum();
@@ -157,6 +180,7 @@ pub fn grpo_completion_loss(
     cfg: &GrpoConfig,
     ref_log_probs: Option<&[f32]>,
 ) -> (Tensor, f32) {
+    cfg.validate();
     let t_total = rollout.token_ids.len();
     let prompt_len = rollout.prompt_len;
     let completion_len = t_total.saturating_sub(prompt_len);
@@ -168,8 +192,7 @@ pub fn grpo_completion_loss(
     // Дифференцируемое температурное масштабирование логитов:
     // log_pi_theta(y) = (z_y / T) - LSE(z / T) = - CE(z / T, y).
     // Масштабирование через mul_scalar(1/T) гарантирует корректность градиента d(loss)/dz = (1/T) * (softmax(z/T) - 1_y).
-    let temp = if cfg.temperature > 0.0 { cfg.temperature } else { 1.0 };
-    let inv_t = 1.0 / temp;
+    let inv_t = 1.0 / cfg.temperature;
     let scaled_logits = model_logits.mul_scalar(inv_t);
 
     let vocab_size = model_logits.shape()[1];
@@ -190,7 +213,7 @@ pub fn grpo_completion_loss(
         let row = &logits_data[logit_idx * vocab_size..(logit_idx + 1) * vocab_size];
 
         // Лог-вероятность по согласованной с генерацией политике (с учётом температуры)
-        let log_pi_curr = token_log_prob(row, token_id, temp);
+        let log_pi_curr = token_log_prob(row, token_id, cfg.temperature);
 
         let log_pi_old = if step < rollout.old_log_probs.len() {
             rollout.old_log_probs[step]
@@ -271,6 +294,7 @@ pub fn generate_group_rollouts(
     cfg: &GrpoConfig,
     rng: &mut Rng,
 ) -> Vec<GrpoRollout> {
+    cfg.validate();
     let eot = tok.special_id("<|endoftext|>").unwrap_or(0) as usize;
     let mut prompt_tokens: Vec<usize> = tok.encode(prompt).into_iter().map(|t| t as usize).collect();
     if prompt_tokens.is_empty() {
@@ -349,4 +373,32 @@ pub fn generate_group_rollouts(
     }
 
     rollouts
+}
+
+/// Загружает примеры промптов для GRPO из текстового или JSONL файла.
+/// Поддерживает поля `prompt`/`question` и опциональные `target`/`answer`.
+pub fn load_grpo_prompts(path: impl AsRef<std::path::Path>) -> crate::Result<Vec<(String, Option<String>)>> {
+    let content = std::fs::read_to_string(path)?;
+    let mut prompts = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+            let prompt = val.get("prompt")
+                .or_else(|| val.get("question"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(line)
+                .to_string();
+            let target = val.get("target")
+                .or_else(|| val.get("answer"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            prompts.push((prompt, target));
+        } else {
+            prompts.push((line.to_string(), None));
+        }
+    }
+    Ok(prompts)
 }

@@ -400,3 +400,106 @@ fn test_grpo_gradient_matches_numerical_derivative_of_temperature_softmax() {
         );
     }
 }
+
+#[test]
+#[should_panic(expected = "GRPO requires finite temperature > 0.0")]
+fn test_grpo_config_rejects_zero_temperature() {
+    let cfg = GrpoConfig {
+        temperature: 0.0,
+        ..GrpoConfig::default()
+    };
+    cfg.validate();
+}
+
+#[test]
+#[should_panic(expected = "token_log_prob requires finite temperature > 0.0")]
+fn test_token_log_prob_rejects_negative_temperature() {
+    tl_train::token_log_prob(&[1.0, 2.0], 0, -0.5);
+}
+
+#[test]
+#[should_panic(expected = "token_log_prob requires finite temperature > 0.0")]
+fn test_token_log_prob_rejects_nan_temperature() {
+    tl_train::token_log_prob(&[1.0, 2.0], 0, f32::NAN);
+}
+
+#[test]
+fn test_grpo_trainer_end_to_end_and_prompts_loading() {
+    let tmp_dir = std::env::temp_dir().join("grpo_test_run");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let prompts_file = tmp_dir.join("prompts.jsonl");
+    std::fs::write(
+        &prompts_file,
+        "{\"prompt\": \"What is 1+1? <think>\", \"target\": \"2\"}\n\
+         {\"question\": \"What is the capital of France? <think>\", \"answer\": \"Paris\"}\n\
+         Raw text prompt without json\n",
+    )
+    .unwrap();
+
+    let prompts = tl_train::load_grpo_prompts(&prompts_file).expect("loads prompts");
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts[0].0, "What is 1+1? <think>");
+    assert_eq!(prompts[0].1.as_deref(), Some("2"));
+    assert_eq!(prompts[1].0, "What is the capital of France? <think>");
+    assert_eq!(prompts[1].1.as_deref(), Some("Paris"));
+    assert_eq!(prompts[2].0, "Raw text prompt without json");
+    assert_eq!(prompts[2].1, None);
+
+    let tok_corpus = "What is 1+1? 2 Paris capital <think> </think> <|endoftext|>";
+    let tok = tl_tokenizer::Tokenizer::train(
+        tok_corpus,
+        260,
+        &["<think>", "</think>", "<|endoftext|>"],
+        false,
+    );
+
+    let mut cfg = tl_model::Config::debug(tok.vocab_size());
+    cfg.d_model = 32;
+    cfg.n_layers = 1;
+    cfg.n_heads = 2;
+    cfg.d_ff = 64;
+    cfg.max_seq_len = 128;
+
+    let model = tl_model::Model::new(cfg, &mut tl_tensor::Rng::new(10));
+
+    let grpo_cfg = GrpoConfig {
+        group_size: 2,
+        clip_eps: 0.2,
+        kl_coeff: 0.01,
+        temperature: 0.8,
+        max_new_tokens: 4,
+    };
+
+    let train_cfg = tl_train::GrpoTrainConfig {
+        steps: 2,
+        lr: 1e-4,
+        weight_decay: 0.0,
+        clip_grad: 1.0,
+        log_every: 1,
+        eval_every: 2,
+        out_dir: tmp_dir.clone(),
+        seed: 42,
+    };
+
+    let mut logged_steps = Vec::new();
+    let res = tl_train::train_grpo(
+        &model,
+        None,
+        &tok,
+        &prompts,
+        &grpo_cfg,
+        &train_cfg,
+        |step, loss, reward| {
+            logged_steps.push((step, loss, reward));
+        },
+    );
+
+    assert!(res.is_ok(), "GRPO training failed: {:?}", res);
+    assert_eq!(logged_steps.len(), 2);
+    assert!(tmp_dir.join("grpo_log.csv").exists());
+    assert!(tmp_dir.join("grpo_last.tlm").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

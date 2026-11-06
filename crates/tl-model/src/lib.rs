@@ -618,6 +618,7 @@ pub struct Model {
     pub blocks: Vec<Block>,
     pub norm: RMSNorm,
     pub copy: Option<CopyHead>,
+    pub precomputed_model_id: Option<u64>,
     rope: Rope,
 }
 
@@ -645,6 +646,7 @@ impl Model {
             blocks,
             norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
             copy,
+            precomputed_model_id: None,
             rope,
             cfg,
         }
@@ -721,11 +723,26 @@ impl Model {
 
     /// Уникальный 64-битный идентификатор модели, объединяющий архитектуру и фактические веса.
     pub fn model_id(&self) -> u64 {
+        if let Some(id) = self.precomputed_model_id {
+            return id;
+        }
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.cfg.model_id().hash(&mut hasher);
         self.weights_fingerprint().hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// Предварительно вычисляет и кэширует идентификатор модели, исключая повторный обход весов.
+    pub fn with_precomputed_model_id(mut self) -> Self {
+        self.precomputed_model_id = Some(self.model_id());
+        self
+    }
+
+    /// Явно задаёт фиксированный идентификатор модели для префиксного кэша.
+    pub fn with_model_id(mut self, model_id: u64) -> Self {
+        self.precomputed_model_id = Some(model_id);
+        self
     }
 
     /// Переносит параметры на видеокарту: дальше прямой и обратный проходы и шаг
@@ -956,11 +973,36 @@ pub struct Session<'m> {
     cache: KvCache,
     tokens: Vec<usize>,
     last_logits: Option<Vec<f32>>,
+    model_id: u64,
 }
 
 impl<'m> Session<'m> {
     pub fn new(model: &'m Model) -> Session<'m> {
-        Session { model, cache: KvCache::new(&model.cfg), tokens: Vec::new(), last_logits: None }
+        let model_id = model.model_id();
+        Session {
+            model,
+            cache: KvCache::new(&model.cfg),
+            tokens: Vec::new(),
+            last_logits: None,
+            model_id,
+        }
+    }
+
+    /// Закэшированный идентификатор модели для префиксного кэша.
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.model_id
+    }
+
+    /// Обновляет закэшированный идентификатор модели.
+    pub fn refresh_model_id(&mut self) {
+        self.model_id = self.model.model_id();
+    }
+
+    /// Позволяет явно переопределить идентификатор модели в сессии.
+    pub fn with_model_id(mut self, model_id: u64) -> Self {
+        self.model_id = model_id;
+        self
     }
 
     pub fn tokens(&self) -> &[usize] {
@@ -993,6 +1035,55 @@ impl<'m> Session<'m> {
         };
         self.last_logits = Some(logits.clone());
         logits
+    }
+
+    /// Выполняет prefill с использованием префиксного кэша (Prefix Caching).
+    pub fn feed_with_prefix_cache(
+        &mut self,
+        prefix_cache: &mut crate::PrefixKvCache,
+        new_tokens: &[usize],
+    ) -> Vec<f32> {
+        let model_id = self.model_id;
+        if self.tokens.is_empty() {
+            if let Some((matched_len, cached_kv, cached_logits)) =
+                prefix_cache.match_longest_for_model(model_id, new_tokens)
+            {
+                if matched_len > 0 {
+                    self.cache = cached_kv;
+                    self.tokens.extend_from_slice(&new_tokens[..matched_len]);
+                    let suffix = &new_tokens[matched_len..];
+
+                    let res = if suffix.is_empty() {
+                        if let Some(logits) = cached_logits {
+                            self.last_logits = Some(logits.clone());
+                            logits
+                        } else {
+                            let last_tok = new_tokens[matched_len - 1];
+                            self.rollback(matched_len - 1);
+                            self.feed(&[last_tok])
+                        }
+                    } else {
+                        self.feed(suffix)
+                    };
+
+                    prefix_cache.insert_for_model(
+                        model_id,
+                        &self.tokens,
+                        &self.cache,
+                        self.last_logits.as_deref(),
+                    );
+                    return res;
+                }
+            }
+        }
+        let res = self.feed(new_tokens);
+        prefix_cache.insert_for_model(
+            model_id,
+            &self.tokens,
+            &self.cache,
+            self.last_logits.as_deref(),
+        );
+        res
     }
 
     /// Генерирует до `max_new` токенов со спекулятивным суффиксным поиском (Prompt Lookup).

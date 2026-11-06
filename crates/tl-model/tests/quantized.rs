@@ -650,3 +650,35 @@ fn prefix_cache_fingerprint_covers_k_quant_formats_scales_and_high_bytes() {
         assert_ne!(qm_ql.weights_fingerprint(), base_fp, "Q6_K deep ql bytes must affect fingerprint");
     }
 }
+
+#[test]
+fn test_model_id_caching_and_session_performance() {
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel = QuantizedModel::from_model(&model).with_precomputed_model_id();
+
+    let computed_id = qmodel.model_id();
+    assert_eq!(qmodel.precomputed_model_id, Some(computed_id));
+
+    // Сессия получает готовый model_id без необходимости повторного прохода по весам
+    let mut session = tl_model::QuantizedSession::new(&qmodel);
+    assert_eq!(session.model_id(), computed_id);
+
+    // Проверяем возможность ручного переопределения и обновления
+    session = session.with_model_id(0xDEADBEEF);
+    assert_eq!(session.model_id(), 0xDEADBEEF);
+
+    session.refresh_model_id();
+    assert_eq!(session.model_id(), computed_id);
+
+    // FP32 Session аналогично поддерживает precomputed_model_id и feed_with_prefix_cache
+    let fp32_model = model.with_precomputed_model_id();
+    let mut fp32_session = tl_model::Session::new(&fp32_model);
+    assert_eq!(fp32_session.model_id(), fp32_model.model_id());
+
+    let mut cache = tl_model::PrefixKvCache::new(1000);
+    let prompt = vec![1, 2, 3];
+    let l1 = fp32_session.feed_with_prefix_cache(&mut cache, &prompt);
+    assert_eq!(l1.len(), cfg.vocab_size);
+    assert_eq!(cache.len(), 1);
+}
