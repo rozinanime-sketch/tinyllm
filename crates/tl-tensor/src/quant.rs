@@ -160,6 +160,94 @@ unsafe fn vec_dot_q4_avx2(blocks: &[BlockQ4], x: &[f32]) -> f32 {
     _mm_cvtss_f32(v32)
 }
 
+/// Параллельное скалярное произведение двух рядов Q4_0 на общий вектор x (2-row register blocking).
+/// Загружает элементы вектора x в YMM-регистры процессора один раз для обоих рядов,
+/// сокращая трафик к L1/L2 кэшу памяти в 2 раза и повышая утилизацию FMA портов CPU.
+pub fn vec_dot_q4_2row(blocks0: &[BlockQ4], blocks1: &[BlockQ4], x: &[f32]) -> (f32, f32) {
+    debug_assert_eq!(blocks0.len(), blocks1.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q4_2row_avx2(blocks0, blocks1, x) };
+        }
+    }
+    (vec_dot_q4_scalar(blocks0, x), vec_dot_q4_scalar(blocks1, x))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q4_2row_avx2(blocks0: &[BlockQ4], blocks1: &[BlockQ4], x: &[f32]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mut total_acc0 = _mm256_setzero_ps();
+    let mut total_acc1 = _mm256_setzero_ps();
+    let mut x_ptr = x.as_ptr();
+    let mask_low = _mm_set1_epi8(0x0F);
+    let eight = _mm_set1_epi8(8);
+
+    for (b0, b1) in blocks0.iter().zip(blocks1) {
+        let d_vec0 = _mm256_set1_ps(b0.d);
+        let d_vec1 = _mm256_set1_ps(b1.d);
+
+        let x0_ps = _mm256_loadu_ps(x_ptr);
+        let x1_ps = _mm256_loadu_ps(x_ptr.add(8));
+        let x2_ps = _mm256_loadu_ps(x_ptr.add(16));
+        let x3_ps = _mm256_loadu_ps(x_ptr.add(24));
+
+        // --- Ряд 0 ---
+        let qs_raw0 = _mm_loadu_si128(b0.qs.as_ptr() as *const __m128i);
+        let low_u0 = _mm_and_si128(qs_raw0, mask_low);
+        let low_s0 = _mm_sub_epi8(low_u0, eight);
+        let high_u0 = _mm_and_si128(_mm_srli_epi16(qs_raw0, 4), mask_low);
+        let high_s0 = _mm_sub_epi8(high_u0, eight);
+
+        let q0_8_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(low_s0));
+        let mut block_acc0 = _mm256_mul_ps(q0_8_0, x0_ps);
+        let low_s_hi0 = _mm_srli_si128(low_s0, 8);
+        let q1_8_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(low_s_hi0));
+        block_acc0 = _mm256_fmadd_ps(q1_8_0, x1_ps, block_acc0);
+        let q2_8_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(high_s0));
+        block_acc0 = _mm256_fmadd_ps(q2_8_0, x2_ps, block_acc0);
+        let high_s_hi0 = _mm_srli_si128(high_s0, 8);
+        let q3_8_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(high_s_hi0));
+        block_acc0 = _mm256_fmadd_ps(q3_8_0, x3_ps, block_acc0);
+        total_acc0 = _mm256_fmadd_ps(block_acc0, d_vec0, total_acc0);
+
+        // --- Ряд 1 ---
+        let qs_raw1 = _mm_loadu_si128(b1.qs.as_ptr() as *const __m128i);
+        let low_u1 = _mm_and_si128(qs_raw1, mask_low);
+        let low_s1 = _mm_sub_epi8(low_u1, eight);
+        let high_u1 = _mm_and_si128(_mm_srli_epi16(qs_raw1, 4), mask_low);
+        let high_s1 = _mm_sub_epi8(high_u1, eight);
+
+        let q0_8_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(low_s1));
+        let mut block_acc1 = _mm256_mul_ps(q0_8_1, x0_ps);
+        let low_s_hi1 = _mm_srli_si128(low_s1, 8);
+        let q1_8_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(low_s_hi1));
+        block_acc1 = _mm256_fmadd_ps(q1_8_1, x1_ps, block_acc1);
+        let q2_8_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(high_s1));
+        block_acc1 = _mm256_fmadd_ps(q2_8_1, x2_ps, block_acc1);
+        let high_s_hi1 = _mm_srli_si128(high_s1, 8);
+        let q3_8_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(high_s_hi1));
+        block_acc1 = _mm256_fmadd_ps(q3_8_1, x3_ps, block_acc1);
+        total_acc1 = _mm256_fmadd_ps(block_acc1, d_vec1, total_acc1);
+
+        x_ptr = x_ptr.add(Q4_BLOCK_SIZE);
+    }
+
+    #[inline(always)]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let vlow = _mm256_castps256_ps128(v);
+        let vhigh = _mm256_extractf128_ps(v, 1);
+        let v128 = _mm_add_ps(vlow, vhigh);
+        let v64 = _mm_add_ps(v128, _mm_movehl_ps(v128, v128));
+        let v32 = _mm_add_ss(v64, _mm_shuffle_ps(v64, v64, 0x55));
+        _mm_cvtss_f32(v32)
+    }
+
+    (hsum256(total_acc0), hsum256(total_acc1))
+}
+
 /// Высокоскоростное целочисленное скалярное произведение W4A8 (веса Q4_0 на активации Q8_0).
 /// Использует AVX2 инструкцию `_mm256_maddubs_epi16`, ускоряя вычисления на CPU.
 #[inline]
@@ -304,18 +392,40 @@ impl QuantizedMatrixQ4 {
             .min((work / 65536).max(1));
 
         if threads <= 1 {
-            for (c, out_val) in out.iter_mut().enumerate() {
-                let col_blocks = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                *out_val = vec_dot_q4(col_blocks, x);
+            let mut c = 0;
+            while c + 1 < self.out_features {
+                let b0 = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                let b1 = &self.blocks[(c + 1) * blocks_per_col..(c + 2) * blocks_per_col];
+                let (v0, v1) = vec_dot_q4_2row(b0, b1, x);
+                out[c] = v0;
+                out[c + 1] = v1;
+                c += 2;
+            }
+            if c < self.out_features {
+                let b0 = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                out[c] = vec_dot_q4(b0, x);
             }
         } else {
             let blocks = &self.blocks;
             let out_ptr = out.as_mut_ptr() as usize;
             crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
                 let out_slice = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), end - start) };
-                for (out_val, c) in out_slice.iter_mut().zip(start..end) {
-                    let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                    *out_val = vec_dot_q4(col_blocks, x);
+                let mut i = 0;
+                let len = end - start;
+                while i + 1 < len {
+                    let c0 = start + i;
+                    let c1 = c0 + 1;
+                    let b0 = &blocks[c0 * blocks_per_col..(c0 + 1) * blocks_per_col];
+                    let b1 = &blocks[c1 * blocks_per_col..(c1 + 1) * blocks_per_col];
+                    let (v0, v1) = vec_dot_q4_2row(b0, b1, x);
+                    out_slice[i] = v0;
+                    out_slice[i + 1] = v1;
+                    i += 2;
+                }
+                if i < len {
+                    let c0 = start + i;
+                    let b0 = &blocks[c0 * blocks_per_col..(c0 + 1) * blocks_per_col];
+                    out_slice[i] = vec_dot_q4(b0, x);
                 }
             });
         }
@@ -463,6 +573,78 @@ unsafe fn vec_dot_q8_avx2(blocks: &[BlockQ8], x: &[f32]) -> f32 {
     _mm_cvtss_f32(v32)
 }
 
+/// Параллельное скалярное произведение двух рядов Q8_0 на общий вектор x (2-row register blocking).
+/// Загружает элементы вектора x в YMM-регистры один раз для обоих рядов,
+/// исключая повторные обращения к памяти и повышая утилизацию FMA портов CPU.
+pub fn vec_dot_q8_2row(blocks0: &[BlockQ8], blocks1: &[BlockQ8], x: &[f32]) -> (f32, f32) {
+    debug_assert_eq!(blocks0.len(), blocks1.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { vec_dot_q8_2row_avx2(blocks0, blocks1, x) };
+        }
+    }
+    (vec_dot_q8_scalar(blocks0, x), vec_dot_q8_scalar(blocks1, x))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q8_2row_avx2(blocks0: &[BlockQ8], blocks1: &[BlockQ8], x: &[f32]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mut total_acc0 = _mm256_setzero_ps();
+    let mut total_acc1 = _mm256_setzero_ps();
+    let mut x_ptr = x.as_ptr();
+
+    for (b0, b1) in blocks0.iter().zip(blocks1) {
+        let d_vec0 = _mm256_set1_ps(b0.d);
+        let d_vec1 = _mm256_set1_ps(b1.d);
+        let qs_ptr0 = b0.qs.as_ptr();
+        let qs_ptr1 = b1.qs.as_ptr();
+
+        let x0_ps = _mm256_loadu_ps(x_ptr);
+        let x1_ps = _mm256_loadu_ps(x_ptr.add(8));
+        let x2_ps = _mm256_loadu_ps(x_ptr.add(16));
+        let x3_ps = _mm256_loadu_ps(x_ptr.add(24));
+
+        // --- Ряд 0 ---
+        let q0_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr0 as *const i64).read_unaligned())));
+        let mut block_acc0 = _mm256_mul_ps(q0_0, x0_ps);
+        let q1_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr0.add(8) as *const i64).read_unaligned())));
+        block_acc0 = _mm256_fmadd_ps(q1_0, x1_ps, block_acc0);
+        let q2_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr0.add(16) as *const i64).read_unaligned())));
+        block_acc0 = _mm256_fmadd_ps(q2_0, x2_ps, block_acc0);
+        let q3_0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr0.add(24) as *const i64).read_unaligned())));
+        block_acc0 = _mm256_fmadd_ps(q3_0, x3_ps, block_acc0);
+        total_acc0 = _mm256_fmadd_ps(block_acc0, d_vec0, total_acc0);
+
+        // --- Ряд 1 ---
+        let q0_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr1 as *const i64).read_unaligned())));
+        let mut block_acc1 = _mm256_mul_ps(q0_1, x0_ps);
+        let q1_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr1.add(8) as *const i64).read_unaligned())));
+        block_acc1 = _mm256_fmadd_ps(q1_1, x1_ps, block_acc1);
+        let q2_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr1.add(16) as *const i64).read_unaligned())));
+        block_acc1 = _mm256_fmadd_ps(q2_1, x2_ps, block_acc1);
+        let q3_1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((qs_ptr1.add(24) as *const i64).read_unaligned())));
+        block_acc1 = _mm256_fmadd_ps(q3_1, x3_ps, block_acc1);
+        total_acc1 = _mm256_fmadd_ps(block_acc1, d_vec1, total_acc1);
+
+        x_ptr = x_ptr.add(Q8_BLOCK_SIZE);
+    }
+
+    #[inline(always)]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let vlow = _mm256_castps256_ps128(v);
+        let vhigh = _mm256_extractf128_ps(v, 1);
+        let v128 = _mm_add_ps(vlow, vhigh);
+        let v64 = _mm_add_ps(v128, _mm_movehl_ps(v128, v128));
+        let v32 = _mm_add_ss(v64, _mm_shuffle_ps(v64, v64, 0x55));
+        _mm_cvtss_f32(v32)
+    }
+
+    (hsum256(total_acc0), hsum256(total_acc1))
+}
+
 /// Квантованная матрица весов в формате Q8_0, оптимизированная для векторного умножения y = x * W.
 /// Веса сохраняются по колонкам исходной матрицы [in_features, out_features],
 /// благодаря чему умножение на входной вектор x [in_features] выполняется как параллельное
@@ -529,9 +711,18 @@ impl QuantizedMatrixQ8 {
             .min((work / 65536).max(1));
 
         if threads <= 1 {
-            for (c, out_val) in out.iter_mut().enumerate() {
-                let col_blocks = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                *out_val = vec_dot_q8(col_blocks, x);
+            let mut c = 0;
+            while c + 1 < self.out_features {
+                let b0 = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                let b1 = &self.blocks[(c + 1) * blocks_per_col..(c + 2) * blocks_per_col];
+                let (v0, v1) = vec_dot_q8_2row(b0, b1, x);
+                out[c] = v0;
+                out[c + 1] = v1;
+                c += 2;
+            }
+            if c < self.out_features {
+                let b0 = &self.blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
+                out[c] = vec_dot_q8(b0, x);
             }
         } else {
             let per = self.out_features.div_ceil(threads);
@@ -540,10 +731,22 @@ impl QuantizedMatrixQ8 {
                 for (t, chunk) in out.chunks_mut(per).enumerate() {
                     let start_c = t * per;
                     s.spawn(move || {
-                        for (i, out_val) in chunk.iter_mut().enumerate() {
-                            let c = start_c + i;
-                            let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                            *out_val = vec_dot_q8(col_blocks, x);
+                        let mut i = 0;
+                        let len = chunk.len();
+                        while i + 1 < len {
+                            let c0 = start_c + i;
+                            let c1 = c0 + 1;
+                            let b0 = &blocks[c0 * blocks_per_col..(c0 + 1) * blocks_per_col];
+                            let b1 = &blocks[c1 * blocks_per_col..(c1 + 1) * blocks_per_col];
+                            let (v0, v1) = vec_dot_q8_2row(b0, b1, x);
+                            chunk[i] = v0;
+                            chunk[i + 1] = v1;
+                            i += 2;
+                        }
+                        if i < len {
+                            let c0 = start_c + i;
+                            let b0 = &blocks[c0 * blocks_per_col..(c0 + 1) * blocks_per_col];
+                            chunk[i] = vec_dot_q8(b0, x);
                         }
                     });
                 }
@@ -1642,6 +1845,46 @@ mod tests {
             "scalar {scalar} vs fast {fast} differ by {}",
             (scalar - fast).abs()
         );
+    }
+
+    #[test]
+    fn vec_dot_q4_2row_matches_single_and_scalar() {
+        let n = 256;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin()).collect();
+        let w0: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.31).cos() * 2.5).collect();
+        let w1: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.43).sin() * 1.8).collect();
+
+        let mut b0 = vec![BlockQ4::default(); n / Q4_BLOCK_SIZE];
+        let mut b1 = vec![BlockQ4::default(); n / Q4_BLOCK_SIZE];
+        quantize_q4(&w0, &mut b0);
+        quantize_q4(&w1, &mut b1);
+
+        let (r0, r1) = vec_dot_q4_2row(&b0, &b1, &x);
+        let s0 = vec_dot_q4(&b0, &x);
+        let s1 = vec_dot_q4(&b1, &x);
+
+        assert!((r0 - s0).abs() < 1e-4, "r0 {r0} vs s0 {s0}");
+        assert!((r1 - s1).abs() < 1e-4, "r1 {r1} vs s1 {s1}");
+    }
+
+    #[test]
+    fn vec_dot_q8_2row_matches_single_and_scalar() {
+        let n = 256;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.19).sin()).collect();
+        let w0: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.27).cos() * 2.0).collect();
+        let w1: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).sin() * 1.5).collect();
+
+        let mut b0 = vec![BlockQ8::default(); n / Q8_BLOCK_SIZE];
+        let mut b1 = vec![BlockQ8::default(); n / Q8_BLOCK_SIZE];
+        quantize_q8(&w0, &mut b0);
+        quantize_q8(&w1, &mut b1);
+
+        let (r0, r1) = vec_dot_q8_2row(&b0, &b1, &x);
+        let s0 = vec_dot_q8(&b0, &x);
+        let s1 = vec_dot_q8(&b1, &x);
+
+        assert!((r0 - s0).abs() < 1e-4, "r0 {r0} vs s0 {s0}");
+        assert!((r1 - s1).abs() < 1e-4, "r1 {r1} vs s1 {s1}");
     }
 
     #[test]
