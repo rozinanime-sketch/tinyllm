@@ -66,11 +66,18 @@ fn continuous_batching_dynamic_requests_match_sequential_ground_truth() {
     );
 
     let initial_free = engine.free_blocks();
+    assert_eq!(engine.free_blocks(), 64);
+    assert_eq!(engine.waiting_count(), 2);
+    assert_eq!(engine.running_count(), 0);
+    assert!(engine.has_pending());
 
     // Запускаем первые 3 шага планировщика
     for _ in 0..3 {
         engine.step();
     }
+    assert_eq!(engine.waiting_count(), 0);
+    assert_eq!(engine.running_count(), 2);
+    assert!(engine.free_blocks() < initial_free);
 
     // Динамически вливаем 3-й запрос прямо посреди выполнения генерации!
     let id3 = engine.add_request(

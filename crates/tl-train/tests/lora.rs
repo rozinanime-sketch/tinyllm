@@ -25,13 +25,35 @@ fn test_cfg() -> Config {
 fn test_lora_initialization_zero_delta() {
     let mut rng = Rng::new(42);
     let model = Model::new(test_cfg(), &mut rng);
-    let lora = LoraAdapter::new(&model, LoraConfig::default(), &mut rng);
+    let lora = LoraAdapter::new(
+        &model,
+        LoraConfig {
+            r: 4,
+            alpha: 16.0,
+            target_modules: vec!["attn.wq".to_string()],
+        },
+        &mut rng,
+    );
 
-    // В начале обучения B инициализировано нулями, поэтому delta = 0
+    // Проверяем список параметров
+    let all_params = lora.parameters();
+    assert_eq!(all_params.len(), 2 * lora.layers.len(), "Each LoRA layer must have exactly 2 parameters (A and B)");
     for layer in lora.layers.values() {
+        assert_eq!(layer.parameters().len(), 2);
+        // Масштаб 16.0 / 4 = 4.0
+        assert_eq!(layer.scale(), 4.0);
+
+        // В начале обучения B инициализировано нулями, поэтому delta = 0
         let delta = layer.weight_delta();
         let max_val = delta.to_vec().into_iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert_eq!(max_val, 0.0, "initial weight delta must be strictly 0");
+
+        // forward_delta на входе x также дает нулевой тензор
+        let x = tl_tensor::Tensor::randn(&[1, layer.d_in], 1.0, &mut rng);
+        let out_delta = layer.forward_delta(&x);
+        assert_eq!(out_delta.shape(), &[1, layer.d_out]);
+        let max_out = out_delta.to_vec().into_iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(max_out, 0.0);
     }
 }
 

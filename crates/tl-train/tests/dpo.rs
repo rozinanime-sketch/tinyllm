@@ -31,21 +31,61 @@ fn test_dpo_loss_penalizes_rejected_and_rewards_chosen() {
         length_normalization: false,
     };
 
-    // Случай 1: Политика предпочитает chosen (logp_w > logp_l при равных ref)
+    // Случай 1: Политика предпочитает chosen с асимметричными значениями reference
     let pi_w1 = Tensor::from_vec(vec![-1.0], &[1]).into_param();
     let pi_l1 = Tensor::from_vec(vec![-5.0], &[1]).into_param();
-    let out1 = dpo_loss(&pi_w1, &pi_l1, -2.0, -2.0, &cfg);
+    let out1 = dpo_loss(&pi_w1, &pi_l1, -2.0, -4.0, &cfg);
 
     // Случай 2: Политика ошибочно предпочитает rejected (logp_w < logp_l)
     let pi_w2 = Tensor::from_vec(vec![-5.0], &[1]).into_param();
     let pi_l2 = Tensor::from_vec(vec![-1.0], &[1]).into_param();
-    let out2 = dpo_loss(&pi_w2, &pi_l2, -2.0, -2.0, &cfg);
+    let out2 = dpo_loss(&pi_w2, &pi_l2, -2.0, -4.0, &cfg);
 
     assert!(out1.loss.item() < out2.loss.item(), "correct preference must yield lower loss");
+    // Проверяем точное математическое значение потерь без сглаживания:
+    // diff = 2.0, margin = 0.2
+    let capped = 30.0f32 * (0.2f32 / 30.0).tanh();
+    let expected_loss = (-capped).exp().ln_1p();
+    assert!((out1.loss.item() - expected_loss).abs() < 1e-5);
+
+    // chosen_reward = 0.1 * (-1.0 - (-2.0)) = 0.1
+    assert!((out1.chosen_reward - 0.1).abs() < 1e-5);
+    // rejected_reward = 0.1 * (-5.0 - (-4.0)) = -0.1
+    assert!((out1.rejected_reward - (-0.1)).abs() < 1e-5);
+    // margin = 0.1 - (-0.1) = 0.2
+    assert!((out1.margin - 0.2).abs() < 1e-5);
     assert!(out1.margin > 0.0, "chosen reward must exceed rejected reward");
     assert!(out2.margin < 0.0, "wrong preference must yield negative margin");
     assert_eq!(out1.accuracy, 1.0);
     assert_eq!(out2.accuracy, 0.0);
+
+    // Случай нейтральной границы (margin == 0.0): точность 0.0
+    let pi_neutral = Tensor::from_vec(vec![-2.0], &[1]).into_param();
+    let out_neutral = dpo_loss(&pi_neutral, &pi_neutral, -2.0, -2.0, &cfg);
+    assert_eq!(out_neutral.margin, 0.0);
+    assert_eq!(out_neutral.accuracy, 0.0);
+}
+
+#[test]
+fn test_sequence_log_prob_and_masking() {
+    let mut rng = Rng::new(1234);
+    let model = Model::new(test_cfg(), &mut rng);
+    let ids = vec![1, 2, 3, 4];
+    let targets = vec![tl_tensor::IGNORE, 2, 3, 4]; // 3 активных токена
+
+    // Проверяем суммарный логарифм вероятностей (length_normalized = false)
+    let (t_sum, s_sum) = tl_train::sequence_log_prob(&model, &ids, &targets, false);
+    assert_eq!(t_sum.item(), s_sum);
+    assert!(s_sum < 0.0, "log probabilities must be negative");
+
+    // Проверяем нормализованный по длине (length_normalized = true)
+    let (t_norm, s_norm) = tl_train::sequence_log_prob(&model, &ids, &targets, true);
+    assert_eq!(t_norm.item(), s_norm);
+    assert!((s_sum - 3.0 * s_norm).abs() < 1e-4, "sum must equal 3 * average");
+
+    // Проверяем ref_sequence_log_prob
+    let s_ref = tl_train::ref_sequence_log_prob(&model, &ids, &targets, false);
+    assert_eq!(s_ref, s_sum);
 }
 
 #[test]
@@ -64,11 +104,17 @@ fn test_dpo_label_smoothing() {
     let pi_w = Tensor::from_vec(vec![-0.1], &[1]).into_param();
     let pi_l = Tensor::from_vec(vec![-10.0], &[1]).into_param();
 
-    let out_smooth = dpo_loss(&pi_w, &pi_l, -2.0, -2.0, &cfg_smooth);
-    let out_raw = dpo_loss(&pi_w, &pi_l, -2.0, -2.0, &cfg_raw);
+    let out_smooth = dpo_loss(&pi_w, &pi_l, -2.0, -4.0, &cfg_smooth);
+    let out_raw = dpo_loss(&pi_w, &pi_l, -2.0, -4.0, &cfg_raw);
 
     // Сглаживание меток предотвращает переуверенность и дает чуть больший регуляризационный штраф
     assert!(out_smooth.loss.item() > out_raw.loss.item());
+    let margin: f32 = 0.1 * ((-0.1f32 - (-2.0)) - (-10.0 - (-4.0))); // 0.1 * (1.9 - (-6.0)) = 0.79
+    let capped = 30.0f32 * (margin / 30.0).tanh();
+    let main_l = (-capped).exp().ln_1p();
+    let alt_l = capped.exp().ln_1p();
+    let expected_smooth = 0.9 * main_l + 0.1 * alt_l;
+    assert!((out_smooth.loss.item() - expected_smooth).abs() < 1e-5);
 }
 
 #[test]
