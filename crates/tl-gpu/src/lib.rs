@@ -805,9 +805,25 @@ impl Gpu {
             };
             // арифметика fp16 в шейдерах (VK_KHR_shader_float16_int8): у Turing — вдвое быстрее fp32
             // на парах чисел. Нет её — ядра fp16 просто не создаются
+            let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT {
+                sType: vk::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
+                pNext: null_mut(),
+                shaderBufferFloat32Atomics: 0,
+                shaderBufferFloat32AtomicAdd: 0,
+                shaderBufferFloat64Atomics: 0,
+                shaderBufferFloat64AtomicAdd: 0,
+                shaderSharedFloat32Atomics: 0,
+                shaderSharedFloat32AtomicAdd: 0,
+                shaderSharedFloat64Atomics: 0,
+                shaderSharedFloat64AtomicAdd: 0,
+                shaderImageFloat32Atomics: 0,
+                shaderImageFloat32AtomicAdd: 0,
+                sparseImageFloat32Atomics: 0,
+                sparseImageFloat32AtomicAdd: 0,
+            };
             let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features {
                 sType: vk::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
-                pNext: null_mut(),
+                pNext: &mut atomic_float as *mut _ as *mut c_void,
                 shaderFloat16: 0,
                 shaderInt8: 0,
             };
@@ -818,23 +834,57 @@ impl Gpu {
             };
             vk::vkGetPhysicalDeviceFeatures2(pd, &mut features);
             let fp16 = f16.shaderFloat16 != 0 && std::env::var("TL_FP16").map_or(true, |v| v != "0");
-            let enable = vk::PhysicalDeviceShaderFloat16Int8Features {
+            let has_atomic = atomic_float.shaderBufferFloat32AtomicAdd != 0;
+
+            let mut ext: Vec<*const i8> = Vec::new();
+            if fp16 {
+                ext.push(c"VK_KHR_shader_float16_int8".as_ptr());
+            }
+            if has_atomic {
+                ext.push(c"VK_EXT_shader_atomic_float".as_ptr());
+            }
+
+            let enable_f16 = vk::PhysicalDeviceShaderFloat16Int8Features {
                 sType: vk::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
                 pNext: null_mut(),
                 shaderFloat16: 1,
                 shaderInt8: 0,
             };
-            let ext = [c"VK_KHR_shader_float16_int8".as_ptr()];
+            let enable_atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT {
+                sType: vk::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
+                pNext: if fp16 { &enable_f16 as *const _ as *mut c_void } else { null_mut() },
+                shaderBufferFloat32Atomics: 0,
+                shaderBufferFloat32AtomicAdd: 1,
+                shaderBufferFloat64Atomics: 0,
+                shaderBufferFloat64AtomicAdd: 0,
+                shaderSharedFloat32Atomics: 0,
+                shaderSharedFloat32AtomicAdd: 0,
+                shaderSharedFloat64Atomics: 0,
+                shaderSharedFloat64AtomicAdd: 0,
+                shaderImageFloat32Atomics: 0,
+                shaderImageFloat32AtomicAdd: 0,
+                sparseImageFloat32Atomics: 0,
+                sparseImageFloat32AtomicAdd: 0,
+            };
+
+            let p_next = if has_atomic {
+                &enable_atomic as *const _ as *const c_void
+            } else if fp16 {
+                &enable_f16 as *const _ as *const c_void
+            } else {
+                null()
+            };
+
             let dinfo = vk::DeviceCreateInfo {
                 sType: vk::STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                pNext: if fp16 { &enable as *const _ as *const c_void } else { null() },
+                pNext: p_next,
                 flags: 0,
                 queueCreateInfoCount: 1,
                 pQueueCreateInfos: &qinfo,
                 enabledLayerCount: 0,
                 ppEnabledLayerNames: null(),
-                enabledExtensionCount: fp16 as u32,
-                ppEnabledExtensionNames: ext.as_ptr(),
+                enabledExtensionCount: ext.len() as u32,
+                ppEnabledExtensionNames: if ext.is_empty() { null() } else { ext.as_ptr() },
                 pEnabledFeatures: null(),
             };
             let mut device = null_mut();

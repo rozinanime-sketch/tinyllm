@@ -57,6 +57,7 @@ pub const STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 pub const STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
 pub const STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000;
+pub const STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT: u32 = 1000260000;
 
 pub const PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 pub const PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
@@ -228,6 +229,25 @@ pub struct PhysicalDeviceShaderFloat16Int8Features {
     pub pNext: *mut c_void,
     pub shaderFloat16: u32,
     pub shaderInt8: u32,
+}
+
+/// VkPhysicalDeviceShaderAtomicFloatFeaturesEXT (VK_EXT_shader_atomic_float): атомарные операции float32 в шейдерах.
+#[repr(C)]
+pub struct PhysicalDeviceShaderAtomicFloatFeaturesEXT {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub shaderBufferFloat32Atomics: u32,
+    pub shaderBufferFloat32AtomicAdd: u32,
+    pub shaderBufferFloat64Atomics: u32,
+    pub shaderBufferFloat64AtomicAdd: u32,
+    pub shaderSharedFloat32Atomics: u32,
+    pub shaderSharedFloat32AtomicAdd: u32,
+    pub shaderSharedFloat64Atomics: u32,
+    pub shaderSharedFloat64AtomicAdd: u32,
+    pub shaderImageFloat32Atomics: u32,
+    pub shaderImageFloat32AtomicAdd: u32,
+    pub sparseImageFloat32Atomics: u32,
+    pub sparseImageFloat32AtomicAdd: u32,
 }
 
 #[repr(C)]
