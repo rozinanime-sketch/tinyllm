@@ -10,6 +10,39 @@ pub enum Scope {
     Array,
 }
 
+/// Состояния разбора JSON-числа согласно RFC 8259:
+/// `number = [ minus ] int [ frac ] [ exp ]`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumState {
+    /// Прочитан начальный минус '-'
+    Minus,
+    /// Прочитан ноль '0' или '-0'. Следующий символ не может быть цифрой (01, 00 недопустимы).
+    IntZero,
+    /// Прочитана ведущая ненулевая цифра '1'..='9' и возможно последующие цифры.
+    IntDigits,
+    /// Прочитана точка '.' после целой части. Обязательна хотя бы одна цифра дроби.
+    Dot,
+    /// Прочитана хотя бы одна цифра после точки.
+    FracDigits,
+    /// Прочитан символ экспоненты 'e' или 'E'.
+    Exp,
+    /// Прочитан знак экспоненты '+' или '-'.
+    ExpSign,
+    /// Прочитана хотя бы одна цифра экспоненты.
+    ExpDigits,
+}
+
+impl NumState {
+    /// Проверяет, является ли текущее состояние числа завершённым и валидным.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        matches!(
+            self,
+            NumState::IntZero | NumState::IntDigits | NumState::FracDigits | NumState::ExpDigits
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsmState {
     Start,
@@ -18,6 +51,7 @@ pub enum FsmState {
     ExpectKey,
     InKey,
     InKeyEscape,
+    InKeyUnicode(u8),
     ExpectColon,
     ExpectValue,
     ExpectCommaOrEnd,
@@ -28,7 +62,8 @@ pub enum FsmState {
     // Примитивы
     InString,
     InStringEscape,
-    InNumber,
+    InStringUnicode(u8),
+    InNumber(NumState),
     // Ключевые слова
     True(u8),
     False(u8),
@@ -63,7 +98,14 @@ impl JsonGrammar {
     }
 
     pub fn is_done(&self) -> bool {
-        self.state == FsmState::Done && self.stack.is_empty()
+        if !self.stack.is_empty() {
+            return false;
+        }
+        match self.state {
+            FsmState::Done => true,
+            FsmState::InNumber(num_st) => num_st.is_complete(),
+            _ => false,
+        }
     }
 
     pub fn is_error(&self) -> bool {
@@ -129,8 +171,16 @@ impl JsonGrammar {
                     self.state = FsmState::InString;
                     true
                 }
-                b'-' | b'0'..=b'9' => {
-                    self.state = FsmState::InNumber;
+                b'-' => {
+                    self.state = FsmState::InNumber(NumState::Minus);
+                    true
+                }
+                b'0' => {
+                    self.state = FsmState::InNumber(NumState::IntZero);
+                    true
+                }
+                b'1'..=b'9' => {
+                    self.state = FsmState::InNumber(NumState::IntDigits);
                     true
                 }
                 b't' => {
@@ -182,13 +232,34 @@ impl JsonGrammar {
                     self.state = FsmState::ExpectColon;
                     true
                 }
-                b'\n' | b'\r' => false,
+                // RFC 8259 Section 7: управляющие символы (0x00..=0x1F) запрещены без экранирования
+                0x00..=0x1F => false,
                 _ => true,
             },
 
-            FsmState::InKeyEscape => {
-                self.state = FsmState::InKey;
-                matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u')
+            FsmState::InKeyEscape => match b {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    self.state = FsmState::InKey;
+                    true
+                }
+                b'u' => {
+                    self.state = FsmState::InKeyUnicode(0);
+                    true
+                }
+                _ => false,
+            },
+
+            FsmState::InKeyUnicode(count) => {
+                if b.is_ascii_hexdigit() {
+                    if count == 3 {
+                        self.state = FsmState::InKey;
+                    } else {
+                        self.state = FsmState::InKeyUnicode(count + 1);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
 
             FsmState::ExpectColon => match b {
@@ -216,8 +287,16 @@ impl JsonGrammar {
                     self.state = FsmState::InString;
                     true
                 }
-                b'-' | b'0'..=b'9' => {
-                    self.state = FsmState::InNumber;
+                b'-' => {
+                    self.state = FsmState::InNumber(NumState::Minus);
+                    true
+                }
+                b'0' => {
+                    self.state = FsmState::InNumber(NumState::IntZero);
+                    true
+                }
+                b'1'..=b'9' => {
+                    self.state = FsmState::InNumber(NumState::IntDigits);
                     true
                 }
                 b't' => {
@@ -274,8 +353,16 @@ impl JsonGrammar {
                     self.state = FsmState::InString;
                     true
                 }
-                b'-' | b'0'..=b'9' => {
-                    self.state = FsmState::InNumber;
+                b'-' => {
+                    self.state = FsmState::InNumber(NumState::Minus);
+                    true
+                }
+                b'0' => {
+                    self.state = FsmState::InNumber(NumState::IntZero);
+                    true
+                }
+                b'1'..=b'9' => {
+                    self.state = FsmState::InNumber(NumState::IntDigits);
                     true
                 }
                 b't' => {
@@ -309,8 +396,16 @@ impl JsonGrammar {
                     self.state = FsmState::InString;
                     true
                 }
-                b'-' | b'0'..=b'9' => {
-                    self.state = FsmState::InNumber;
+                b'-' => {
+                    self.state = FsmState::InNumber(NumState::Minus);
+                    true
+                }
+                b'0' => {
+                    self.state = FsmState::InNumber(NumState::IntZero);
+                    true
+                }
+                b'1'..=b'9' => {
+                    self.state = FsmState::InNumber(NumState::IntDigits);
                     true
                 }
                 b't' => {
@@ -353,54 +448,129 @@ impl JsonGrammar {
                     self.finish_primitive();
                     true
                 }
-                b'\n' | b'\r' => false,
+                // RFC 8259 Section 7: управляющие символы (0x00..=0x1F) запрещены без экранирования
+                0x00..=0x1F => false,
                 _ => true,
             },
 
-            FsmState::InStringEscape => {
-                self.state = FsmState::InString;
-                matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u')
-            }
-
-            FsmState::InNumber => match b {
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-' => true,
-                b' ' | b'\t' | b'\n' | b'\r' => {
-                    self.finish_primitive();
+            FsmState::InStringEscape => match b {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    self.state = FsmState::InString;
                     true
                 }
-                b',' => {
-                    if self.stack.is_empty() {
-                        false
-                    } else {
-                        match self.stack.last() {
-                            Some(Scope::Object) => {
-                                self.state = FsmState::ExpectKey;
-                                true
-                            }
-                            Some(Scope::Array) => {
-                                self.state = FsmState::ExpectArrayValue;
-                                true
-                            }
-                            None => false,
-                        }
-                    }
-                }
-                b'}' => {
-                    if self.stack.pop() != Some(Scope::Object) {
-                        return false;
-                    }
-                    self.finish_primitive();
-                    true
-                }
-                b']' => {
-                    if self.stack.pop() != Some(Scope::Array) {
-                        return false;
-                    }
-                    self.finish_primitive();
+                b'u' => {
+                    self.state = FsmState::InStringUnicode(0);
                     true
                 }
                 _ => false,
             },
+
+            FsmState::InStringUnicode(count) => {
+                if b.is_ascii_hexdigit() {
+                    if count == 3 {
+                        self.state = FsmState::InString;
+                    } else {
+                        self.state = FsmState::InStringUnicode(count + 1);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+
+            FsmState::InNumber(num_st) => {
+                // 1. Попытка продолжить число новыми символами
+                let next_st = match num_st {
+                    NumState::Minus => match b {
+                        b'0' => Some(NumState::IntZero),
+                        b'1'..=b'9' => Some(NumState::IntDigits),
+                        _ => None,
+                    },
+                    NumState::IntZero => match b {
+                        b'.' => Some(NumState::Dot),
+                        b'e' | b'E' => Some(NumState::Exp),
+                        _ => None,
+                    },
+                    NumState::IntDigits => match b {
+                        b'0'..=b'9' => Some(NumState::IntDigits),
+                        b'.' => Some(NumState::Dot),
+                        b'e' | b'E' => Some(NumState::Exp),
+                        _ => None,
+                    },
+                    NumState::Dot => match b {
+                        b'0'..=b'9' => Some(NumState::FracDigits),
+                        _ => None,
+                    },
+                    NumState::FracDigits => match b {
+                        b'0'..=b'9' => Some(NumState::FracDigits),
+                        b'e' | b'E' => Some(NumState::Exp),
+                        _ => None,
+                    },
+                    NumState::Exp => match b {
+                        b'+' | b'-' => Some(NumState::ExpSign),
+                        b'0'..=b'9' => Some(NumState::ExpDigits),
+                        _ => None,
+                    },
+                    NumState::ExpSign => match b {
+                        b'0'..=b'9' => Some(NumState::ExpDigits),
+                        _ => None,
+                    },
+                    NumState::ExpDigits => match b {
+                        b'0'..=b'9' => Some(NumState::ExpDigits),
+                        _ => None,
+                    },
+                };
+
+                if let Some(st) = next_st {
+                    self.state = FsmState::InNumber(st);
+                    return true;
+                }
+
+                // 2. Если байт не является частью числа, число может завершиться
+                // только если оно находится в корректном полном состоянии
+                if !num_st.is_complete() {
+                    return false;
+                }
+
+                match b {
+                    b' ' | b'\t' | b'\n' | b'\r' => {
+                        self.finish_primitive();
+                        true
+                    }
+                    b',' => {
+                        if self.stack.is_empty() {
+                            false
+                        } else {
+                            match self.stack.last() {
+                                Some(Scope::Object) => {
+                                    self.state = FsmState::ExpectKey;
+                                    true
+                                }
+                                Some(Scope::Array) => {
+                                    self.state = FsmState::ExpectArrayValue;
+                                    true
+                                }
+                                None => false,
+                            }
+                        }
+                    }
+                    b'}' => {
+                        if self.stack.pop() != Some(Scope::Object) {
+                            return false;
+                        }
+                        self.finish_primitive();
+                        true
+                    }
+                    b']' => {
+                        if self.stack.pop() != Some(Scope::Array) {
+                            return false;
+                        }
+                        self.finish_primitive();
+                        true
+                    }
+                    _ => false,
+                }
+            }
 
             FsmState::True(step) => {
                 let expected = b"rue";

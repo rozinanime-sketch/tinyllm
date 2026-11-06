@@ -30,7 +30,7 @@ pub use checkpoint::CheckpointError;
 pub use batch::{greedy_no_repeat, LOOP_MAX_PERIOD};
 pub use copy::CopyHead;
 pub use mla::{MlaAttention, MlaCache, MlaConfig};
-pub use grammar::{JsonGrammar, FsmState};
+pub use grammar::{JsonGrammar, FsmState, NumState};
 pub use lookup::PromptLookup;
 pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, PagedSession, DEFAULT_BLOCK_SIZE};
 pub use prefix::PrefixKvCache;
@@ -345,10 +345,11 @@ impl Attention {
         let (t, d) = (x.shape()[1], x.shape()[2]);
         let (h, dh) = (self.n_heads, d / self.n_heads);
         let h_kv = self.n_kv_heads;
-        let start = cache.len;
-        let q = rope.apply(&self.wq.forward(x).reshape(&[1, t, h, dh]).permute(&[0, 2, 1, 3]), start);
-        let k = rope.apply(&self.wk.forward(x).reshape(&[1, t, h_kv, dh]).permute(&[0, 2, 1, 3]), start);
+        let pos = cache.absolute_position;
+        let q = rope.apply(&self.wq.forward(x).reshape(&[1, t, h, dh]).permute(&[0, 2, 1, 3]), pos);
+        let k = rope.apply(&self.wk.forward(x).reshape(&[1, t, h_kv, dh]).permute(&[0, 2, 1, 3]), pos);
         let v = self.wv.forward(x).reshape(&[1, t, h_kv, dh]).permute(&[0, 2, 1, 3]);
+        let cache_start = cache.len;
         cache.append(&k.data(), &v.data(), t);
         let (keys_kv, values_kv) = cache.tensors();
         let total = cache.len;
@@ -360,9 +361,9 @@ impl Attention {
             (keys_kv.repeat_kv(groups), values_kv.repeat_kv(groups))
         };
 
-        // новый токен i стоит на позиции start + i и видит ключи 0..=start + i
+        // новый токен i стоит на позиции cache_start + i и видит ключи 0..=cache_start + i
         let mask: Vec<f32> = (0..t * total)
-            .map(|idx| if idx % total > start + idx / total { f32::NEG_INFINITY } else { 0.0 })
+            .map(|idx| if idx % total > cache_start + idx / total { f32::NEG_INFINITY } else { 0.0 })
             .collect();
         let mask = Tensor::from_vec(mask, &[t, total]);
         let scale = 1.0 / (dh as f32).sqrt();
@@ -386,7 +387,7 @@ impl Attention {
         assert_eq!(t, 1, "PagedAttention forward_paged supports single-token decode steps");
         let (h, dh) = (self.n_heads, d / self.n_heads);
         let h_kv = self.n_kv_heads;
-        let pos = layer_cache.len;
+        let pos = layer_cache.absolute_position;
 
         let mut q_vec = self.wq.forward(x).to_vec();
         let mut k_vec = self.wk.forward(x).to_vec();
@@ -426,6 +427,7 @@ pub struct LayerCache {
     pub(crate) k: Vec<Vec<f32>>,
     pub(crate) v: Vec<Vec<f32>>,
     pub(crate) len: usize,
+    pub absolute_position: usize,
 }
 
 impl LayerCache {
@@ -437,6 +439,7 @@ impl LayerCache {
             self.v[h].extend_from_slice(&v[h * block..(h + 1) * block]);
         }
         self.len += t;
+        self.absolute_position += t;
     }
 
     /// Весь кэш как тензоры [1, H, len, Dh].
@@ -453,6 +456,7 @@ impl LayerCache {
                 self.v[h].truncate(new_len * self.head_dim);
             }
             self.len = new_len;
+            self.absolute_position = new_len;
         }
     }
 
@@ -491,6 +495,7 @@ impl KvCache {
             k: vec![Vec::new(); n_kv],
             v: vec![Vec::new(); n_kv],
             len: 0,
+            absolute_position: 0,
         };
         KvCache { layers: (0..cfg.n_layers).map(|_| layer()).collect(), copy: CopyCache::default() }
     }
@@ -513,6 +518,10 @@ impl KvCache {
     /// Сколько токенов уже в кэше.
     pub fn len(&self) -> usize {
         self.layers.first().map_or(0, |l| l.len)
+    }
+
+    pub fn absolute_position(&self) -> usize {
+        self.layers.first().map_or(0, |l| l.absolute_position)
     }
 
     pub fn is_empty(&self) -> bool {

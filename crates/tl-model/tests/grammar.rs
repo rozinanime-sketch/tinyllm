@@ -106,3 +106,112 @@ fn mask_logits_enforces_syntactically_valid_generation() {
     let generated_str = String::from_utf8(generated_bytes).unwrap();
     assert_eq!(generated_str, "{\"name\": \"Amiya\"}");
 }
+
+#[test]
+fn rejects_invalid_json_numbers_rfc8259() {
+    let invalid_numbers = [
+        "01",
+        "00",
+        "-01",
+        "1.",
+        "1e+",
+        "1e-",
+        "1e",
+        "--1",
+        "-.",
+        ".5",
+        "+5",
+        "1.2.3",
+        "1e2e3",
+        "1.e2",
+        "-",
+    ];
+
+    for bad in invalid_numbers {
+        // Проверяем как standalone
+        let mut grammar = JsonGrammar::new();
+        let fully_valid = grammar.feed_bytes(bad.as_bytes()) && grammar.is_done();
+        assert!(!fully_valid, "grammar falsely accepted invalid standalone number: {bad}");
+
+        // Проверяем в контексте массива [bad]
+        let mut grammar_arr = JsonGrammar::new();
+        let arr_input = format!("[{bad}]");
+        let arr_valid = grammar_arr.feed_bytes(arr_input.as_bytes()) && grammar_arr.is_done();
+        assert!(!arr_valid, "grammar falsely accepted invalid number in array: [{bad}]");
+    }
+}
+
+#[test]
+fn validates_valid_json_numbers_rfc8259() {
+    let valid_numbers = [
+        "0",
+        "-0",
+        "123",
+        "-456",
+        "0.5",
+        "-0.01",
+        "1e5",
+        "1.2e+3",
+        "-3.4E-5",
+        "0e0",
+        "1000",
+    ];
+
+    for val in valid_numbers {
+        let mut grammar = JsonGrammar::new();
+        assert!(grammar.feed_bytes(val.as_bytes()), "failed to feed valid number: {val}");
+        assert!(grammar.is_done(), "valid number should be complete: {val}");
+
+        let mut grammar_arr = JsonGrammar::new();
+        let arr_input = format!("[{val}]");
+        assert!(grammar_arr.feed_bytes(arr_input.as_bytes()), "failed in array: [{val}]");
+        assert!(grammar_arr.is_done(), "array with number should be done: [{val}]");
+    }
+}
+
+#[test]
+fn rejects_unescaped_control_chars_and_invalid_unicode() {
+    let bad_strings = [
+        "\"hello\x00world\"",
+        "\"hello\x01world\"",
+        "\"hello\tworld\"",
+        "\"hello\nworld\"",
+        "\"hello\rworld\"",
+        "\"\\u\"",
+        "\"\\u1\"",
+        "\"\\u12\"",
+        "\"\\u123\"",
+        "\"\\u123g\"",
+        "\"\\uZZZZ\"",
+    ];
+
+    for bad in bad_strings {
+        let mut grammar = JsonGrammar::new();
+        let valid = grammar.feed_bytes(bad.as_bytes()) && grammar.is_done();
+        assert!(!valid, "grammar falsely accepted bad string / unicode: {bad}");
+    }
+}
+
+#[test]
+fn accepts_valid_escapes_and_unicode_sequences() {
+    let valid_cases = [
+        r#""\"""#,
+        r#""\\""#,
+        r#""\/""#,
+        r#""\b""#,
+        r#""\f""#,
+        r#""\n""#,
+        r#""\r""#,
+        r#""\t""#,
+        r#""\u0020""#,
+        r#""\u12ab""#,
+        r#""\uABCD""#,
+        r#"{"key\u0020name": "val\n\t\u1234"}"#,
+    ];
+
+    for val in valid_cases {
+        let mut grammar = JsonGrammar::new();
+        assert!(grammar.feed_bytes(val.as_bytes()), "failed on valid string/escape: {val}");
+        assert!(grammar.is_done(), "should be complete: {val}");
+    }
+}

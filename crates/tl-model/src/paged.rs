@@ -141,6 +141,9 @@ pub struct PagedLayerCache {
     /// Таблица страниц: логический номер блока -> физический индекс в BlockPool
     pub block_table: Vec<usize>,
     pub len: usize,
+    /// Абсолютная позиция последовательности (число когда-либо добавленных токенов).
+    /// Не уменьшается при вытеснении блоков (evict_streaming), сохраняя монотонность RoPE.
+    pub absolute_position: usize,
 }
 
 impl PagedLayerCache {
@@ -151,6 +154,7 @@ impl PagedLayerCache {
             block_size,
             block_table: Vec::new(),
             len: 0,
+            absolute_position: 0,
         }
     }
 
@@ -174,6 +178,7 @@ impl PagedLayerCache {
         }
 
         self.len += 1;
+        self.absolute_position += 1;
     }
 
     /// Освобождает все блоки последовательности обратно в пул.
@@ -181,6 +186,7 @@ impl PagedLayerCache {
         pool.free_blocks(&self.block_table);
         self.block_table.clear();
         self.len = 0;
+        self.absolute_position = 0;
     }
 
     /// Реализует политику StreamingLLM (Attention Sinks + Sliding Window).
@@ -229,6 +235,10 @@ impl PagedKvCache {
 
     pub fn len(&self) -> usize {
         self.layers.first().map_or(0, |l| l.len)
+    }
+
+    pub fn absolute_position(&self) -> usize {
+        self.layers.first().map_or(0, |l| l.absolute_position)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -366,6 +376,33 @@ impl<'m> PagedSession<'m> {
         logits
     }
 
+    /// Возвращает текущую монотонно возрастающую позицию в последовательности.
+    pub fn absolute_position(&self) -> usize {
+        self.cache.absolute_position()
+    }
+
+    /// Применяет политику сжатия памяти StreamingLLM: вытесняет промежуточные блоки из кэша
+    /// и синхронно удаляет соответствующие вытесненные токены из `self.tokens`,
+    /// сохраняя якоря внимания (sinks) и скользящее окно (window) для поддержания строго O(1) памяти.
+    pub fn evict_streaming(
+        &mut self,
+        pool: &mut BlockPool,
+        sink_blocks: usize,
+        window_blocks: usize,
+    ) {
+        let before_len = self.cache.len();
+        self.cache.evict_streaming(pool, sink_blocks, window_blocks);
+        let evicted = before_len.saturating_sub(self.cache.len());
+        if evicted > 0 {
+            let block_size = self.cache.layers.first().map_or(16, |l| l.block_size);
+            let sink_tokens = sink_blocks * block_size;
+            if sink_tokens < self.tokens.len() {
+                let evict_end = (sink_tokens + evicted).min(self.tokens.len());
+                self.tokens.drain(sink_tokens..evict_end);
+            }
+        }
+    }
+
     /// Генерирует токен с автоматическим сжатием StreamingLLM Attention Sinks при превышении `max_tokens`.
     pub fn step_streaming(
         &mut self,
@@ -376,7 +413,7 @@ impl<'m> PagedSession<'m> {
         window_blocks: usize,
     ) -> Vec<f32> {
         if self.cache.len() >= max_tokens {
-            self.cache.evict_streaming(pool, sink_blocks, window_blocks);
+            self.evict_streaming(pool, sink_blocks, window_blocks);
         }
         self.step(pool, next_tok)
     }

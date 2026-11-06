@@ -206,4 +206,66 @@ fn streaming_llm_attention_sinks_eviction() {
     assert_eq!(layer.block_table[2], recent_b4);
     assert_eq!(layer.len, 12); // 3 * 4 токена
     assert_eq!(pool.num_free(), 16 - 3); // 2 блока вернулись в пул!
+    // Абсолютная позиция RoPE не уменьшается при вытеснении кэша
+    assert_eq!(layer.absolute_position, 20);
+
+    // Следующий токен получает строго следующую абсолютную позицию
+    layer.append_token(&mut pool, &k, &v);
+    assert_eq!(layer.len, 13);
+    assert_eq!(layer.absolute_position, 21);
+}
+
+#[test]
+fn paged_session_streaming_bounds_tokens_and_preserves_absolute_position() {
+    let mut rng = tl_tensor::Rng::new(12345);
+    let cfg = Config {
+        vocab_size: 32,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 64,
+        max_seq_len: 128,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        qkv_bias: false,
+        copy_head: false,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg.clone(), &mut rng);
+    let block_size = 4;
+    let sink_blocks = 1;
+    let window_blocks = 2;
+    let max_tokens = 16;
+
+    let mut pool = BlockPool::new(32, block_size, cfg.actual_n_kv_heads(), cfg.head_dim());
+    let mut session = PagedSession::new(&model, block_size);
+
+    // Префилл: 4 токена
+    let prompt = vec![1, 2, 3, 4];
+    session.prefill(&mut pool, &prompt);
+    assert_eq!(session.tokens.len(), 4);
+    assert_eq!(session.absolute_position(), 4);
+
+    // Генерируем 60 токенов через step_streaming
+    for step_i in 0..60 {
+        let next_tok = (step_i % 30) + 1;
+        session.step_streaming(&mut pool, next_tok, max_tokens, sink_blocks, window_blocks);
+    }
+
+    // Всего обработано 4 + 60 = 64 токена
+    assert_eq!(session.absolute_position(), 64);
+    assert_eq!(session.cache.absolute_position(), 64);
+
+    // Память tokens ограничена O(1): сохраняются только sink_blocks + window_blocks + текущий блок
+    let max_expected_tokens = (sink_blocks + window_blocks + 1) * block_size;
+    assert!(
+        session.tokens.len() <= max_expected_tokens,
+        "tokens vector grew unbounded: len={}, expected at most {}",
+        session.tokens.len(),
+        max_expected_tokens
+    );
+    assert!(session.cache.len() <= max_expected_tokens);
 }
