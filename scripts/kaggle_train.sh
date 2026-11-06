@@ -32,10 +32,11 @@ if ! command -v glslc >/dev/null || ! [ -e /usr/include/vulkan/vulkan.h ]; then
     $SUDO apt-get -qq install -y libvulkan1 libvulkan-dev glslc >/dev/null 2>&1 || $SUDO apt-get -qq install -y shaderc >/dev/null
 fi
 if ! command -v cargo >/dev/null; then
-    [ -f "$HOME/.cargo/env" ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
-    . "$HOME/.cargo/env"
+    [ -f "$HOME/.cargo/env" ] || [ -f "/root/.cargo/env" ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null
+    [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+    [ -f "/root/.cargo/env" ] && . "/root/.cargo/env"
 fi
-export PATH="$PATH:/usr/local/cuda/bin"
+export PATH="$PATH:/root/.cargo/bin:$HOME/.cargo/bin:/usr/local/cuda/bin"
 # Vulkan в контейнере обычно нет — сразу CUDA, если не сказано иначе
 export TL_GPU_BACKEND=${TL_GPU_BACKEND:-cuda}
 log "build (backend $TL_GPU_BACKEND)"
