@@ -47,12 +47,16 @@ fn test_grpo_format_and_accuracy_rewards() {
     assert_eq!(extract_answer(no_tags), "Just raw text without tags");
     assert_eq!(accuracy_reward(no_tags, "without"), 0.8);
 
-    // Строгая проверка границ слов и чисел (исключение ложных подстрок)
+    // Строгая проверка границ слов и чисел (исключение ложных подстрок, в т.ч. кириллица)
     assert_eq!(accuracy_reward("scatter caterpillar", "cat"), 0.0);
     assert_eq!(accuracy_reward("the cat sat on the mat", "cat"), 0.8);
     assert_eq!(accuracy_reward("value is 400", "4"), 0.0);
     assert_eq!(accuracy_reward("value is 4.", "4"), 0.8);
     assert_eq!(accuracy_reward("Paris.", "paris"), 1.0);
+    assert_eq!(accuracy_reward("белая кошка", "шка"), 0.0);
+    assert_eq!(accuracy_reward("серая кошка бежит", "кошка"), 0.8);
+    assert_eq!(accuracy_reward("ответ: Лучезарный.", "лучезарный"), 0.8);
+    assert_eq!(accuracy_reward("Лучезарный.", "лучезарный"), 1.0);
 }
 
 #[test]

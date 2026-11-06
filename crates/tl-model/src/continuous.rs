@@ -122,9 +122,11 @@ impl<'m> ContinuousBatchEngine<'m> {
         Self::new(model, 1024, DEFAULT_BLOCK_SIZE, 16)
     }
 
-    /// Добавляет новый запрос в очередь и возвращает его уникальный числовой идентификатор.
-    pub fn add_request(&mut self, prompt: &[usize], params: SamplingParams) -> u64 {
-        assert!(!prompt.is_empty(), "prompt must not be empty");
+    /// Безопасно добавляет новый запрос в очередь или возвращает ошибку при некорректном промпте.
+    pub fn try_add_request(&mut self, prompt: &[usize], params: SamplingParams) -> Result<u64, String> {
+        if prompt.is_empty() {
+            return Err("prompt must not be empty".to_string());
+        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -139,7 +141,12 @@ impl<'m> ContinuousBatchEngine<'m> {
             last_logits: None,
         };
         self.waiting.push_back(seq);
-        id
+        Ok(id)
+    }
+
+    /// Добавляет новый запрос в очередь и возвращает его уникальный числовой идентификатор.
+    pub fn add_request(&mut self, prompt: &[usize], params: SamplingParams) -> u64 {
+        self.try_add_request(prompt, params).expect("add_request failed")
     }
 
     /// Возвращает число запросов в очереди ожидания.
@@ -210,8 +217,17 @@ impl<'m> ContinuousBatchEngine<'m> {
                             finish_reason: None,
                         });
                     } else {
-                        // Prefill полностью завершён, генерируем первый токен ответа
+                        // Prefill полностью завершён, проверяем лимит и генерируем первый токен ответа
                         seq.last_logits = Some(last_l.clone());
+                        if seq.params.max_new_tokens == 0 {
+                            seq.phase = SequencePhase::Finished(FinishReason::Length);
+                            outputs.push(StepOutput {
+                                id: seq.id,
+                                token: None,
+                                finish_reason: Some(FinishReason::Length),
+                            });
+                            continue;
+                        }
                         let next_tok = greedy_no_repeat(&last_l, &seq.output);
 
                         if seq.params.stop_tokens.contains(&next_tok) {

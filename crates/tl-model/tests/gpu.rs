@@ -166,3 +166,27 @@ fn hybrid_layer_split_inference_matches_cpu() {
     let hybrid_next = hybrid.forward_cached(&[next_tok], &mut hybrid_cache);
     close(&hybrid_next, &cpu_next, "hybrid step next token");
 }
+
+#[test]
+fn hybrid_layer_split_zero_layers_runs_on_cpu() {
+    let cfg_hybrid = Config {
+        vocab_size: 20,
+        d_model: 16,
+        n_layers: 2,
+        n_heads: 2,
+        n_kv_heads: 2,
+        d_ff: 32,
+        max_seq_len: 32,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        copy_head: false,
+        qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg_hybrid, &mut Rng::new(12));
+    assert_eq!(model.to_hybrid_gpu(0).unwrap(), "cpu");
+    let logits = model.forward(&[1, 2, 3], 1);
+    assert_eq!(logits.shape(), &[1, 3, 20]);
+}

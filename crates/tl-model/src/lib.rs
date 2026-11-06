@@ -871,13 +871,13 @@ impl Model {
     /// Остальные слои остаются на CPU, обеспечивая гибридный инференс (Hybrid CPU/GPU)
     /// для оборудования с ограниченным объемом VRAM (например, GTX 1650 4GB).
     pub fn to_hybrid_gpu(&self, n_gpu_layers: usize) -> Result<String, String> {
-        let name = tl_tensor::gpu::available()?;
         let n = n_gpu_layers.min(self.blocks.len());
-        if n > 0 {
-            self.tok_emb.weight.to_gpu();
-        } else {
-            self.tok_emb.weight.move_to_cpu();
+        if n == 0 {
+            self.to_cpu();
+            return Ok("cpu".to_string());
         }
+        let name = tl_tensor::gpu::available()?;
+        self.tok_emb.weight.to_gpu();
         for (i, block) in self.blocks.iter().enumerate() {
             if i < n {
                 block.to_gpu();

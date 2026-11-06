@@ -128,36 +128,28 @@ pub fn normalize_answer(s: &str) -> String {
 }
 
 /// Проверяет, содержится ли `target` в `text` как отдельное изолированное слово или число
-/// (с соблюдением границ слов/токенов, исключая ложные совпадения подстрок, напр. "cat" в "scatter" или "4" в "40").
+/// (с соблюдением границ слов/токенов в Unicode, исключая ложные совпадения подстрок, напр. "cat" в "scatter",
+/// "4" в "40" или "шка" в "кошка").
 pub fn contains_isolated_word(text: &str, target: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    let text_bytes = text.as_bytes();
-    let target_bytes = target.as_bytes();
-    let t_len = target_bytes.len();
-
-    if text_bytes.len() < t_len {
-        return false;
-    }
-
-    for i in 0..=text_bytes.len() - t_len {
-        if &text_bytes[i..i + t_len] == target_bytes {
-            let left_ok = if i == 0 {
-                true
-            } else {
-                let prev = text_bytes[i - 1];
-                !prev.is_ascii_alphanumeric() && prev != b'_'
-            };
-            let right_ok = if i + t_len == text_bytes.len() {
-                true
-            } else {
-                let next = text_bytes[i + t_len];
-                !next.is_ascii_alphanumeric() && next != b'_'
-            };
-            if left_ok && right_ok {
-                return true;
-            }
+    for (i, _) in text.match_indices(target) {
+        let left_ok = if i == 0 {
+            true
+        } else {
+            let prev_char = text[..i].chars().next_back().unwrap();
+            !prev_char.is_alphanumeric() && prev_char != '_'
+        };
+        let after_idx = i + target.len();
+        let right_ok = if after_idx == text.len() {
+            true
+        } else {
+            let next_char = text[after_idx..].chars().next().unwrap();
+            !next_char.is_alphanumeric() && next_char != '_'
+        };
+        if left_ok && right_ok {
+            return true;
         }
     }
     false

@@ -63,6 +63,7 @@ impl LoraLayer {
     /// Создает новый LoRA слой. $A$ инициализируется со стандартным отклонением $1/\sqrt{r}$,
     /// $B$ инициализируется нулями.
     pub fn new(name: String, d_in: usize, d_out: usize, r: usize, alpha: f32, rng: &mut Rng) -> Self {
+        let r = r.max(1);
         let std = 1.0 / (r as f32).sqrt();
         let a = Tensor::randn(&[r, d_in], std, rng).into_param();
         let b = Tensor::zeros(&[d_out, r]).into_param();

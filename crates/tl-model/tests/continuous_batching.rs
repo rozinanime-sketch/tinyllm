@@ -162,3 +162,44 @@ fn continuous_batching_stops_on_stop_token_and_frees_memory() {
     // Память возвращена
     assert_eq!(engine.free_blocks(), initial_free);
 }
+
+#[test]
+fn continuous_batching_zero_max_tokens_and_empty_prompt_safety() {
+    let mut rng = Rng::new(555);
+    let cfg = Config {
+        vocab_size: 20,
+        d_model: 16,
+        n_layers: 2,
+        n_heads: 2,
+        n_kv_heads: 2,
+        d_ff: 32,
+        max_seq_len: 64,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        final_logit_soft_cap: None,
+        attn_logit_soft_cap: None,
+        copy_head: false,
+        qkv_bias: false,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg, &mut rng);
+    let mut engine = ContinuousBatchEngine::new(&model, 32, 4, 2);
+
+    // 1. Проверяем безопасный отказ при пустом промпте
+    assert!(engine.try_add_request(&[], SamplingParams::default()).is_err());
+
+    // 2. Проверяем корректное завершение при max_new_tokens == 0
+    let id = engine.add_request(
+        &[1, 2, 3],
+        SamplingParams {
+            max_new_tokens: 0,
+            stop_tokens: vec![],
+            temperature: 0.0,
+        },
+    );
+    let outs = engine.run_all();
+    let finish_step = outs.iter().find(|o| o.id == id && o.finish_reason.is_some()).unwrap();
+    assert_eq!(finish_step.finish_reason, Some(tl_model::FinishReason::Length));
+    assert_eq!(finish_step.token, None);
+    assert_eq!(engine.get_finished_output(id), Some([].as_slice()));
+}

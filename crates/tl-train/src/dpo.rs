@@ -99,6 +99,7 @@ pub fn dpo_loss(
     ref_logp_l: f32,
     config: &DpoConfig,
 ) -> DpoOutput {
+    assert!(config.beta > 0.0 && config.beta.is_finite(), "DPO beta must be positive and finite");
     let beta = config.beta;
 
     // log_ratio = log(pi / ref) = log pi - log ref
@@ -146,6 +147,10 @@ pub fn dpo_forward(
     item: &TokenizedPreference,
     config: &DpoConfig,
 ) -> DpoOutput {
+    assert!(
+        !item.chosen_ids.is_empty() && !item.rejected_ids.is_empty(),
+        "chosen and rejected sequences must not be empty"
+    );
     let (pi_logp_w, _) = sequence_log_prob(
         policy_model,
         &item.chosen_ids,
