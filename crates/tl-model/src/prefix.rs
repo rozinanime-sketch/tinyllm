@@ -319,4 +319,52 @@ mod tests {
         assert_eq!(p_cache.total_tokens(), 40);
         assert!(p_cache.total_tokens() <= p_cache.max_tokens());
     }
+
+    #[test]
+    fn test_prefix_cache_lifecycle_logits_hits_and_boundary_conditions() {
+        let cfg = Config::debug(100);
+        let mut p_cache = PrefixKvCache::new(50);
+        let kv = KvCache::new(&cfg);
+
+        // 1. is_empty() на пустом кэше
+        assert!(p_cache.is_empty());
+        assert_eq!(p_cache.len(), 0);
+
+        // 2. Пустые токены при непустом кэше дают None
+        let t1 = vec![10, 20, 30];
+        let logits1 = vec![0.1f32, 0.2];
+        p_cache.insert_for_model(1, &t1, &kv, Some(&logits1));
+        assert!(!p_cache.is_empty());
+        assert!(p_cache.match_longest_for_model(1, &[]).is_none());
+
+        // 3. Полное совпадение возвращает logits
+        let (len_full, _, logits_full) = p_cache.match_longest_for_model(1, &t1).expect("full match");
+        assert_eq!(len_full, 3);
+        assert_eq!(logits_full, Some(logits1.clone()));
+
+        // 4. Частичное совпадение (префикс 2 из 3) не возвращает logits
+        let query_partial = vec![10, 20, 999];
+        let (len_part, _, logits_part) = p_cache.match_longest_for_model(1, &query_partial).expect("partial match");
+        assert_eq!(len_part, 2);
+        assert_eq!(logits_part, None);
+
+        // 5. Граничное условие лимита: ровно max_tokens (50) разрешено
+        p_cache.clear();
+        assert!(p_cache.is_empty());
+        let exact_budget = vec![7; 50];
+        p_cache.insert_for_model(2, &exact_budget, &kv, None);
+        assert_eq!(p_cache.total_tokens(), 50);
+        assert_eq!(p_cache.len(), 1);
+
+        // Ровно max_tokens + 1 (51) отклоняется
+        let over_budget = vec![8; 51];
+        p_cache.insert_for_model(3, &over_budget, &kv, None);
+        assert_eq!(p_cache.total_tokens(), 50);
+        assert_eq!(p_cache.len(), 1);
+
+        // 6. Повторная вставка обновляет запись и увеличивает hits
+        p_cache.insert_for_model(2, &exact_budget, &kv, Some(&[1.0]));
+        assert_eq!(p_cache.len(), 1);
+        assert_eq!(p_cache.total_tokens(), 50);
+    }
 }

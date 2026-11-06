@@ -1082,7 +1082,12 @@ mod tests {
         let elapsed = t0.elapsed();
         let per_op = elapsed / 10_000;
         println!("10 000 multi-hop traversals took {:?} ({:?}/op)", elapsed, per_op);
-        // Каждый обход занимает менее 2 микросекунд
-        assert!(per_op < std::time::Duration::from_micros(2));
+        // В debug-сборке при конкурентных тестах допускаем запас до 20 мкс, в release — до 2 мкс
+        let max_expected = if cfg!(debug_assertions) {
+            std::time::Duration::from_micros(20)
+        } else {
+            std::time::Duration::from_micros(2)
+        };
+        assert!(per_op < max_expected, "per_op {:?} exceeded {:?}", per_op, max_expected);
     }
 }

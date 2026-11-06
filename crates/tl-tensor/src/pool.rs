@@ -186,8 +186,8 @@ mod tests {
         let ptr = data.as_mut_ptr() as usize;
 
         pool.par_for(n, |start, end| {
-            let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
-            for (offset, item) in slice[start..end].iter_mut().enumerate() {
+            let slice = unsafe { std::slice::from_raw_parts_mut((ptr as *mut f32).add(start), end - start) };
+            for (offset, item) in slice.iter_mut().enumerate() {
                 *item = ((start + offset) * 2) as f32;
             }
         });
@@ -210,8 +210,8 @@ mod tests {
                 let ptr = data.as_mut_ptr() as usize;
 
                 p.par_for(n, |start, end| {
-                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
-                    for (offset, item) in slice[start..end].iter_mut().enumerate() {
+                    let slice = unsafe { std::slice::from_raw_parts_mut((ptr as *mut f32).add(start), end - start) };
+                    for (offset, item) in slice.iter_mut().enumerate() {
                         *item = ((start + offset) * 10 + thread_idx) as f32;
                     }
                 });
@@ -245,8 +245,8 @@ mod tests {
         let mut data = vec![0.0f32; 100];
         let ptr = data.as_mut_ptr() as usize;
         pool.par_for(100, |start, end| {
-            let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, 100) };
-            for item in &mut slice[start..end] {
+            let slice = unsafe { std::slice::from_raw_parts_mut((ptr as *mut f32).add(start), end - start) };
+            for item in slice.iter_mut() {
                 *item = 42.0;
             }
         });
@@ -268,14 +268,12 @@ mod tests {
         assert!(res.is_err(), "Master panic must be caught");
 
         // Последующий нормальный вызов должен работать без проблем
-        let mut sum = 0usize;
-        let sum_ptr = &mut sum as *mut usize as usize;
-        let sum_lock = Mutex::new(());
+        let sum = Mutex::new(0usize);
         pool.par_for(10, |_start, _end| {
-            let _g = sum_lock.lock().unwrap();
-            unsafe { *(sum_ptr as *mut usize) += 1; }
+            let mut g = sum.lock().unwrap();
+            *g += 1;
         });
-        assert!(sum > 0);
+        assert!(*sum.lock().unwrap() > 0);
     }
 }
 

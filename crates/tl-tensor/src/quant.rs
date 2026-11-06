@@ -311,12 +311,11 @@ impl QuantizedMatrixQ4 {
         } else {
             let blocks = &self.blocks;
             let out_ptr = out.as_mut_ptr() as usize;
-            let out_len = self.out_features;
             crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
-                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
-                for c in start..end {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), end - start) };
+                for (out_val, c) in out_slice.iter_mut().zip(start..end) {
                     let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                    out_slice[c] = vec_dot_q4(col_blocks, x);
+                    *out_val = vec_dot_q4(col_blocks, x);
                 }
             });
         }
@@ -912,12 +911,11 @@ impl QuantizedMatrixQ4_K {
         } else {
             let blocks = &self.blocks;
             let out_ptr = out.as_mut_ptr() as usize;
-            let out_len = self.out_features;
             crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
-                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
-                for c in start..end {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), end - start) };
+                for (out_val, c) in out_slice.iter_mut().zip(start..end) {
                     let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                    out_slice[c] = vec_dot_q4_k(col_blocks, x);
+                    *out_val = vec_dot_q4_k(col_blocks, x);
                 }
             });
         }
@@ -1235,12 +1233,11 @@ impl QuantizedMatrixQ3_K {
         } else {
             let blocks = &self.blocks;
             let out_ptr = out.as_mut_ptr() as usize;
-            let out_len = self.out_features;
             crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
-                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
-                for c in start..end {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), end - start) };
+                for (out_val, c) in out_slice.iter_mut().zip(start..end) {
                     let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                    out_slice[c] = vec_dot_q3_k(col_blocks, x);
+                    *out_val = vec_dot_q3_k(col_blocks, x);
                 }
             });
         }
@@ -1522,12 +1519,11 @@ impl QuantizedMatrixQ6_K {
         } else {
             let blocks = &self.blocks;
             let out_ptr = out.as_mut_ptr() as usize;
-            let out_len = self.out_features;
             crate::pool::ThreadPool::global().par_for(self.out_features, |start, end| {
-                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, out_len) };
-                for c in start..end {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), end - start) };
+                for (out_val, c) in out_slice.iter_mut().zip(start..end) {
                     let col_blocks = &blocks[c * blocks_per_col..(c + 1) * blocks_per_col];
-                    out_slice[c] = vec_dot_q6_k(col_blocks, x);
+                    *out_val = vec_dot_q6_k(col_blocks, x);
                 }
             });
         }
