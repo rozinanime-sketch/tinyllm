@@ -79,11 +79,11 @@ pub const SCENE_WORDS: &[&str] =
 pub fn asks_who_is(query: &str) -> bool {
     let w: Vec<String> = words(query).collect();
     let has = |x: &str| w.iter().any(|v| v == x);
-    if has("says") || has("said") || has("говорит") {
+    if has("says") || has("said") || has("говорит") || has("сказал") {
         return false;
     }
     has("такой") || has("такая") || has("расскажи") || has("profile") || (has("who") && (has("is") || has("was")))
-        || (has("tell") && has("about"))
+        || (has("tell") && has("about")) || has("персонаж") || has("персонаже") || has("известно") || has("кто")
 }
 
 /// Слова вопроса, которые в источнике пишутся иначе: «How tall» ищет строку [Height].
@@ -139,25 +139,38 @@ pub fn compress(query: &str, chunk: &str, max_words: usize) -> String {
     let summary_first = !is_dossier(&heading)
         && lines.first().is_some_and(|l| !is_dialogue(l) && l.split_whitespace().count() >= 8)
         && words(query).any(|w| SCENE_WORDS.contains(&w.as_str()));
-    // у модуля и врага первая строка — описание: ответ на вопрос о них только в ней
-    let summary_first = summary_first || ((heading.starts_with("Module: ") || heading.starts_with("Enemy: ")) && !lines.is_empty());
+    // у модуля, врага и лора первая строка — описание: ответ на вопрос о них только в ней
+    let summary_first = summary_first
+        || ((heading.starts_with("Module: ")
+            || heading.starts_with("Enemy: ")
+            || heading.starts_with("Terra: ")
+            || heading.starts_with("Lore: ")
+            || heading.starts_with("Location: ")
+            || heading.starts_with("Faction: "))
+            && !lines.is_empty());
     if summary_first {
         keep[0] = true;
         budget = budget.saturating_sub(lines[0].split_whitespace().count());
     }
+    // для лора и локаций строка после [Overview]
+    if let Some(pos) = lines.iter().position(|l| l.trim() == "[Overview]" || l.trim() == "[Обзор]") {
+        if pos + 1 < lines.len() {
+            keep[pos + 1] = true;
+            budget = budget.saturating_sub(lines[pos + 1].split_whitespace().count());
+        }
+    }
     // вопрос «кто такой»: описание из [Profile] досье (строка после заголовка раздела) остаётся
     // всегда — слов вопроса в нём тоже нет; у карточки персонажа — ещё и начало [Background].
-    // Если первая строка раздела — цитата в кавычках ("..."), берём следующую строку с биографией.
+    // Если первая строка раздела — цитата в кавычках ("..."), сохраняем обе строки.
     if is_dossier(&heading) && asks_who_is(query) {
-        for section in ["[Profile]", "[Background]"] {
+        for section in ["[Profile]", "[Background]", "[Профиль]", "[Биография]"] {
             if let Some(p) = lines.iter().position(|l| l.trim() == section).map(|p| p + 1).filter(|&p| p < lines.len()) {
-                let target = if lines[p].trim().starts_with('"') && p + 1 < lines.len() {
-                    p + 1
-                } else {
-                    p
-                };
-                keep[target] = true;
-                budget = budget.saturating_sub(lines[target].split_whitespace().count());
+                keep[p] = true;
+                budget = budget.saturating_sub(lines[p].split_whitespace().count());
+                if lines[p].trim().starts_with('"') && p + 1 < lines.len() {
+                    keep[p + 1] = true;
+                    budget = budget.saturating_sub(lines[p + 1].split_whitespace().count());
+                }
             }
         }
     }
@@ -205,12 +218,20 @@ pub struct Operator {
 
 /// Досье: оператора (из игры) или карточка персонажа (биография с вики).
 pub fn is_dossier(title: &str) -> bool {
-    title.starts_with("Operator file") || title.starts_with("Character: ")
+    title.starts_with("Operator file")
+        || title.starts_with("Character: ")
+        || title.starts_with("Оператор")
+        || title.starts_with("Персонаж")
 }
 
 pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
-    let character = doc.title.starts_with("Character: ");
-    let name = doc.title.strip_prefix("Operator file: ").or_else(|| doc.title.strip_prefix("Character: "))?.to_string();
+    let name = doc
+        .title
+        .strip_prefix("Operator file: ")
+        .or_else(|| doc.title.strip_prefix("Character: "))
+        .or_else(|| doc.title.strip_prefix("Оператор: "))
+        .or_else(|| doc.title.strip_prefix("Персонаж: "))?
+        .to_string();
     let lines: Vec<&str> = doc.body.lines().map(str::trim).collect();
     let class = lines
         .first()
@@ -220,43 +241,69 @@ pub fn parse_operator(doc: &Doc, chunk_cfg: &ChunkConfig) -> Option<Operator> {
         .filter(|c| !c.is_empty())
         .map(String::from);
 
-    let start = lines.iter().position(|l| *l == "[Basic Info]")?;
+    let start = lines
+        .iter()
+        .position(|l| *l == "[Basic Info]" || *l == "[Основная информация]");
     let mut fields = Vec::new();
-    let mut i = start + 1;
-    while i < lines.len() {
-        let l = lines[i];
-        let Some((key, rest)) = l.strip_prefix('[').and_then(|r| r.split_once(']')) else {
-            i += 1;
-            continue;
-        };
-        let mut value = rest.trim().to_string();
-        if value.is_empty() {
-            match lines.get(i + 1) {
-                // значение на следующей строке, как у [Infection Status]
-                Some(n) if !n.is_empty() && !n.starts_with('[') => {
-                    value = n.to_string();
-                    i += 1;
+    if let Some(start) = start {
+        let mut i = start + 1;
+        while i < lines.len() {
+            let l = lines[i];
+            let Some((key, rest)) = l.strip_prefix('[').and_then(|r| r.split_once(']')) else {
+                i += 1;
+                continue;
+            };
+            let mut value = rest.trim().to_string();
+            if value.is_empty() {
+                match lines.get(i + 1) {
+                    // значение на следующей строке, как у [Infection Status]
+                    Some(n) if !n.is_empty() && !n.starts_with('[') => {
+                        value = n.to_string();
+                        i += 1;
+                    }
+                    // за пустым [Ключом] сразу идут поля — это заголовок следующего раздела
+                    _ => break,
                 }
-                // за пустым [Ключом] сразу идут поля — это заголовок следующего раздела
-                _ => break,
             }
+            if !value.is_empty() && !value.contains('■') {
+                fields.push((key.to_string(), value));
+            }
+            i += 1;
         }
-        if !value.is_empty() && !value.contains('■') {
-            fields.push((key.to_string(), value));
-        }
-        i += 1;
     }
     let chunks = chunk_document(&doc.title, &doc.body, chunk_cfg);
     let chunk = chunks.first()?.clone();
-    // описание: строка после [Profile], первое предложение (не длиннее 40 слов). У карточки
-    // персонажа вступление вики пустое («X is an NPC in Arknights.») — там начало [Background]
-    let section = if character { "[Background]" } else { "[Profile]" };
-    let profile = lines.iter().position(|l| *l == section).and_then(|p| lines.get(p + 1)).and_then(|line| {
-        let first = line.split_inclusive(". ").next().unwrap_or(line).trim();
-        let sentence = if first.split_whitespace().count() > 40 { return None } else { first.to_string() };
-        let chunk = chunks.iter().find(|c| c.lines().any(|l| l.trim() == section) && c.contains(&sentence))?.clone();
-        (sentence.split_whitespace().count() >= 5).then_some((sentence, chunk))
-    });
+
+    // Описание: строка после [Profile], [Background], [Профиль], [Биография] или [Intel File 1]
+    let profile = {
+        let mut found = None;
+        for sec in ["[Profile]", "[Профиль]", "[Background]", "[Биография]", "[Intel File 1]"] {
+            if let Some(p) = lines.iter().position(|l| *l == sec) {
+                let mut curr = p + 1;
+                while curr < lines.len() && (lines[curr] == "..." || (lines[curr].starts_with('[') && !lines[curr].ends_with(']'))) {
+                    curr += 1;
+                }
+                if let Some(line) = lines.get(curr) {
+                    if !line.is_empty() && !line.starts_with('[') {
+                        let clean = line.trim_matches('"').trim();
+                        let first = clean.split_inclusive(". ").next().unwrap_or(clean).trim();
+                        let sentence = if first.split_whitespace().count() >= 5 && first.split_whitespace().count() <= 40 {
+                            first.to_string()
+                        } else if clean.split_whitespace().count() >= 5 && clean.split_whitespace().count() <= 45 {
+                            clean.to_string()
+                        } else {
+                            continue;
+                        };
+                        if let Some(ch) = chunks.iter().find(|c| c.contains(&sentence) || c.contains(*line)) {
+                            found = Some((sentence, ch.clone()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    };
     Some(Operator { name, class, fields, chunk, synthetic: false, profile })
 }
 
@@ -406,12 +453,59 @@ const FIELD_TEMPLATES: &[(&str, &[&str], &[&str], &str, &str)] = &[
     ),
 ];
 
+pub fn russian_class(c: &str) -> &str {
+    match c {
+        "Caster" => "Кастер",
+        "Guard" => "Гвардеец",
+        "Sniper" => "Снайпер",
+        "Defender" => "Защитник",
+        "Medic" => "Медик",
+        "Supporter" => "Поддержка",
+        "Vanguard" => "Авангард",
+        "Specialist" => "Специалист",
+        _ => c,
+    }
+}
+
+pub fn field_matches(canonical: &str, k: &str) -> bool {
+    k.eq_ignore_ascii_case(canonical)
+        || match canonical {
+            "Race" => k == "Раса",
+            "Place of Birth" => k == "Место рождения",
+            "Date of Birth" => k == "Дата рождения",
+            "Height" => k == "Рост",
+            "Combat Experience" => k == "Боевой опыт",
+            "Gender" => k == "Пол",
+            _ => false,
+        }
+}
+
 const CLASS_EN: &[&str] = &["What class is {n}?", "What is {n}'s operator class?", "Which class does {n} belong to?"];
-const CLASS_RU: &[&str] = &["Какой класс у {n}?", "К какому классу относится {n}?"];
+const CLASS_RU: &[&str] = &[
+    "Какой класс у {n}?",
+    "К какому классу относится {n}?",
+    "Какой класс у оператора {n}?",
+    "Какая роль у оператора {n}?",
+];
 const WHO_IS_EN: &[&str] = &["Who is {n}?", "Who is the operator {n}?", "Tell me about {n}."];
-const WHO_IS_RU: &[&str] = &["Кто {такой} {n}?", "Кто {такой} оператор {n}?", "Расскажи про {n}."];
+const WHO_IS_RU: &[&str] = &[
+    "Кто {такой} {n}?",
+    "Кто {такой} оператор {n}?",
+    "Расскажи про {n}.",
+    "Расскажи мне об операторе {n}.",
+    "Что известно о {n}?",
+    "Что за персонаж {n}?",
+    "Кто этот персонаж — {n}?",
+    "Дай информацию о {n}.",
+];
 const SUMMARY_EN: &[&str] = &["What happens in {s}?", "What is {s} about?", "Summarize {s}."];
-const SUMMARY_RU: &[&str] = &["Что происходит в {s}?", "О чём сцена {s}?", "Кратко перескажи {s}."];
+const SUMMARY_RU: &[&str] = &[
+    "Что происходит в {s}?",
+    "О чём сцена {s}?",
+    "Кратко перескажи {s}.",
+    "О чём рассказывается в {s}?",
+    "Что случается в главе {s}?",
+];
 const WHO_EN: &[&str] = &["Who says \"{q}\"?", "Who said: \"{q}\"", "Which character said: \"{q}\"?", "In {s}, who says \"{q}\"?"];
 const WHO_RU: &[&str] = &["Кто говорит «{q}»?", "Чья это реплика: «{q}»?", "Чьи это слова: «{q}»?", "Кто сказал: «{q}»?", "Кто в сцене {s} говорит «{q}»?"];
 
@@ -550,22 +644,30 @@ pub fn generate_mixed(
         let n = op.name.as_str();
         let mut facts: Vec<(&str, &[&str], &[&str], String, String, String)> = Vec::new();
         for (field, en_q, ru_q, en_a, ru_a) in FIELD_TEMPLATES {
-            if let Some((_, v)) = op.fields.iter().find(|(k, _)| k == field) {
+            if let Some((k, v)) = op.fields.iter().find(|(k, _)| field_matches(field, k)) {
                 let en = fill(en_a, &[("{n}", n), ("{v}", v)]);
                 let ru = fill(ru_a, &[("{n}", n), ("{v}", &russian_value(v))]);
-                facts.push((field, en_q, ru_q, en, ru, format!("[{field}] {v}")));
+                let must = if op.chunk.contains(&format!("[{k}]")) {
+                    format!("[{k}] {v}")
+                } else {
+                    v.clone()
+                };
+                facts.push((field, en_q, ru_q, en, ru, must));
             }
         }
         if let Some(c) = &op.class {
-            let (en, ru) = (format!("The class of {n} is {c} [{{i}}]."), format!("Класс {n}: {c} [{{i}}]."));
+            let c_ru = russian_class(c);
+            let (en, ru) = (format!("The class of {n} is {c} [{{i}}]."), format!("Класс {n}: {c_ru} [{{i}}]."));
             facts.push(("Class", CLASS_EN, CLASS_RU, en, ru, format!("({c}")));
         }
         if let (Some((sentence, chunk)), false) = (&op.profile, op.synthetic) {
             // «кто такой/такая» — по полю [Gender]
-            let female = op.fields.iter().any(|(k, v)| k == "Gender" && v == "Female");
+            let female = op.fields.iter().any(|(k, v)| {
+                (k == "Gender" || k == "Пол") && (v == "Female" || v == "женский" || v == "Женский")
+            });
             let tak = if female { "такая" } else { "такой" };
             let class_en = op.class.as_ref().map_or(String::new(), |c| format!(" ({c})"));
-            let class_ru = op.class.as_ref().map_or(String::new(), |c| format!(" ({c})"));
+            let class_ru = op.class.as_ref().map_or(String::new(), |c| format!(" ({})", russian_class(c)));
             let query_en = fill(pick(rng, WHO_IS_EN), &[("{n}", n)]);
             for &lang in &cfg.langs {
                 let (question, answer) = match lang {
@@ -836,12 +938,49 @@ pub fn generate_mixed(
     examples
 }
 
-/// Значения досье для русского ответа: пол переводим, остальное оставляем как в игре.
+/// Значения досье для русского ответа: пол и известные расы переводим,
+/// остальное оставляем как в игре (собственные имена, места).
 fn russian_value(v: &str) -> String {
     match v {
         "Female" => "женский".into(),
         "Male" => "мужской".into(),
-        _ => v.into(),
+        // Расы
+        "Cautus" => "Каутус".into(),
+        "Feline" => "Фелин".into(),
+        "Lupo" => "Люпо".into(),
+        "Vulpo" => "Вульпо".into(),
+        "Perro" => "Перро".into(),
+        "Ursus" => "Урсус".into(),
+        "Forte" => "Форте".into(),
+        "Savra" => "Савра".into(),
+        "Liberi" => "Либери".into(),
+        "Sankta" => "Санкта".into(),
+        "Sarkaz" => "Сарказ".into(),
+        "Aegir" => "Эгир".into(),
+        "Anura" => "Анура".into(),
+        "Archosauria" => "Архозаврия".into(),
+        "Caprinae" => "Капринэ".into(),
+        "Draco" => "Драко".into(),
+        "Durin" => "Дурин".into(),
+        "Elafia" => "Элафия".into(),
+        "Kuranta" => "Куранта".into(),
+        "Lung" => "Лун".into(),
+        "Oni" => "Они".into(),
+        "Petram" => "Петрам".into(),
+        "Pilosa" => "Пилоза".into(),
+        "Pythia" => "Питиа".into(),
+        "Vouivre" => "Вувр".into(),
+        "Zalak" => "Залак".into(),
+        "Chimera" => "Химера".into(),
+        _ => {
+            // Compound races: "Cautus/Chimera" → "Каутус/Химера"
+            if v.contains('/') {
+                v.split('/').map(|p| russian_value(p.trim()).to_string())
+                    .collect::<Vec<_>>().join("/")
+            } else {
+                v.into()
+            }
+        }
     }
 }
 

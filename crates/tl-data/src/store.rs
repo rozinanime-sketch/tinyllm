@@ -265,7 +265,7 @@ impl Store {
     /// Выгружает тексты коллекции с фильтрацией по языку (например Some("zh") или Some("en")).
     pub fn export_corpus_filtered(&self, collection: &str, lang: Option<&str>, out: &mut impl Write) -> Result<usize> {
         let mut docs: Vec<&Document> = self.documents(collection)
-            .filter(|d| d.canon && lang.map_or(true, |l| d.lang == l))
+            .filter(|d| d.canon && lang.is_none_or(|l| d.lang == l))
             .collect();
         docs.sort_by(|a, b| (&a.source, &a.lang, &a.external_id).cmp(&(&b.source, &b.lang, &b.external_id)));
         for d in &docs {

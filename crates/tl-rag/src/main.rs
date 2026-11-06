@@ -123,6 +123,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut backend = env_or("TL_BACKEND", "own");
     let mut model_path = env_or("TL_MODEL", "data/models/sft/best.tlm");
     let mut tokenizer_path = env_or("TL_TOKENIZER", "data/models/arknights-ru-4k.bpe");
+    let mut custom_tokenizer = std::env::var("TL_TOKENIZER").is_ok();
     let mut k: i64 = 6;
     let mut qa_cfg = qa::QaConfig::default();
     let mut verbose = false;
@@ -145,7 +146,10 @@ fn run(args: Vec<String>) -> Result<()> {
             "--show-prompt" => show_prompt = true,
             "--backend" => backend = value("--backend")?,
             "--model" => model_path = value("--model")?,
-            "--tokenizer" => tokenizer_path = value("--tokenizer")?,
+            "--tokenizer" => {
+                tokenizer_path = value("--tokenizer")?;
+                custom_tokenizer = true;
+            }
             "--k" => k = value("--k")?.parse().map_err(|_| "bad --k")?,
             "--synthetic" => qa_cfg.synthetic = value("--synthetic")?.parse().map_err(|_| "bad --synthetic")?,
             "--ru-as-en" => qa_cfg.ru_as_en = value("--ru-as-en")?.parse().map_err(|_| "bad --ru-as-en (true or false)")?,
@@ -203,7 +207,11 @@ fn run(args: Vec<String>) -> Result<()> {
             };
             let answerer: Box<dyn Answerer> = match backend.as_str() {
                 "own" => {
-                    let mut m = OwnModel::load(&model_path, &tokenizer_path)?;
+                    let mut m = if custom_tokenizer {
+                        OwnModel::load(&model_path, &tokenizer_path)?
+                    } else {
+                        OwnModel::load_auto(&model_path).or_else(|_| OwnModel::load(&model_path, &tokenizer_path))?
+                    };
                     m.gate = tl_rag::gate::AnswerGate::load_default(index.operator_names(&collection)?);
                     Box::new(m)
                 }

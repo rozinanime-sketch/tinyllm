@@ -189,6 +189,12 @@ pub fn vec_dot_q4_q8_scalar(blocks_q4: &[BlockQ4], blocks_q8: &[BlockQ8]) -> f32
     total
 }
 
+/// Вычисляет скалярное произведение Q4_0 и Q8_0 блоков с использованием AVX2/FMA.
+///
+/// # Safety
+///
+/// Вызывающий код должен гарантировать, что целевой процессор поддерживает наборы инструкций AVX2 и FMA,
+/// а также что длины `blocks_q4` и `blocks_q8` равны.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q4_q8_avx2(blocks_q4: &[BlockQ4], blocks_q8: &[BlockQ8]) -> f32 {
@@ -1004,8 +1010,8 @@ pub fn quantize_q3_k(src: &[f32], dst: &mut [BlockQ3_K]) {
         block.hmask.fill(0);
         block.qs.fill(0);
 
-        for s in 0..16 {
-            let eff_scale = d * (sc_quant[s] as f32);
+        for (s, &sc_val) in sc_quant.iter().enumerate() {
+            let eff_scale = d * (sc_val as f32);
             let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
 
             for i in 0..16 {
@@ -1032,8 +1038,8 @@ pub fn dequantize_q3_k(src: &[BlockQ3_K], dst: &mut [f32]) {
 
     for (block, chunk) in src.iter().zip(dst.as_chunks_mut::<QK_K>().0.iter_mut()) {
         let sc = block.get_scales();
-        for s in 0..16 {
-            let eff_scale = block.d * (sc[s] as f32);
+        for (s, &sc_val) in sc.iter().enumerate() {
+            let eff_scale = block.d * (sc_val as f32);
             for i in 0..16 {
                 let w = s * 16 + i;
                 let low_2 = (block.qs[w / 4] >> ((w % 4) * 2)) & 0x03;
@@ -1062,8 +1068,8 @@ pub fn vec_dot_q3_k_scalar(blocks: &[BlockQ3_K], x: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     for (b, x_chunk) in blocks.iter().zip(x.as_chunks::<QK_K>().0.iter()) {
         let sc = b.get_scales();
-        for s in 0..16 {
-            let eff_scale = b.d * (sc[s] as f32);
+        for (s, &sc_val) in sc.iter().enumerate() {
+            let eff_scale = b.d * (sc_val as f32);
             let mut dot = 0.0f32;
             for i in 0..16 {
                 let w = s * 16 + i;
@@ -1107,8 +1113,8 @@ unsafe fn vec_dot_q3_k_avx2(blocks: &[BlockQ3_K], x: &[f32]) -> f32 {
         let sc = b.get_scales();
         let base_d = b.d;
 
-        for s in 0..16 {
-            let eff_scale = base_d * (sc[s] as f32);
+        for (s, &sc_val) in sc.iter().enumerate() {
+            let eff_scale = base_d * (sc_val as f32);
             let eff_scale_vec = _mm256_set1_ps(eff_scale);
 
             // 4 байта qs содержат 16 2-битных значений

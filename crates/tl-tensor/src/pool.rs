@@ -156,13 +156,13 @@ mod tests {
 
         pool.par_for(n, |start, end| {
             let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
-            for i in start..end {
-                slice[i] = (i * 2) as f32;
+            for (offset, item) in slice[start..end].iter_mut().enumerate() {
+                *item = ((start + offset) * 2) as f32;
             }
         });
 
-        for i in 0..n {
-            assert_eq!(data[i], (i * 2) as f32);
+        for (i, &val) in data.iter().enumerate() {
+            assert_eq!(val, (i * 2) as f32);
         }
     }
 }

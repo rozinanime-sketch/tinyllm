@@ -403,7 +403,7 @@ pub fn infer_config_from_safetensors(
         Config::debug(vocab_size)
     } else {
         let q_dim = wq_shape.as_ref().map(|s| if s[0] == d_model { s[1] } else { s[0] }).unwrap_or(d_model);
-        let head_dim = if q_dim > 0 && q_dim % 128 == 0 && (d_model >= 2048 || q_dim / 128 <= 16) {
+        let head_dim = if q_dim > 0 && q_dim.is_multiple_of(128) && (d_model >= 2048 || q_dim / 128 <= 16) {
             128
         } else {
             64

@@ -177,8 +177,8 @@ fn test_math_and_autograd() {
     let d_head = 16;
     let base = 10000.0f32;
     let mut freqs = vec![0.0f32; d_head / 2];
-    for i in 0..(d_head / 2) {
-        freqs[i] = 1.0 / base.powf((2 * i) as f32 / d_head as f32);
+    for (i, f) in freqs.iter_mut().enumerate() {
+        *f = 1.0 / base.powf((2 * i) as f32 / d_head as f32);
     }
     let apply_rope = |vec: &[f32], pos: usize| -> Vec<f32> {
         let mut out = vec.to_vec();
@@ -209,10 +209,10 @@ fn test_math_and_autograd() {
     println!("  [+] RoPE Mathematical invariance: dot(q@5, k@2) == dot(q@15, k@12) (diff = {rope_diff:.1e}) (PASS)");
 
     // 1.5 AdamW Weight Decay Decoupling & Bias Correction
-    let mut param = vec![1.0f32, -0.5f32];
-    let grad = vec![0.1f32, -0.2f32];
-    let mut m = vec![0.0f32; 2];
-    let mut v = vec![0.0f32; 2];
+    let mut param = [1.0f32, -0.5f32];
+    let grad = [0.1f32, -0.2f32];
+    let mut m = [0.0f32; 2];
+    let mut v = [0.0f32; 2];
     let lr = 1e-3f32;
     let beta1 = 0.9f32;
     let beta2 = 0.999f32;

@@ -506,8 +506,10 @@ mod tests {
 
     #[test]
     fn test_timeout_protection_kills_infinite_loop() {
-        let mut policy = SecurityPolicy::default();
-        policy.timeout_millis = 200; // 200ms таймаут для теста
+        let policy = SecurityPolicy {
+            timeout_millis: 200, // 200ms таймаут для теста
+            ..Default::default()
+        };
         let res = SystemTool::Exec("sleep 2".into()).execute_with_policy(&policy);
         assert!(!res.success);
         assert!(res.output.contains("timed out"));

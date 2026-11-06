@@ -226,7 +226,7 @@ fn main() {
         let (sources, used) = select_sources(&tok, 512, 3, 100, &model_q, &query, &hits);
         let prompt = format_prompt(&sources, &model_q);
 
-        let refused_by_gate = hits.is_empty() || gate.as_ref().map_or(false, |g| g.refuses(&query, &used));
+        let refused_by_gate = hits.is_empty() || gate.as_ref().is_some_and(|g| g.refuses(&query, &used));
 
         frozen_inputs.push(FrozenInput {
             id: q.id.clone(),
@@ -500,7 +500,7 @@ fn build_summary(
         p50_latency_ms: p50,
         p95_latency_ms: p95,
         tokens_per_sec: tok_per_sec,
-        peak_ram_mb: peak_ram_mb,
+        peak_ram_mb,
         results,
     }
 }
@@ -637,8 +637,7 @@ fn save_audit_jsonl(
     inputs: &[FrozenInput],
 ) {
     let mut w = BufWriter::new(File::create(path).expect("create file"));
-    for i in 0..inputs.len() {
-        let inp = &inputs[i];
+    for (i, inp) in inputs.iter().enumerate() {
         let row = serde_json::json!({
             "id": inp.id,
             "kind": inp.kind,
@@ -649,7 +648,7 @@ fn save_audit_jsonl(
             "q4_0": m2.results[i],
             "q3_k": m3.results[i],
         });
-        writeln!(w, "{}", row.to_string()).expect("write line");
+        writeln!(w, "{row}").expect("write line");
     }
     w.flush().expect("flush");
 }

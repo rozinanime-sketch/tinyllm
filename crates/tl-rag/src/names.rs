@@ -16,9 +16,9 @@ const ENDINGS: &[&str] = &[
     "ии", "ью", "а", "я", "ы", "и", "е", "у", "ю", "ь", "й",
 ];
 
-/// Основа слова: нижний регистр, ё -> е, без падежного окончания (остаётся не меньше 3 букв).
+/// Основа слова: нижний регистр, ё -> е, э -> е, без падежного окончания (остаётся не меньше 3 букв).
 pub fn stem(word: &str) -> String {
-    let w = word.to_lowercase().replace('ё', "е");
+    let w = word.to_lowercase().replace(['ё', 'э'], "е");
     for e in ENDINGS {
         if let Some(base) = w.strip_suffix(e) {
             if base.chars().count() >= 3 {
@@ -209,6 +209,7 @@ mod tests {
         // длинное название важнее короткого
         assert_eq!(n.normalize("Рост Чэнь Праздничной"), "Рост Ch'en the Holungday");
         assert_eq!(n.normalize("Рост Чэнь"), "Рост Ch'en");
+        assert_eq!(n.normalize("Рост Чень"), "Рост Ch'en");
         // нерусские названия и обычные слова не трогаются
         assert_eq!(n.normalize("What is Amiya's race?"), "What is Amiya's race?");
         assert_eq!(n.normalize("Расскажи про амиловый спирт"), "Расскажи про амиловый спирт");

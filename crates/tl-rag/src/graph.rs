@@ -96,8 +96,8 @@ pub fn matches_term(text: &str, term: &str) -> bool {
     while let Some(rel_pos) = t_lower[search_from..].find(&term_lower) {
         let pos = search_from + rel_pos;
         let end = pos + term_lower.len();
-        let left_boundary = pos == 0 || !t_lower[..pos].chars().next_back().map_or(false, |c| c.is_alphanumeric());
-        let right_boundary = end == t_lower.len() || !t_lower[end..].chars().next().map_or(false, |c| c.is_alphanumeric());
+        let left_boundary = pos == 0 || !t_lower[..pos].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+        let right_boundary = end == t_lower.len() || !t_lower[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
         if left_boundary && right_boundary {
             return true;
         }
