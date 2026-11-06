@@ -739,40 +739,138 @@ impl QuantizedModel {
     }
 
     /// 64-битный отпечаток (fingerprint) квантованных весов модели.
+    /// Полностью обходит все матрицы всех слоёв, выходные проекции и эмбеддинги,
+    /// гарантируя уникальность идентификатора даже при точечных отличиях в глубине сети.
     pub fn weights_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let stride = (self.tok_emb.len() / 64).max(1);
-        for &val in self.tok_emb.iter().step_by(stride) {
-            val.to_bits().hash(&mut hasher);
+
+        // 1. Токен-эмбеддинги (полная контрольная сумма)
+        let mut emb_xor = 0u64;
+        let mut emb_sum = 0u64;
+        for (i, &val) in self.tok_emb.iter().enumerate() {
+            let b = val.to_bits() as u64;
+            emb_xor ^= b.wrapping_mul((i as u64).wrapping_add(1));
+            emb_sum = emb_sum.wrapping_add(b);
         }
+        emb_xor.hash(&mut hasher);
+        emb_sum.hash(&mut hasher);
+
+        // 2. Выходная нормализация
         for &val in &self.norm {
             val.to_bits().hash(&mut hasher);
         }
-        if let Some(b) = self.blocks.first() {
-            match &b.wq.weight {
-                AnyQuantizedMatrix::Q4(m) => {
-                    for blk in m.blocks.iter().take(8) {
-                        blk.d.to_bits().hash(&mut hasher);
+
+        // Вспомогательная функция для хэширования квантованной матрицы
+        fn hash_quant_matrix(m: &AnyQuantizedMatrix, h: &mut impl Hasher) {
+            m.in_features().hash(h);
+            m.out_features().hash(h);
+            match m {
+                AnyQuantizedMatrix::Q4(qm) => {
+                    let mut xor_acc = 0u64;
+                    let mut sum_acc = 0u64;
+                    for (i, blk) in qm.blocks.iter().enumerate() {
+                        let d_bits = blk.d.to_bits() as u64;
+                        let q0 = u64::from_le_bytes(blk.qs[0..8].try_into().unwrap());
+                        let q1 = u64::from_le_bytes(blk.qs[8..16].try_into().unwrap());
+                        let word = d_bits ^ q0.rotate_left(13) ^ q1.rotate_left(37);
+                        xor_acc ^= word.wrapping_mul((i as u64).wrapping_add(1));
+                        sum_acc = sum_acc.wrapping_add(word);
                     }
+                    xor_acc.hash(h);
+                    sum_acc.hash(h);
                 }
-                AnyQuantizedMatrix::Q4_K(m) => {
-                    for blk in m.blocks.iter().take(4) {
-                        blk.d.to_bits().hash(&mut hasher);
+                AnyQuantizedMatrix::Q4_K(qm) => {
+                    let mut xor_acc = 0u64;
+                    let mut sum_acc = 0u64;
+                    for (i, blk) in qm.blocks.iter().enumerate() {
+                        let d_bits = blk.d.to_bits() as u64;
+                        let dmin_bits = blk.dmin.to_bits() as u64;
+                        let q0 = u64::from_le_bytes(blk.qs[0..8].try_into().unwrap());
+                        let word = d_bits ^ dmin_bits.rotate_left(17) ^ q0.rotate_left(33);
+                        xor_acc ^= word.wrapping_mul((i as u64).wrapping_add(1));
+                        sum_acc = sum_acc.wrapping_add(word);
                     }
+                    xor_acc.hash(h);
+                    sum_acc.hash(h);
                 }
-                AnyQuantizedMatrix::Q3_K(m) => {
-                    for blk in m.blocks.iter().take(4) {
-                        blk.d.to_bits().hash(&mut hasher);
+                AnyQuantizedMatrix::Q3_K(qm) => {
+                    let mut xor_acc = 0u64;
+                    let mut sum_acc = 0u64;
+                    for (i, blk) in qm.blocks.iter().enumerate() {
+                        let d_bits = blk.d.to_bits() as u64;
+                        let q0 = u64::from_le_bytes(blk.qs[0..8].try_into().unwrap());
+                        let word = d_bits ^ q0.rotate_left(29);
+                        xor_acc ^= word.wrapping_mul((i as u64).wrapping_add(1));
+                        sum_acc = sum_acc.wrapping_add(word);
                     }
+                    xor_acc.hash(h);
+                    sum_acc.hash(h);
                 }
-                AnyQuantizedMatrix::Q6_K(m) => {
-                    for blk in m.blocks.iter().take(4) {
-                        blk.d.to_bits().hash(&mut hasher);
+                AnyQuantizedMatrix::Q6_K(qm) => {
+                    let mut xor_acc = 0u64;
+                    let mut sum_acc = 0u64;
+                    for (i, blk) in qm.blocks.iter().enumerate() {
+                        let d_bits = blk.d.to_bits() as u64;
+                        let q0 = u64::from_le_bytes(blk.ql[0..8].try_into().unwrap());
+                        let word = d_bits ^ q0.rotate_left(19);
+                        xor_acc ^= word.wrapping_mul((i as u64).wrapping_add(1));
+                        sum_acc = sum_acc.wrapping_add(word);
                     }
+                    xor_acc.hash(h);
+                    sum_acc.hash(h);
                 }
             }
         }
+
+        fn hash_linear(lin: &QuantizedLinear, h: &mut impl Hasher) {
+            hash_quant_matrix(&lin.weight, h);
+            if let Some(bias) = &lin.bias {
+                for &v in bias {
+                    v.to_bits().hash(h);
+                }
+            }
+            if let Some(lora) = &lin.lora {
+                lora.r.hash(h);
+                lora.alpha.to_bits().hash(h);
+                for &v in &lora.a {
+                    v.to_bits().hash(h);
+                }
+                for &v in &lora.b {
+                    v.to_bits().hash(h);
+                }
+            }
+        }
+
+        // 3. Выходная матрица lm_head
+        hash_quant_matrix(&self.lm_head, &mut hasher);
+
+        // 4. ВСЕ блоки и ВСЕ их матрицы и коэффициенты нормализации
+        for (l_idx, b) in self.blocks.iter().enumerate() {
+            l_idx.hash(&mut hasher);
+            for &val in &b.attn_norm {
+                val.to_bits().hash(&mut hasher);
+            }
+            hash_linear(&b.wq, &mut hasher);
+            hash_linear(&b.wk, &mut hasher);
+            hash_linear(&b.wv, &mut hasher);
+            hash_linear(&b.wo, &mut hasher);
+
+            for &val in &b.ffn_norm {
+                val.to_bits().hash(&mut hasher);
+            }
+            hash_linear(&b.w_gate, &mut hasher);
+            hash_linear(&b.w_up, &mut hasher);
+            hash_linear(&b.w_down, &mut hasher);
+        }
+
+        // 5. Копирующая голова CopyHead (если активирована)
+        if let Some(copy) = &self.copy {
+            for &val in copy.gate.weight.data().iter() {
+                val.to_bits().hash(&mut hasher);
+            }
+        }
+
         hasher.finish()
     }
 

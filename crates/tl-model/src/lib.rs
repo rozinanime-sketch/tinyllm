@@ -35,7 +35,7 @@ pub use lookup::PromptLookup;
 pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache, PagedLayerCache, PagedSession, DEFAULT_BLOCK_SIZE};
 pub use prefix::PrefixKvCache;
 pub use quantized_cache::{QuantizedKvCache, QuantizedLayerCache};
-pub use quantized::{QuantizedModel, QuantizedSession};
+pub use quantized::{AnyQuantizedMatrix, QuantizedBlockQ4, QuantizedLinear, QuantizedModel, QuantizedSession};
 pub use tl_nn::RopeScaling;
 use copy::CopyCache;
 
@@ -654,33 +654,62 @@ impl Model {
     }
 
     /// 64-битный отпечаток (fingerprint) весов модели.
-    /// Позволяет отличать чекпоинты и дообученные модели с одинаковой конфигурацией.
+    /// Позволяет отличать чекпоинты и дообученные модели с одинаковой конфигурацией,
+    /// проверяя все слои и матрицы весов.
     pub fn weights_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
         let tok_data = self.tok_emb.weight.data();
-        let stride = (tok_data.len() / 64).max(1);
-        for &val in tok_data.iter().step_by(stride) {
-            val.to_bits().hash(&mut hasher);
+        let mut emb_xor = 0u64;
+        let mut emb_sum = 0u64;
+        for (i, &val) in tok_data.iter().enumerate() {
+            let b = val.to_bits() as u64;
+            emb_xor ^= b.wrapping_mul((i as u64).wrapping_add(1));
+            emb_sum = emb_sum.wrapping_add(b);
         }
+        emb_xor.hash(&mut hasher);
+        emb_sum.hash(&mut hasher);
+
         let norm_data = self.norm.gamma.data();
         for &val in norm_data.iter() {
             val.to_bits().hash(&mut hasher);
         }
-        if let Some(b) = self.blocks.first() {
-            let wq_data = b.attn.wq.weight.data();
-            let stride = (wq_data.len() / 32).max(1);
-            for &val in wq_data.iter().step_by(stride) {
-                val.to_bits().hash(&mut hasher);
+
+        fn hash_tensor(t: &tl_tensor::Tensor, h: &mut impl Hasher) {
+            let d = t.data();
+            let mut xor_acc = 0u64;
+            let mut sum_acc = 0u64;
+            for (i, &val) in d.iter().enumerate() {
+                let b = val.to_bits() as u64;
+                xor_acc ^= b.wrapping_mul((i as u64).wrapping_add(1));
+                sum_acc = sum_acc.wrapping_add(b);
+            }
+            xor_acc.hash(h);
+            sum_acc.hash(h);
+        }
+
+        fn hash_linear(lin: &tl_nn::Linear, h: &mut impl Hasher) {
+            hash_tensor(&lin.weight, h);
+            if let Some(bias) = &lin.bias {
+                hash_tensor(bias, h);
             }
         }
-        if let Some(b) = self.blocks.last() {
-            let w2_data = b.ffn.w2.weight.data();
-            let stride = (w2_data.len() / 32).max(1);
-            for &val in w2_data.iter().step_by(stride) {
-                val.to_bits().hash(&mut hasher);
-            }
+
+        for (l_idx, b) in self.blocks.iter().enumerate() {
+            l_idx.hash(&mut hasher);
+            hash_tensor(&b.attn_norm.gamma, &mut hasher);
+            hash_linear(&b.attn.wq, &mut hasher);
+            hash_linear(&b.attn.wk, &mut hasher);
+            hash_linear(&b.attn.wv, &mut hasher);
+            hash_linear(&b.attn.wo, &mut hasher);
+
+            hash_tensor(&b.ffn_norm.gamma, &mut hasher);
+            hash_linear(&b.ffn.w1, &mut hasher);
+            hash_linear(&b.ffn.w2, &mut hasher);
+            hash_linear(&b.ffn.w3, &mut hasher);
         }
+
         if let Some(copy) = &self.copy {
             for &val in copy.gate.weight.data().iter() {
                 val.to_bits().hash(&mut hasher);

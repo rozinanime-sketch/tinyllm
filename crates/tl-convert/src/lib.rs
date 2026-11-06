@@ -171,9 +171,52 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<SafeTensorMap, String> {
     Ok(result)
 }
 
+/// Проверяет совпадение весов между lm_head и embed_tokens в SafeTensors.
+/// Tinyllm архитектурно использует tied word embeddings (входные и выходные эмбеддинги разделяют матрицу весов).
+/// Если в файле SafeTensors присутствуют и lm_head, и embed_tokens, и их веса различаются,
+/// функция возвращает ошибку, предотвращая запись некорректных весов в модель.
+pub fn check_tied_word_embeddings(
+    tensors: &HashMap<String, (Vec<usize>, Vec<f32>)>,
+) -> Result<(), String> {
+    let lm_head = tensors.get("lm_head.weight").or_else(|| tensors.get("lm_head"));
+    let embed = tensors
+        .get("model.embed_tokens.weight")
+        .or_else(|| tensors.get("tok_emb.weight"))
+        .or_else(|| tensors.get("tok_emb"));
+
+    if let (Some((lm_shape, lm_data)), Some((emb_shape, emb_data))) = (lm_head, embed) {
+        let same_shape = lm_shape == emb_shape;
+        let transposed_shape = lm_shape.len() == 2
+            && emb_shape.len() == 2
+            && lm_shape[0] == emb_shape[1]
+            && lm_shape[1] == emb_shape[0];
+
+        if !same_shape && !transposed_shape {
+            return Err(format!(
+                "tinyllm requires tied word embeddings: lm_head shape {:?} does not match embed_tokens shape {:?}",
+                lm_shape, emb_shape
+            ));
+        }
+
+        let is_identical = if same_shape {
+            lm_data == emb_data
+        } else {
+            let (v, d) = (lm_shape[0], lm_shape[1]);
+            (0..v).all(|r| (0..d).all(|c| lm_data[r * d + c] == emb_data[c * v + r]))
+        };
+
+        if !is_identical {
+            return Err(
+                "tinyllm requires tied word embeddings, but safetensors contains separate (untied) lm_head.weight and model.embed_tokens.weight".to_string()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Сопоставляет стандартные имена тензоров HuggingFace (Llama / Qwen) с именами tinyllm.
 pub fn map_hf_to_tlm(hf_name: &str) -> Option<String> {
-    if hf_name == "model.embed_tokens.weight" || hf_name == "lm_head.weight" || hf_name == "tok_emb.weight" {
+    if hf_name == "model.embed_tokens.weight" || hf_name == "tok_emb.weight" || hf_name == "tok_emb" {
         return Some("tok_emb".to_string());
     }
     if hf_name == "model.norm.weight" {
@@ -520,6 +563,7 @@ pub fn safetensors_to_tlm(
     sf_file.read_to_end(&mut sf_bytes).map_err(|e| format!("cannot read safetensors: {e}"))?;
 
     let parsed = parse_safetensors(&sf_bytes)?;
+    check_tied_word_embeddings(&parsed)?;
 
     let cfg = if let Some(spec) = config_spec {
         parse_config_spec(spec, &parsed)?
@@ -535,6 +579,11 @@ pub fn safetensors_to_tlm(
     for (name, (shape, data)) in parsed {
         if name == "model.embed_tokens.weight" || name == "tok_emb.weight" || name == "tok_emb" {
             embed_tensor = Some((shape, data));
+        } else if name == "lm_head.weight" || name == "lm_head" {
+            // Если embed_tokens ещё не найден, используем lm_head (проверенный на привязку)
+            if embed_tensor.is_none() {
+                embed_tensor = Some((shape, data));
+            }
         } else if let Some(mapped) = map_hf_to_tlm(&name) {
             parsed_remapped.insert(mapped, (shape, data));
         } else {

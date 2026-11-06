@@ -284,3 +284,57 @@ fn test_grpo_kl_penalty_participates_in_loss_and_grad() {
     let grad = logits.grad().expect("logits must have grad from KL penalty");
     assert!(grad.iter().any(|&g| g.abs() > 1e-4), "KL penalty must generate restoring gradients");
 }
+
+#[test]
+fn test_grpo_policy_probabilities_distribution_aligned_with_sampling() {
+    let cfg = Config {
+        vocab_size: 257,
+        d_model: 16,
+        n_layers: 2,
+        n_heads: 2,
+        n_kv_heads: 2,
+        d_ff: 32,
+        max_seq_len: 32,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        copy_head: false,
+        qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg, &mut Rng::new(99));
+    let tok = tl_tokenizer::Tokenizer::from_merges(vec![], &["<|endoftext|>"]);
+
+    let grpo_cfg = GrpoConfig {
+        group_size: 2,
+        clip_eps: 0.2,
+        kl_coeff: 0.0,
+        temperature: 0.8,
+        max_new_tokens: 3,
+    };
+
+    let mut rng = Rng::new(42);
+    let mut rollouts = tl_train::generate_group_rollouts(&model, &tok, "hi", None, &grpo_cfg, &mut rng);
+    assert!(!rollouts.is_empty());
+
+    // Выставляем фиксированное преимущество 1.5 для проверки шага 0
+    let rollout = &mut rollouts[0];
+    rollout.advantage = 1.5;
+
+    let full_tokens = &rollout.token_ids;
+    let t_total = full_tokens.len();
+    assert!(t_total > rollout.prompt_len);
+
+    let logits = model.forward(&full_tokens[..t_total - 1], 1);
+    let v = model.cfg.vocab_size;
+    let logits_2d = logits.reshape(&[t_total - 1, v]);
+
+    // При согласованном распределении политики на шаге 0 ratio равен строго 1.0,
+    // а суррогат без клипирования в точности равен преимуществу (1.5)
+    let (_, surr) = grpo_completion_loss(&logits_2d, rollout, &grpo_cfg, None);
+    assert!(
+        (surr - 1.5).abs() < 1e-4,
+        "At step 0 with matching temperature, surrogate must equal advantage 1.5, got {surr}"
+    );
+}

@@ -133,6 +133,20 @@ pub struct GrpoRollout {
     pub advantage: f32,
 }
 
+/// Вычисляет логарифм вероятности токена из логитов в соответствии с параметризованной политикой модели:
+/// `log_pi(y) = (logits[y] / T) - LSE(logits / T)` с учётом температуры обучения `T`.
+///
+/// Обеспечивает согласованность распределения вероятностей между этапом сбора ответов (`old_log_probs`)
+/// и этапом вычисления градиентов PPO (`log_pi_curr`), гарантируя `ratio = 1.0` на шаге 0.
+pub fn token_log_prob(logits: &[f32], token: usize, temperature: f32) -> f32 {
+    let temp = if temperature > 0.0 { temperature } else { 1.0 };
+    let inv_t = 1.0 / temp;
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let scaled_max = max_l * inv_t;
+    let sum_exp: f32 = logits.iter().map(|&x| (x * inv_t - scaled_max).exp()).sum();
+    logits[token] * inv_t - scaled_max - sum_exp.ln()
+}
+
 /// Вычисляет функцию потерь GRPO для одного сгенерированного ответа:
 /// L = - (1 / |o|) * sum_t [ min(r_t * A, clip(r_t, 1-eps, 1+eps) * A) - beta * D_KL ]
 ///
@@ -168,10 +182,8 @@ pub fn grpo_completion_loss(
         }
         let row = &logits_data[logit_idx * vocab_size..(logit_idx + 1) * vocab_size];
 
-        // Softmax лог-вероятность для выбранного токена
-        let max_logit = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let sum_exp: f32 = row.iter().map(|&x| (x - max_logit).exp()).sum();
-        let log_pi_curr = row[token_id] - max_logit - sum_exp.ln();
+        // Лог-вероятность по согласованной с генерацией политике (с учётом температуры)
+        let log_pi_curr = token_log_prob(row, token_id, cfg.temperature);
 
         let log_pi_old = if step < rollout.old_log_probs.len() {
             rollout.old_log_probs[step]
@@ -278,21 +290,10 @@ pub fn generate_group_rollouts(
 
         // Авторегрессионная генерация ответа
         for _ in 0..cfg.max_new_tokens {
-            let probs = sampler.probabilities(&logits);
-            let r = rng.next_f32();
-            let mut acc = 0.0;
-            let mut next_token = 0;
-            for (i, &p) in probs.iter().enumerate() {
-                if p > 0.0 {
-                    acc += p;
-                    next_token = i;
-                    if r < acc {
-                        break;
-                    }
-                }
-            }
+            let next_token = sampler.sample(&logits, rng);
 
-            let log_prob = probs[next_token].max(1e-12).ln();
+            // Лог-вероятность выбранного действия по параметризованной политике модели (с учётом температуры)
+            let log_prob = token_log_prob(&logits, next_token, cfg.temperature);
 
             old_log_probs.push(log_prob);
             tokens.push(next_token);

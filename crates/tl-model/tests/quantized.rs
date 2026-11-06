@@ -393,6 +393,51 @@ fn prefix_cache_isolates_different_models_by_model_id() {
 }
 
 #[test]
+fn prefix_cache_isolates_models_differing_only_in_deep_layers() {
+    let mut cfg = test_config();
+    cfg.n_layers = 3;
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel_a = QuantizedModel::from_model(&model);
+    let mut qmodel_b = QuantizedModel::from_model(&model);
+
+    // До модификации веса идентичны
+    assert_eq!(qmodel_a.weights_fingerprint(), qmodel_b.weights_fingerprint());
+    assert_eq!(qmodel_a.model_id(), qmodel_b.model_id());
+
+    // Модифицируем ТОЛЬКО слой 1 (не эмбеддинги, не слой 0, не финальную норму)
+    // Изменяем квантованный вес в blocks[1].wo
+    if let tl_model::AnyQuantizedMatrix::Q4(qm) = &mut qmodel_b.blocks[1].wo.weight {
+        qm.blocks[0].qs[0] ^= 0xFF; // изменяем фактическое квантованное значение
+    } else {
+        panic!("expected Q4 matrix in quantized block");
+    }
+
+    // Отпечатки весов и model_id обязаны измениться!
+    assert_ne!(
+        qmodel_a.weights_fingerprint(),
+        qmodel_b.weights_fingerprint(),
+        "Modification in layer 1 must change weights_fingerprint"
+    );
+    assert_ne!(
+        qmodel_a.model_id(),
+        qmodel_b.model_id(),
+        "Modification in layer 1 must change model_id"
+    );
+
+    // Проверяем изоляцию в PrefixKvCache
+    let mut cache = tl_model::PrefixKvCache::new(4096);
+    let prompt = vec![1, 2, 3];
+    let mut s_a = tl_model::QuantizedSession::new(&qmodel_a);
+    s_a.feed_with_prefix_cache(&mut cache, &prompt);
+
+    // qmodel_b не должен захватить кэш от qmodel_a
+    let matched = cache
+        .match_longest_for_model(qmodel_b.model_id(), &prompt)
+        .map_or(0, |(m, _, _)| m);
+    assert_eq!(matched, 0, "Model B must not reuse prefix cache of Model A when layer 1 weights differ!");
+}
+
+#[test]
 fn quantized_model_handles_zero_n_kv_heads_and_scratch_buffer_resizing() {
     // 1. Модель с n_kv_heads = 0 (должна корректно fallback на MHA n_heads без деления на ноль)
     let mut cfg1 = test_config();

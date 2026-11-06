@@ -207,3 +207,42 @@ fn test_config_from_hf_json_rejects_unsupported_rope_scaling() {
     let err = tl_convert::config_from_hf_json(json_unsupported).unwrap_err();
     assert!(err.contains("unsupported rope_scaling type 'llama3'"), "unexpected error: {err}");
 }
+
+#[test]
+fn test_safetensors_rejects_untied_lm_head_even_with_preset() {
+    use std::collections::HashMap;
+
+    let dir = std::env::temp_dir().join("tl_convert_untied_test");
+    fs::create_dir_all(&dir).unwrap();
+    let sf_path = dir.join("untied.safetensors");
+    let tlm_path = dir.join("untied.tlm");
+
+    // Создаем SafeTensors с несовпадающими lm_head.weight и model.embed_tokens.weight
+    let tensors = vec![
+        ("model.embed_tokens.weight".to_string(), vec![4, 8], vec![1.0; 32]),
+        ("lm_head.weight".to_string(), vec![4, 8], vec![2.0; 32]), // Веса отличаются!
+    ];
+    let bytes = serialize_safetensors(&tensors);
+    fs::write(&sf_path, bytes).unwrap();
+
+    // 1. Проверяем check_tied_word_embeddings
+    let mut map = HashMap::new();
+    map.insert("model.embed_tokens.weight".to_string(), (vec![4, 8], vec![1.0; 32]));
+    map.insert("lm_head.weight".to_string(), (vec![4, 8], vec![2.0; 32]));
+    let err = tl_convert::check_tied_word_embeddings(&map).unwrap_err();
+    assert!(err.contains("separate (untied) lm_head.weight and model.embed_tokens.weight"));
+
+    // 2. Проверяем, что safetensors_to_tlm с пресетом "debug" тоже явно отклоняет конвертацию
+    let conv_err = safetensors_to_tlm(&sf_path, Some("debug"), &tlm_path).unwrap_err();
+    assert!(conv_err.contains("separate (untied) lm_head.weight"));
+
+    // 3. Если веса совпадают (tied embeddings в обоих ключах), конвертация не падает на проверке
+    let mut map_tied = HashMap::new();
+    map_tied.insert("model.embed_tokens.weight".to_string(), (vec![4, 8], vec![1.0; 32]));
+    map_tied.insert("lm_head.weight".to_string(), (vec![4, 8], vec![1.0; 32]));
+    assert!(tl_convert::check_tied_word_embeddings(&map_tied).is_ok());
+
+    let _ = fs::remove_file(sf_path);
+    let _ = fs::remove_file(tlm_path);
+    let _ = fs::remove_dir(dir);
+}
