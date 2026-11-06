@@ -30,7 +30,7 @@ use tl_tensor::{Rng, Tensor};
 
 pub use checkpoint::CheckpointError;
 pub use batch::{greedy_no_repeat, LOOP_MAX_PERIOD};
-pub use continuous::{ContinuousBatchEngine, FinishReason, SamplingParams, SequencePhase, StepOutput};
+pub use continuous::{ContinuousBatchEngine, FinishReason, PagedForwardModel, SamplingParams, SequencePhase, StepOutput};
 pub use copy::CopyHead;
 pub use mla::{MlaAttention, MlaCache, MlaConfig};
 pub use grammar::{JsonGrammar, FsmState, NumState, Utf8Cont};

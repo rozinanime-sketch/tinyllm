@@ -4,6 +4,7 @@
 //! на каждом шаге итерации все активные запросы генерируют по одному токену
 //! в общем цикле, отдавая потоковый UTF-8 вывод клиентам без взаимных блокировок.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -11,7 +12,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use tl_model::{greedy_no_repeat, QuantizedSession, Session};
+use tl_model::{ContinuousBatchEngine, SamplingParams};
 use tl_rag::qa::compress;
 use tl_rag::{expand_query, Answerer, DialogueMemory, Index, ModelBackend, OwnModel, SystemTool};
 use tl_web_api::{ChatEvent, ChatMessage, Source};
@@ -19,24 +20,26 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::COLLECTION;
 
+pub fn resolve_path(rel: &str) -> PathBuf {
+    let p = PathBuf::from(rel);
+    if p.exists() {
+        return p;
+    }
+    let p2 = PathBuf::from("../../").join(rel);
+    if p2.exists() {
+        return p2;
+    }
+    let p3 = PathBuf::from("../").join(rel);
+    if p3.exists() {
+        return p3;
+    }
+    p
+}
+
 static MEMORY: OnceLock<DialogueMemory> = OnceLock::new();
 
 pub fn memory() -> &'static DialogueMemory {
-    MEMORY.get_or_init(|| DialogueMemory::new("data/store/dialogue_history.jsonl", 10))
-}
-
-enum ActiveSession<'a> {
-    Full(Session<'a>),
-    Quant(QuantizedSession<'a>),
-}
-
-impl<'a> ActiveSession<'a> {
-    fn feed(&mut self, new_tokens: &[usize]) -> Vec<f32> {
-        match self {
-            Self::Full(s) => s.feed(new_tokens),
-            Self::Quant(s) => s.feed(new_tokens),
-        }
-    }
+    MEMORY.get_or_init(|| DialogueMemory::new(resolve_path("data/store/dialogue_history.jsonl"), 10))
 }
 
 pub enum Job {
@@ -169,46 +172,51 @@ impl Chat {
     }
 }
 
-/// Состояние одного активного запроса внутри continuous batch.
-struct ActiveRequest {
-    id: u64,
-    session: ActiveSession<'static>,
+/// Состояние одного активного клиента внутри continuous batch.
+struct ActiveClient {
     out_tokens: Vec<usize>,
-    cur_logits: Vec<f32>,
     pending: Vec<u8>,
-    max_tokens: usize,
-    stop: Option<usize>,
     _started_at: Instant,
 }
 
-pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initial_model: Option<String>) {
-    let mut model_box: Option<Box<OwnModel>> = None;
+/// Состояние загруженной модели и активного движка непрерывного батчинга.
+struct ModelState {
+    own: Box<OwnModel>,
+    engine: ContinuousBatchEngine<'static, ModelBackend>,
+}
 
-    let load = |path: &str| -> Result<Box<OwnModel>, String> {
+pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initial_model: Option<String>) {
+    let mut model_state: Option<ModelState> = None;
+
+    let load = |path: &str| -> Result<ModelState, String> {
         let mut m = OwnModel::load_auto(path).map_err(|e| format!("{path}: {e}"))?;
         let names = index.lock().unwrap().operator_names(COLLECTION).map_err(|e| e.to_string())?;
         m.gate = tl_rag::gate::AnswerGate::load_default(names);
-        Ok(Box::new(m))
+        let own = Box::new(m);
+        let backend_ptr: &'static ModelBackend = unsafe { std::mem::transmute(&own.backend) };
+        let engine = ContinuousBatchEngine::new(backend_ptr, 2048, 16, 16);
+        Ok(ModelState { own, engine })
     };
 
     if let Some(path) = initial_model {
         match load(&path) {
-            Ok(m) => {
+            Ok(state) => {
                 eprintln!("model: {path}");
                 *chat.model_path.lock().unwrap() = Some(path);
-                model_box = Some(m);
+                model_state = Some(state);
             }
             Err(e) => eprintln!("could not load model: {e}"),
         }
     }
 
-    let mut active: Vec<ActiveRequest> = Vec::new();
+    let mut clients: HashMap<u64, ActiveClient> = HashMap::new();
 
     loop {
         // 1. Приём новых заданий из очереди
         // Если батч пуст — блокируемся на recv() с 0% нагрузки на CPU в простое.
         // Если в батче есть активные генерации — опрашиваем через try_recv().
-        let next_job = if active.is_empty() {
+        let has_pending = model_state.as_ref().is_some_and(|s| s.engine.has_pending());
+        let next_job = if !has_pending {
             match jobs.recv() {
                 Ok(j) => Some(j),
                 Err(_) => break, // канал закрыт, сервер выключается
@@ -220,43 +228,68 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initi
         if let Some(job) = next_job {
             match job {
                 Job::SetModel { path, reply } => {
-                    // Отменяем все активные генерации на старой модели
-                    for req in active.drain(..) {
-                        chat.finish(req.id, Some("модель была переключена".into()));
+                    if let Some(state) = &mut model_state {
+                        state.engine.cancel_all();
+                    }
+                    for (id, _) in clients.drain() {
+                        chat.finish(id, Some("модель была переключена".into()));
                     }
                     chat.active_count.store(0, Ordering::Relaxed);
-                    let result = load(&path).map(|m| {
+                    let result = load(&path).map(|state| {
                         *chat.model_path.lock().unwrap() = Some(path.clone());
-                        model_box = Some(m);
+                        model_state = Some(state);
                     });
                     let _ = reply.send(result);
                 }
                 Job::Cancel { id } => {
-                    if let Some(pos) = active.iter().position(|r| r.id == id) {
-                        let req = active.remove(pos);
-                        chat.finish(req.id, Some("генерация отменена".into()));
-                        chat.active_count.store(active.len(), Ordering::Relaxed);
+                    if let Some(state) = &mut model_state {
+                        state.engine.cancel_request(id);
+                    }
+                    if clients.remove(&id).is_some() {
+                        chat.finish(id, Some("генерация отменена".into()));
+                        let pending_count = model_state.as_ref().map_or(0, |s| s.engine.running_count() + s.engine.waiting_count());
+                        chat.active_count.store(pending_count, Ordering::Relaxed);
                     }
                 }
                 Job::CancelAll => {
-                    for req in active.drain(..) {
-                        chat.finish(req.id, Some("генерация отменена".into()));
+                    if let Some(state) = &mut model_state {
+                        state.engine.cancel_all();
+                    }
+                    for (id, _) in clients.drain() {
+                        chat.finish(id, Some("генерация отменена".into()));
                     }
                     chat.active_count.store(0, Ordering::Relaxed);
                 }
                 Job::Ask { id } => {
                     let question = chat.history.lock().unwrap().iter().find(|m| m.id == id).map(|m| m.question.clone());
                     if let Some(question) = question {
-                        match &model_box {
+                        match &mut model_state {
                             None => {
                                 chat.finish(id, Some("модель не загружена: выберите её на вкладке «Модели»".to_string()));
                             }
-                            Some(own_box) => {
-                                let own: &'static OwnModel = unsafe { std::mem::transmute(&**own_box) };
+                            Some(state) => {
+                                let own: &'static OwnModel = unsafe { std::mem::transmute(&*state.own) };
                                 match prepare_request(&chat, id, &question, own, &index) {
-                                    Ok(Some(req)) => {
-                                        active.push(req);
-                                        chat.active_count.store(active.len(), Ordering::Relaxed);
+                                    Ok(Some((prompt_ids, eot))) => {
+                                        let params = SamplingParams {
+                                            max_new_tokens: state.own.max_answer_tokens,
+                                            stop_tokens: eot.into_iter().collect(),
+                                            temperature: 0.0,
+                                        };
+                                        match state.engine.try_add_request_with_id(id, &prompt_ids, params) {
+                                            Ok(()) => {
+                                                clients.insert(id, ActiveClient {
+                                                    out_tokens: Vec::new(),
+                                                    pending: Vec::new(),
+                                                    _started_at: Instant::now(),
+                                                });
+                                                let pending_count = state.engine.running_count() + state.engine.waiting_count();
+                                                chat.active_count.store(pending_count, Ordering::Relaxed);
+                                            }
+                                            Err(e) => {
+                                                chat.finish(id, Some(e));
+                                            }
+                                        }
                                     }
                                     Ok(None) => {} // Запрос уже завершён (например, отказ Answerer::refuses)
                                     Err(e) => {
@@ -270,72 +303,71 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initi
             }
         }
 
-        if active.is_empty() {
-            continue;
-        }
-
-        // 2. Итерационный шаг декодирования (1 токен для каждого активного запроса)
-        let Some(own_box) = &model_box else {
-            active.clear();
-            chat.active_count.store(0, Ordering::Relaxed);
+        // 2. Итерационный шаг непрерывного планировщика (Continuous Batching)
+        let Some(state) = &mut model_state else {
             continue;
         };
-        let own: &OwnModel = own_box;
-
-        let mut finished_indices = Vec::new();
-
-        for (idx, req) in active.iter_mut().enumerate() {
-            let next_tok = greedy_no_repeat(&req.cur_logits, &req.out_tokens);
-
-            // Детекция многотокенного зацикливания (период от 2 до 8 токенов повторен 3 раза подряд)
-            let is_looping = req.out_tokens.len() >= 12 && (2..=8).any(|period| {
-                let n = req.out_tokens.len();
-                if n < 3 * period {
-                    return false;
-                }
-                let tail = &req.out_tokens[n - period..];
-                let mid = &req.out_tokens[n - 2 * period..n - period];
-                let prev = &req.out_tokens[n - 3 * period..n - 2 * period];
-                tail == mid && mid == prev
-            });
-
-            if Some(next_tok) == req.stop || req.out_tokens.len() >= req.max_tokens || is_looping {
-                // Сброс остатка UTF-8 буфера
-                if !req.pending.is_empty() {
-                    let text = String::from_utf8_lossy(&req.pending).into_owned();
-                    chat.update(req.id, ChatEvent::Token { id: req.id, text: text.clone() }, |m| m.answer.push_str(&text));
-                    req.pending.clear();
-                }
-                chat.finish(req.id, None);
-                finished_indices.push(idx);
-                continue;
-            }
-
-            req.out_tokens.push(next_tok);
-            chat.total_tokens.fetch_add(1, Ordering::Relaxed);
-
-            // UTF-8 защита многобайтовых символов
-            req.pending.extend_from_slice(own.tok.token_bytes(next_tok as u32));
-            let valid = match std::str::from_utf8(&req.pending) {
-                Ok(s) => s.len(),
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                Err(_) => req.pending.len(),
-            };
-            if valid > 0 {
-                let text = String::from_utf8_lossy(&req.pending[..valid]).into_owned();
-                req.pending.drain(..valid);
-                chat.update(req.id, ChatEvent::Token { id: req.id, text: text.clone() }, |m| m.answer.push_str(&text));
-            }
-
-            // Прямой шаг генерации 1 токена с KV-кэшем
-            req.cur_logits = req.session.feed(&[next_tok]);
+        if !state.engine.has_pending() {
+            continue;
         }
 
-        // Удаление завершившихся запросов (с конца вектора)
-        for idx in finished_indices.into_iter().rev() {
-            active.swap_remove(idx);
+        let step_outputs = state.engine.step();
+        for out in step_outputs {
+            let id = out.id;
+            if let Some(tok) = out.token {
+                chat.total_tokens.fetch_add(1, Ordering::Relaxed);
+                if let Some(client) = clients.get_mut(&id) {
+                    client.out_tokens.push(tok);
+                    client.pending.extend_from_slice(state.own.tok.token_bytes(tok as u32));
+                    let valid = match std::str::from_utf8(&client.pending) {
+                        Ok(s) => s.len(),
+                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                        Err(_) => client.pending.len(),
+                    };
+                    if valid > 0 {
+                        let text = String::from_utf8_lossy(&client.pending[..valid]).into_owned();
+                        client.pending.drain(..valid);
+                        chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
+                    }
+
+                    // Детекция многотокенного зацикливания (период от 2 до 8 токенов повторен 3 раза подряд)
+                    let is_looping = client.out_tokens.len() >= 12 && (2..=8).any(|period| {
+                        let n = client.out_tokens.len();
+                        if n < 3 * period {
+                            return false;
+                        }
+                        let tail = &client.out_tokens[n - period..];
+                        let mid = &client.out_tokens[n - 2 * period..n - period];
+                        let prev = &client.out_tokens[n - 3 * period..n - 2 * period];
+                        tail == mid && mid == prev
+                    });
+
+                    if is_looping {
+                        state.engine.cancel_request(id);
+                        if !client.pending.is_empty() {
+                            let text = String::from_utf8_lossy(&client.pending).into_owned();
+                            chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
+                        }
+                        chat.finish(id, None);
+                        clients.remove(&id);
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(_reason) = out.finish_reason {
+                if let Some(mut client) = clients.remove(&id) {
+                    if !client.pending.is_empty() {
+                        let text = String::from_utf8_lossy(&client.pending).into_owned();
+                        chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
+                        client.pending.clear();
+                    }
+                }
+                chat.finish(id, None);
+            }
         }
-        chat.active_count.store(active.len(), Ordering::Relaxed);
+        let pending_count = state.engine.running_count() + state.engine.waiting_count();
+        chat.active_count.store(pending_count, Ordering::Relaxed);
     }
 }
 
@@ -515,6 +547,8 @@ fn canonicalize_for_model(question: &str, normalized: &str, hits: &[tl_rag::Hit]
     format!("[ru] {normalized}")
 }
 
+type PreparedRequest = Option<(Vec<usize>, Option<usize>)>;
+
 /// Поиск, сборка промпта и префилл (инициализация сессии).
 fn prepare_request(
     chat: &Chat,
@@ -522,7 +556,7 @@ fn prepare_request(
     question: &str,
     own: &'static OwnModel,
     index: &Mutex<Index>,
-) -> Result<Option<ActiveRequest>, String> {
+) -> Result<PreparedRequest, String> {
     // 0. Проверка системных инструментов агента (Tool Calling)
     let tool_call = SystemTool::parse(question).or_else(|| {
         let t = question.trim();
@@ -657,23 +691,196 @@ fn prepare_request(
         m.graph_relations = graph_relations;
     });
 
-    // Инициализация KV-кэша и префилл промпта
+    // Подготовка токенов для Continuous Batching
     let eot = own.tok.special_id("<|endoftext|>").map(|t| t as usize);
     let ids: Vec<usize> = own.tok.encode(&prompt).into_iter().map(|t| t as usize).collect();
-    let mut session = match &own.backend {
-        ModelBackend::Full(m) => ActiveSession::Full(Session::new(m)),
-        ModelBackend::Quant(qm) => ActiveSession::Quant(QuantizedSession::new(qm)),
-    };
-    let cur_logits = session.feed(&ids);
 
-    Ok(Some(ActiveRequest {
-        id,
-        session,
-        out_tokens: Vec::new(),
-        cur_logits,
-        pending: Vec::new(),
-        max_tokens: own.max_answer_tokens,
-        stop: eot,
-        _started_at: Instant::now(),
-    }))
+    Ok(Some((ids, eot)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn test_chat_history_bounds_and_disk_save() {
+        let (tx, _rx) = broadcast::channel(16);
+        let tmp_path = std::env::temp_dir().join("test_chat_hist.jsonl");
+        if tmp_path.exists() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+
+        let (chat, max_id) = Chat::new_with_storage(tx, Some(tmp_path.clone()), 3);
+        assert_eq!(max_id, 0);
+
+        for i in 1..=5 {
+            chat.push(ChatMessage {
+                id: i,
+                question: format!("Q{i}"),
+                answer: format!("A{i}"),
+                normalized: String::new(),
+                sources: Vec::new(),
+                prompt: String::new(),
+                model: String::new(),
+                error: None,
+                done: true,
+                graph_relations: Vec::new(),
+            });
+        }
+
+        // Длина истории ограничена max_history = 3
+        assert_eq!(chat.history.lock().unwrap().len(), 3);
+        assert_eq!(chat.history.lock().unwrap().first().unwrap().id, 3);
+        assert_eq!(chat.history.lock().unwrap().last().unwrap().id, 5);
+
+        // Сохранение и повторная загрузка с диска
+        chat.save_to_disk();
+        let (tx2, _rx2) = broadcast::channel(16);
+        let (reopened, max_id2) = Chat::new_with_storage(tx2, Some(tmp_path.clone()), 3);
+        assert_eq!(max_id2, 5);
+        assert_eq!(reopened.history.lock().unwrap().len(), 3);
+
+        reopened.clear();
+        assert_eq!(reopened.history.lock().unwrap().len(), 0);
+        assert!(!tmp_path.exists());
+    }
+
+    #[test]
+    fn test_continuous_batching_worker_multiclient_streaming_and_cancel() {
+        // Создаем временную тестовую модель, совместимую с arknights-ru-4k.bpe (vocab_size 4096)
+        let cfg = tl_model::Config {
+            vocab_size: 4096,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 2,
+            n_kv_heads: 2,
+            d_ff: 64,
+            max_seq_len: 64,
+            rope_base: 10000.0,
+            norm_eps: 1e-5,
+            final_logit_soft_cap: None,
+            attn_logit_soft_cap: None,
+            copy_head: false,
+            qkv_bias: false,
+            rope_scaling: None,
+        };
+        let mut rng = tl_tensor::Rng::new(9988);
+        let model = tl_model::Model::new(cfg, &mut rng);
+        let model_path = std::env::temp_dir().join("web_test_cb_model.tlm");
+        model.save(&model_path).unwrap();
+
+        let (events_tx, mut events_rx) = broadcast::channel(128);
+        let chat = Arc::new(Chat::new(events_tx));
+        let (jobs_tx, jobs_rx) = mpsc::channel();
+        let index = Arc::new(Mutex::new(Index::open(resolve_path("data/store")).unwrap()));
+
+        let chat_clone = chat.clone();
+        let path_str = model_path.display().to_string();
+        let worker_handle = std::thread::spawn(move || {
+            run(chat_clone, jobs_rx, index, Some(path_str));
+        });
+
+        // Добавляем 2 параллельных вопроса в историю чата
+        chat.push(ChatMessage {
+            id: 101,
+            question: "Скади".to_string(),
+            answer: String::new(),
+            normalized: String::new(),
+            sources: Vec::new(),
+            prompt: String::new(),
+            model: String::new(),
+            error: None,
+            done: false,
+            graph_relations: Vec::new(),
+        });
+        chat.push(ChatMessage {
+            id: 102,
+            question: "Амия".to_string(),
+            answer: String::new(),
+            normalized: String::new(),
+            sources: Vec::new(),
+            prompt: String::new(),
+            model: String::new(),
+            error: None,
+            done: false,
+            graph_relations: Vec::new(),
+        });
+
+        // Запускаем оба запроса одновременно в Continuous Batch
+        jobs_tx.send(Job::Ask { id: 101 }).unwrap();
+        jobs_tx.send(Job::Ask { id: 102 }).unwrap();
+
+        let mut done_101 = false;
+        let mut done_102 = false;
+        let mut tokens_101 = 0;
+        let mut tokens_102 = 0;
+
+        let start = Instant::now();
+        while (!done_101 || !done_102) && start.elapsed() < std::time::Duration::from_secs(5) {
+            if let Ok(event) = events_rx.try_recv() {
+                match event {
+                    ChatEvent::Token { id, .. } => {
+                        if id == 101 {
+                            tokens_101 += 1;
+                        } else if id == 102 {
+                            tokens_102 += 1;
+                        }
+                    }
+                    ChatEvent::Done(msg) => {
+                        if msg.id == 101 {
+                            done_101 = true;
+                        } else if msg.id == 102 {
+                            done_102 = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        assert!(done_101, "Запрос 101 должен завершиться через continuous batch");
+        assert!(done_102, "Запрос 102 должен завершиться через continuous batch");
+        assert!(tokens_101 > 0, "Запрос 101 должен сгенерировать токен(ы)");
+        assert!(tokens_102 > 0, "Запрос 102 должен сгенерировать токен(ы)");
+
+        // Проверяем отмену запроса на ходу
+        chat.push(ChatMessage {
+            id: 103,
+            question: "Долгий вопрос для отмены".to_string(),
+            answer: String::new(),
+            normalized: String::new(),
+            sources: Vec::new(),
+            prompt: String::new(),
+            model: String::new(),
+            error: None,
+            done: false,
+            graph_relations: Vec::new(),
+        });
+        jobs_tx.send(Job::Ask { id: 103 }).unwrap();
+        // Сразу посылаем отмену
+        jobs_tx.send(Job::Cancel { id: 103 }).unwrap();
+
+        let mut cancelled_103 = false;
+        let start_cancel = Instant::now();
+        while !cancelled_103 && start_cancel.elapsed() < std::time::Duration::from_secs(3) {
+            if let Ok(event) = events_rx.try_recv() {
+                if let ChatEvent::Done(msg) = event {
+                    if msg.id == 103 {
+                        cancelled_103 = true;
+                    }
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(cancelled_103, "Отменённый запрос 103 должен завершиться");
+
+        // Закрываем канал заданий и корректно завершаем поток worker
+        drop(jobs_tx);
+        worker_handle.join().unwrap();
+        assert_eq!(chat.active_count.load(Ordering::Relaxed), 0);
+    }
 }

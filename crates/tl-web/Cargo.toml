@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 tl-web-api = { path = "../tl-web-api" }
 tl-data = { path = "../tl-data" }
+tl-tensor = { path = "../tl-tensor" }
 tl-rag = { path = "../tl-rag" }
 tl-model = { path = "../tl-model" }
 tl-tokenizer = { path = "../tl-tokenizer" }

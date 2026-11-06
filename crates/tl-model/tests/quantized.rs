@@ -727,3 +727,50 @@ fn test_model_id_auto_memoization_and_invalidation() {
     let recomputed_q_id = qmodel.model_id();
     assert_eq!(recomputed_q_id, q_id);
 }
+
+#[test]
+fn quantized_model_paged_step_matches_standard_step() {
+    use tl_model::{BlockPool, PagedKvCache};
+
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(4242));
+    let qmodel = QuantizedModel::from_model(&model);
+
+    let prompt = vec![3, 7, 19, 23, 41];
+
+    // 1. Стандартный пошаговый инференс через KvCache
+    let mut std_cache = tl_model::KvCache::new(&cfg);
+    let mut std_logits = vec![0.0f32; cfg.vocab_size];
+    for (pos, &tok) in prompt.iter().enumerate() {
+        qmodel.forward_step(tok, &mut std_cache, pos, &mut std_logits);
+    }
+
+    // 2. Пошаговый инференс через PagedKvCache и BlockPool
+    let mut pool = BlockPool::new(16, 4, cfg.actual_n_kv_heads(), cfg.head_dim());
+    let mut paged_cache = PagedKvCache::new(&cfg, 4);
+    let mut paged_logits = vec![0.0f32; cfg.vocab_size];
+    for &tok in &prompt {
+        qmodel.forward_paged_step(tok, &mut paged_cache, &mut pool, &mut paged_logits);
+    }
+
+    assert_eq!(paged_cache.len(), prompt.len());
+    for (i, (&s, &p)) in std_logits.iter().zip(&paged_logits).enumerate() {
+        assert!(
+            (s - p).abs() < 1e-5,
+            "quantized paged logit mismatch at {i}: standard {s} vs paged {p}"
+        );
+    }
+
+    // 3. Также проверяем через PagedForwardModel типаж
+    use tl_model::PagedForwardModel;
+    let mut pool_trait = BlockPool::new(16, 4, cfg.actual_n_kv_heads(), cfg.head_dim());
+    let mut paged_cache_trait = PagedKvCache::new(&cfg, 4);
+    let mut trait_logits = Vec::new();
+    for &tok in &prompt {
+        trait_logits = PagedForwardModel::forward_paged_step(&qmodel, tok, &mut paged_cache_trait, &mut pool_trait);
+    }
+    assert_eq!(trait_logits.len(), paged_logits.len());
+    for (i, (&t, &p)) in trait_logits.iter().zip(&paged_logits).enumerate() {
+        assert_eq!(t, p, "PagedForwardModel trait mismatch at {i}");
+    }
+}

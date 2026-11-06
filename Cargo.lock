@@ -828,6 +828,7 @@ dependencies = [
  "tl-data",
  "tl-model",
  "tl-rag",
+ "tl-tensor",
  "tl-tokenizer",
  "tl-train",
  "tl-web-api",

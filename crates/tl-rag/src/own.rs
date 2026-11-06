@@ -1,7 +1,7 @@
 //! Своя модель как отвечающий. Промпт строится ровно так же, как в обучающих парах
 //! (`tl-rag make-qa`): сжатые источники, нумерация, спецтокены.
 
-use tl_model::{Config, Model, QuantizedModel};
+use tl_model::{BlockPool, Config, Model, PagedForwardModel, PagedKvCache, QuantizedModel};
 use tl_tokenizer::Tokenizer;
 
 use crate::index::Hit;
@@ -14,6 +14,26 @@ const ANSWER_RESERVE: usize = 96;
 pub enum ModelBackend {
     Full(Model),
     Quant(QuantizedModel),
+}
+
+impl PagedForwardModel for ModelBackend {
+    fn config(&self) -> &Config {
+        match self {
+            Self::Full(m) => &m.cfg,
+            Self::Quant(m) => &m.cfg,
+        }
+    }
+
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32> {
+        match self {
+            Self::Full(m) => m.forward_paged_step(tok, cache, pool),
+            Self::Quant(m) => {
+                let mut logits = vec![0.0f32; m.cfg.vocab_size];
+                m.forward_paged_step(tok, cache, pool, &mut logits);
+                logits
+            }
+        }
+    }
 }
 
 pub struct OwnModel {
@@ -66,23 +86,40 @@ impl OwnModel {
             (ModelBackend::Full(m), v)
         };
 
-        let tok_path = if (model_path.contains("multilingual") || model_path.contains("1.5b") || model_path.contains("amiya-1.5b"))
-            && std::path::Path::new("data/models/arknights-multilingual-8k.bpe").exists()
-        {
-            "data/models/arknights-multilingual-8k.bpe"
-        } else if vocab_size == 8192 && std::path::Path::new("data/models/arknights-v3-8k.bpe").exists() {
-            "data/models/arknights-v3-8k.bpe"
-        } else if vocab_size == 8192 && std::path::Path::new("data/models/arknights-multilingual-8k.bpe").exists() {
-            "data/models/arknights-multilingual-8k.bpe"
-        } else if std::path::Path::new("data/models/arknights-ru-4k.bpe").exists() {
-            "data/models/arknights-ru-4k.bpe"
-        } else {
-            "data/models/tokenizer.bpe"
+        let find_file = |rel: &str| -> Option<std::path::PathBuf> {
+            let p = std::path::Path::new(rel);
+            if p.exists() {
+                return Some(p.to_path_buf());
+            }
+            let p2 = std::path::Path::new("../../").join(rel);
+            if p2.exists() {
+                return Some(p2);
+            }
+            let p3 = std::path::Path::new("../").join(rel);
+            if p3.exists() {
+                return Some(p3);
+            }
+            None
         };
-        let tok = Tokenizer::load(tok_path)?;
+
+        let tok_path = if (model_path.contains("multilingual") || model_path.contains("1.5b") || model_path.contains("amiya-1.5b"))
+            && find_file("data/models/arknights-multilingual-8k.bpe").is_some()
+        {
+            find_file("data/models/arknights-multilingual-8k.bpe").unwrap()
+        } else if vocab_size == 8192 && find_file("data/models/arknights-v3-8k.bpe").is_some() {
+            find_file("data/models/arknights-v3-8k.bpe").unwrap()
+        } else if vocab_size == 8192 && find_file("data/models/arknights-multilingual-8k.bpe").is_some() {
+            find_file("data/models/arknights-multilingual-8k.bpe").unwrap()
+        } else if let Some(p) = find_file("data/models/arknights-ru-4k.bpe") {
+            p
+        } else {
+            find_file("data/models/tokenizer.bpe").unwrap_or_else(|| std::path::PathBuf::from("data/models/tokenizer.bpe"))
+        };
+        let tok = Tokenizer::load(&tok_path)?;
         if vocab_size != tok.vocab_size() {
             return Err(format!(
-                "model {model_path} has vocab {vocab_size} but tokenizer {tok_path} has {}",
+                "model {model_path} has vocab {vocab_size} but tokenizer {} has {}",
+                tok_path.display(),
                 tok.vocab_size()
             )
             .into());

@@ -13,7 +13,55 @@
 
 use std::collections::VecDeque;
 
-use crate::{greedy_no_repeat, BlockPool, Model, PagedKvCache, DEFAULT_BLOCK_SIZE};
+use crate::{greedy_no_repeat, BlockPool, Config, Model, PagedKvCache, QuantizedModel, DEFAULT_BLOCK_SIZE};
+
+/// Общий типаж для моделей, поддерживающих пошаговый инференс со страничным KV-кэшем.
+pub trait PagedForwardModel {
+    fn config(&self) -> &Config;
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32>;
+}
+
+impl PagedForwardModel for Model {
+    fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32> {
+        self.forward_paged_step(tok, cache, pool)
+    }
+}
+
+impl PagedForwardModel for QuantizedModel {
+    fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32> {
+        let mut logits = vec![0.0f32; self.cfg.vocab_size];
+        self.forward_paged_step(tok, cache, pool, &mut logits);
+        logits
+    }
+}
+
+impl<M: PagedForwardModel + ?Sized> PagedForwardModel for &M {
+    fn config(&self) -> &Config {
+        (**self).config()
+    }
+
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32> {
+        (**self).forward_paged_step(tok, cache, pool)
+    }
+}
+
+impl<M: PagedForwardModel + ?Sized> PagedForwardModel for Box<M> {
+    fn config(&self) -> &Config {
+        (**self).config()
+    }
+
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32> {
+        (**self).forward_paged_step(tok, cache, pool)
+    }
+}
 
 /// Причина завершения генерации последовательности.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +128,8 @@ pub struct StepOutput {
 }
 
 /// Движок непрерывного батчинга (Continuous Batching Engine).
-pub struct ContinuousBatchEngine<'m> {
-    pub model: &'m Model,
+pub struct ContinuousBatchEngine<'m, M: PagedForwardModel + ?Sized = Model> {
+    pub model: &'m M,
     pub pool: BlockPool,
     pub block_size: usize,
     pub max_batch_size: usize,
@@ -93,16 +141,16 @@ pub struct ContinuousBatchEngine<'m> {
     next_id: u64,
 }
 
-impl<'m> ContinuousBatchEngine<'m> {
+impl<'m, M: PagedForwardModel + ?Sized> ContinuousBatchEngine<'m, M> {
     /// Создаёт движок с заданным пулом блоков и максимальным размером батча.
     pub fn new(
-        model: &'m Model,
+        model: &'m M,
         num_blocks: usize,
         block_size: usize,
         max_batch_size: usize,
     ) -> Self {
-        let n_kv = model.cfg.actual_n_kv_heads();
-        let head_dim = model.cfg.head_dim();
+        let n_kv = model.config().actual_n_kv_heads();
+        let head_dim = model.config().head_dim();
         let pool = BlockPool::new(num_blocks, block_size, n_kv, head_dim);
         ContinuousBatchEngine {
             model,
@@ -118,19 +166,16 @@ impl<'m> ContinuousBatchEngine<'m> {
     }
 
     /// Конструктор с параметрами по умолчанию (1024 блока по 16 токенов, до 16 запросов одновременно).
-    pub fn with_defaults(model: &'m Model) -> Self {
+    pub fn with_defaults(model: &'m M) -> Self {
         Self::new(model, 1024, DEFAULT_BLOCK_SIZE, 16)
     }
 
-    /// Безопасно добавляет новый запрос в очередь или возвращает ошибку при некорректном промпте.
-    pub fn try_add_request(&mut self, prompt: &[usize], params: SamplingParams) -> Result<u64, String> {
+    /// Безопасно добавляет запрос с явно заданным идентификатором (например, ID сообщения в чате).
+    pub fn try_add_request_with_id(&mut self, id: u64, prompt: &[usize], params: SamplingParams) -> Result<(), String> {
         if prompt.is_empty() {
             return Err("prompt must not be empty".to_string());
         }
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let cache = PagedKvCache::new(&self.model.cfg, self.block_size);
+        let cache = PagedKvCache::new(self.model.config(), self.block_size);
         let seq = Sequence {
             id,
             prompt: prompt.to_vec(),
@@ -141,12 +186,50 @@ impl<'m> ContinuousBatchEngine<'m> {
             last_logits: None,
         };
         self.waiting.push_back(seq);
+        Ok(())
+    }
+
+    /// Безопасно добавляет новый запрос в очередь с автоматической генерацией ID.
+    pub fn try_add_request(&mut self, prompt: &[usize], params: SamplingParams) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.try_add_request_with_id(id, prompt, params)?;
         Ok(id)
     }
 
     /// Добавляет новый запрос в очередь и возвращает его уникальный числовой идентификатор.
     pub fn add_request(&mut self, prompt: &[usize], params: SamplingParams) -> u64 {
         self.try_add_request(prompt, params).expect("add_request failed")
+    }
+
+    /// Отменяет запрос и немедленно освобождает его занятые страницы памяти обратно в BlockPool.
+    pub fn cancel_request(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.waiting.iter().position(|s| s.id == id) {
+            let mut seq = self.waiting.remove(pos).unwrap();
+            seq.cache.release(&mut self.pool);
+            return true;
+        }
+        if let Some(pos) = self.running.iter().position(|s| s.id == id) {
+            let mut seq = self.running.remove(pos);
+            seq.cache.release(&mut self.pool);
+            return true;
+        }
+        false
+    }
+
+    /// Отменяет все ожидающие и активные запросы, освобождая все страницы в BlockPool.
+    pub fn cancel_all(&mut self) {
+        for mut seq in self.waiting.drain(..) {
+            seq.cache.release(&mut self.pool);
+        }
+        for mut seq in self.running.drain(..) {
+            seq.cache.release(&mut self.pool);
+        }
+    }
+
+    /// Забирает и очищает завершённые последовательности из памяти.
+    pub fn drain_finished(&mut self) -> Vec<Sequence> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Возвращает число запросов в очереди ожидания.
@@ -304,6 +387,12 @@ impl<'m> ContinuousBatchEngine<'m> {
             }
         }
         self.running = still_running;
+
+        // Ограничиваем историю завершённых запросов в RAM для серверов 24/7 (O(1) RAM)
+        if self.finished.len() > 128 {
+            let drop_count = self.finished.len() - 128;
+            self.finished.drain(0..drop_count);
+        }
 
         outputs
     }

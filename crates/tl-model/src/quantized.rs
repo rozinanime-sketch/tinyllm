@@ -16,7 +16,7 @@ use crate::checkpoint::{
     read_header, read_string, read_u32, CheckpointError, VERSION_MIXED, VERSION_Q3, VERSION_Q4,
 };
 use crate::copy::CopyHead;
-use crate::{CachedModelId, Config, KvCache, Model};
+use crate::{BlockPool, CachedModelId, Config, KvCache, Model, PagedKvCache};
 
 /// Универсальная квантованная матрица любого формата (Q4_0, Q4_K, Q3_K, Q6_K).
 #[allow(non_camel_case_types)]
@@ -676,6 +676,139 @@ impl QuantizedModel {
                         }
                     }
                 }
+
+                // 6. Выходная проекция Wo
+                block.wo.matvec(&sc.attn_out, &mut sc.norm_buf);
+                let mut attn_energy = 0.0f32;
+                let mut x_energy = 0.0f32;
+                for i in 0..d {
+                    attn_energy += sc.norm_buf[i] * sc.norm_buf[i];
+                    x_energy += sc.x[i] * sc.x[i];
+                    sc.x[i] += sc.norm_buf[i];
+                }
+
+                // Динамический байпас FFN (адаптивная жизнеспособность)
+                let vitality = (attn_energy / x_energy.max(1e-6)).sqrt();
+                if vitality >= self.bypass_tau {
+                    // 7. RMSNorm перед FFN
+                    Self::rms_norm_inplace(&sc.x, &block.ffn_norm, self.cfg.norm_eps, &mut sc.norm_buf);
+
+                    // 8. SwiGLU FFN
+                    block.w_gate.matvec(&sc.norm_buf, &mut sc.ffn_gate);
+                    block.w_up.matvec(&sc.norm_buf, &mut sc.ffn_up);
+
+                    for i in 0..self.cfg.d_ff {
+                        let g = sc.ffn_gate[i];
+                        let silu = if g >= 10.0 {
+                            g
+                        } else if g <= -10.0 {
+                            0.0
+                        } else {
+                            g / (1.0 + (-g).exp())
+                        };
+                        sc.ffn_swiglu[i] = silu * sc.ffn_up[i];
+                    }
+
+                    block.w_down.matvec(&sc.ffn_swiglu, &mut sc.ffn_down);
+                    for i in 0..d {
+                        sc.x[i] += sc.ffn_down[i];
+                    }
+                }
+            }
+
+            // Финальный RMSNorm
+            Self::rms_norm_inplace(&sc.x, &self.norm, self.cfg.norm_eps, &mut sc.norm_buf);
+
+            // Проекция в словарь
+            self.lm_head.matvec(&sc.norm_buf, out_logits);
+
+            if let Some(cap) = self.cfg.final_logit_soft_cap {
+                if cap > 0.0 {
+                    for l in out_logits.iter_mut() {
+                        *l = (*l / cap).tanh() * cap;
+                    }
+                }
+            }
+
+            if let Some(copy) = &self.copy {
+                let h = Tensor::from_vec(sc.norm_buf.clone(), &[1, 1, d]);
+                let h_last = Tensor::from_vec(sc.norm_buf.clone(), &[1, d]);
+                copy.append(&h, &[tok], &mut cache.copy);
+                let mixed = copy.last(&h_last, out_logits, &cache.copy);
+                out_logits.copy_from_slice(&mixed);
+            }
+        });
+    }
+
+    /// Один шаг инференса для одного токена с использованием PagedAttention и общего пула страниц.
+    pub fn forward_paged_step(
+        &self,
+        tok: usize,
+        cache: &mut PagedKvCache,
+        pool: &mut BlockPool,
+        out_logits: &mut [f32],
+    ) {
+        use std::cell::RefCell;
+        thread_local! {
+            static SCRATCH: RefCell<StepScratch> = RefCell::new(StepScratch::default());
+        }
+
+        let d = self.cfg.d_model;
+        let dh = self.cfg.head_dim();
+        let h_q = self.cfg.n_heads;
+        let h_kv = self.cfg.actual_n_kv_heads();
+
+        SCRATCH.with(|sc_cell| {
+            let mut sc = sc_cell.borrow_mut();
+            if sc.x.len() != d
+                || sc.ffn_gate.len() != self.cfg.d_ff
+                || sc.k.len() != h_kv * dh
+                || sc.attn_out.len() != d
+            {
+                sc.x.resize(d, 0.0);
+                sc.norm_buf.resize(d, 0.0);
+                sc.q.resize(d, 0.0);
+                sc.k.resize(h_kv * dh, 0.0);
+                sc.v.resize(h_kv * dh, 0.0);
+                sc.attn_out.resize(d, 0.0);
+                sc.ffn_gate.resize(self.cfg.d_ff, 0.0);
+                sc.ffn_up.resize(self.cfg.d_ff, 0.0);
+                sc.ffn_swiglu.resize(self.cfg.d_ff, 0.0);
+                sc.ffn_down.resize(d, 0.0);
+            }
+
+            let sc = &mut *sc;
+            let emb_offset = tok * d;
+            sc.x.copy_from_slice(&self.tok_emb[emb_offset..emb_offset + d]);
+
+            for (l_idx, block) in self.blocks.iter().enumerate() {
+                // 1. RMSNorm перед вниманием
+                Self::rms_norm_inplace(&sc.x, &block.attn_norm, self.cfg.norm_eps, &mut sc.norm_buf);
+
+                // 2. Wq, Wk, Wv через квантованные matvec
+                block.wq.matvec(&sc.norm_buf, &mut sc.q);
+                block.wk.matvec(&sc.norm_buf, &mut sc.k);
+                block.wv.matvec(&sc.norm_buf, &mut sc.v);
+
+                // 3. RoPE поворот по абсолютной позиции слоя
+                let pos = cache.layers[l_idx].absolute_position;
+                self.apply_rope_heads(&mut sc.q, pos, h_q, dh);
+                self.apply_rope_heads(&mut sc.k, pos, h_kv, dh);
+
+                // 4. Запись k и v в страничный кэш слоя
+                cache.layers[l_idx].append_token(pool, &sc.k, &sc.v);
+
+                // 5. Внимание по PagedAttention
+                crate::paged::paged_attention_decode_step(
+                    &sc.q,
+                    &cache.layers[l_idx],
+                    pool,
+                    h_q,
+                    h_kv,
+                    dh,
+                    self.cfg.attn_logit_soft_cap,
+                    &mut sc.attn_out,
+                );
 
                 // 6. Выходная проекция Wo
                 block.wo.matvec(&sc.attn_out, &mut sc.norm_buf);
