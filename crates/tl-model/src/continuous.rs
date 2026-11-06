@@ -1,0 +1,304 @@
+//! Continuous Batching Engine: динамическое управление запросами и параллельный инференс
+//! с виртуальной страничной памятью KV-кэша ([`PagedKvCache`] и [`BlockPool`]).
+//!
+//! # Архитектура и принципы:
+//! 1. **Динамический прием запросов**: Новые запросы поступают в очередь и начинают
+//!    обрабатываться на ближайшей итерации без ожидания завершения текущего батча.
+//! 2. **Немедленное освобождение памяти**: При получении стоп-токена или исчерпании `max_new_tokens`
+//!    страницы памяти последовательности немедленно возвращаются в общий [`BlockPool`].
+//! 3. **Разнородный батч без выравнивания (No Padding)**: Запросы с разной длиной промпта и
+//!    разной скоростью вывода обслуживаются совместно без лишних вычислений.
+//! 4. **Chunked Prefill**: Обработка длинных промптов разбивается на порции (чанги),
+//!    предотвращая «замирание» (latency spike) для уже генерирующих последовательностей.
+
+use std::collections::VecDeque;
+
+use crate::{greedy_no_repeat, BlockPool, Model, PagedKvCache, DEFAULT_BLOCK_SIZE};
+
+/// Причина завершения генерации последовательности.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    /// Достигнут лимит токенов генерации (`max_new_tokens`).
+    Length,
+    /// Сгенерирован стоп-токен (например, EOS или `<|endoftext|>`).
+    Stop(usize),
+}
+
+/// Параметры генерации для отдельного запроса.
+#[derive(Clone, Debug)]
+pub struct SamplingParams {
+    /// Максимальное число генерируемых токенов.
+    pub max_new_tokens: usize,
+    /// Набор стоп-токенов, завершающих вывод.
+    pub stop_tokens: Vec<usize>,
+    /// Температура сэмплирования (0.0 — жадный выбор наиболее вероятного токена).
+    pub temperature: f32,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        SamplingParams {
+            max_new_tokens: 128,
+            stop_tokens: Vec::new(),
+            temperature: 0.0,
+        }
+    }
+}
+
+/// Текущая фаза выполнения запроса.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SequencePhase {
+    /// Ожидает в очереди при нехватке свободных страниц в `BlockPool`.
+    Waiting,
+    /// Обработка промпта (prefill). Значение — индекс следующего необработанного токена промпта.
+    Prefill(usize),
+    /// Пошаговая авторегрессионная генерация новых токенов (decode).
+    Decode,
+    /// Генерация успешно завершена.
+    Finished(FinishReason),
+}
+
+/// Состояние последовательности (запроса) внутри движка.
+pub struct Sequence {
+    pub id: u64,
+    pub prompt: Vec<usize>,
+    pub output: Vec<usize>,
+    pub cache: PagedKvCache,
+    pub params: SamplingParams,
+    pub phase: SequencePhase,
+    pub last_logits: Option<Vec<f32>>,
+}
+
+/// Результат одного шага планировщика для конкретной последовательности.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepOutput {
+    pub id: u64,
+    /// Новый сгенерированный токен (если шаг произвёл вывод).
+    pub token: Option<usize>,
+    /// Причина завершения, если запрос завершился на этом шаге.
+    pub finish_reason: Option<FinishReason>,
+}
+
+/// Движок непрерывного батчинга (Continuous Batching Engine).
+pub struct ContinuousBatchEngine<'m> {
+    pub model: &'m Model,
+    pub pool: BlockPool,
+    pub block_size: usize,
+    pub max_batch_size: usize,
+    /// Максимальное число токенов промпта, обрабатываемых за один шаг для одной последовательности (Chunked Prefill).
+    pub max_prefill_per_step: usize,
+    waiting: VecDeque<Sequence>,
+    running: Vec<Sequence>,
+    finished: Vec<Sequence>,
+    next_id: u64,
+}
+
+impl<'m> ContinuousBatchEngine<'m> {
+    /// Создаёт движок с заданным пулом блоков и максимальным размером батча.
+    pub fn new(
+        model: &'m Model,
+        num_blocks: usize,
+        block_size: usize,
+        max_batch_size: usize,
+    ) -> Self {
+        let n_kv = model.cfg.actual_n_kv_heads();
+        let head_dim = model.cfg.head_dim();
+        let pool = BlockPool::new(num_blocks, block_size, n_kv, head_dim);
+        ContinuousBatchEngine {
+            model,
+            pool,
+            block_size: block_size.max(1),
+            max_batch_size: max_batch_size.max(1),
+            max_prefill_per_step: 32,
+            waiting: VecDeque::new(),
+            running: Vec::new(),
+            finished: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// Конструктор с параметрами по умолчанию (1024 блока по 16 токенов, до 16 запросов одновременно).
+    pub fn with_defaults(model: &'m Model) -> Self {
+        Self::new(model, 1024, DEFAULT_BLOCK_SIZE, 16)
+    }
+
+    /// Добавляет новый запрос в очередь и возвращает его уникальный числовой идентификатор.
+    pub fn add_request(&mut self, prompt: &[usize], params: SamplingParams) -> u64 {
+        assert!(!prompt.is_empty(), "prompt must not be empty");
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let cache = PagedKvCache::new(&self.model.cfg, self.block_size);
+        let seq = Sequence {
+            id,
+            prompt: prompt.to_vec(),
+            output: Vec::new(),
+            cache,
+            params,
+            phase: SequencePhase::Waiting,
+            last_logits: None,
+        };
+        self.waiting.push_back(seq);
+        id
+    }
+
+    /// Возвращает число запросов в очереди ожидания.
+    pub fn waiting_count(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// Возвращает число активных запросов, генерируемых прямо сейчас.
+    pub fn running_count(&self) -> usize {
+        self.running.len()
+    }
+
+    /// Возвращает число свободных страниц в `BlockPool`.
+    pub fn free_blocks(&self) -> usize {
+        self.pool.num_free()
+    }
+
+    /// Проверяет, есть ли активные или ожидающие запросы.
+    pub fn has_pending(&self) -> bool {
+        !self.waiting.is_empty() || !self.running.is_empty()
+    }
+
+    /// Возвращает сгенерированные токены для завершившегося запроса.
+    pub fn get_finished_output(&self, id: u64) -> Option<&[usize]> {
+        self.finished.iter().find(|s| s.id == id).map(|s| s.output.as_slice())
+    }
+
+    /// Выполняет один такт (шаг) планировщика:
+    /// 1. Принимает новые запросы из очереди `waiting` при наличии свободных блоков.
+    /// 2. Продвигает активные запросы на 1 шаг (prefill чанка или декодирование токена).
+    /// 3. Немедленно освобождает память завершившихся запросов обратно в `BlockPool`.
+    pub fn step(&mut self) -> Vec<StepOutput> {
+        let mut outputs = Vec::new();
+
+        // 1. Прием новых запросов из очереди ожидания
+        while self.running.len() < self.max_batch_size && !self.waiting.is_empty() {
+            // Для старта запроса нужно хотя бы 2 свободных блока
+            if self.pool.num_free() < 2 {
+                break;
+            }
+            if let Some(mut seq) = self.waiting.pop_front() {
+                seq.phase = SequencePhase::Prefill(0);
+                self.running.push(seq);
+            }
+        }
+
+        // 2. Выполнение одного шага вычислений для каждой активной последовательности
+        for seq in &mut self.running {
+            match seq.phase {
+                SequencePhase::Waiting => {
+                    // Остаётся в ожидании
+                }
+                SequencePhase::Prefill(mut idx) => {
+                    let chunk_end = (idx + self.max_prefill_per_step).min(seq.prompt.len());
+                    let mut last_l = Vec::new();
+
+                    while idx < chunk_end {
+                        let tok = seq.prompt[idx];
+                        last_l = self.model.forward_paged_step(tok, &mut seq.cache, &mut self.pool);
+                        idx += 1;
+                    }
+
+                    if idx < seq.prompt.len() {
+                        seq.phase = SequencePhase::Prefill(idx);
+                        outputs.push(StepOutput {
+                            id: seq.id,
+                            token: None,
+                            finish_reason: None,
+                        });
+                    } else {
+                        // Prefill полностью завершён, генерируем первый токен ответа
+                        seq.last_logits = Some(last_l.clone());
+                        let next_tok = greedy_no_repeat(&last_l, &seq.output);
+
+                        if seq.params.stop_tokens.contains(&next_tok) {
+                            seq.phase = SequencePhase::Finished(FinishReason::Stop(next_tok));
+                            outputs.push(StepOutput {
+                                id: seq.id,
+                                token: Some(next_tok),
+                                finish_reason: Some(FinishReason::Stop(next_tok)),
+                            });
+                        } else {
+                            seq.output.push(next_tok);
+                            if seq.output.len() >= seq.params.max_new_tokens {
+                                seq.phase = SequencePhase::Finished(FinishReason::Length);
+                                outputs.push(StepOutput {
+                                    id: seq.id,
+                                    token: Some(next_tok),
+                                    finish_reason: Some(FinishReason::Length),
+                                });
+                            } else {
+                                seq.phase = SequencePhase::Decode;
+                                outputs.push(StepOutput {
+                                    id: seq.id,
+                                    token: Some(next_tok),
+                                    finish_reason: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                SequencePhase::Decode => {
+                    let last_tok = *seq.output.last().unwrap();
+                    let logits = self.model.forward_paged_step(last_tok, &mut seq.cache, &mut self.pool);
+                    seq.last_logits = Some(logits.clone());
+                    let next_tok = greedy_no_repeat(&logits, &seq.output);
+
+                    if seq.params.stop_tokens.contains(&next_tok) {
+                        seq.phase = SequencePhase::Finished(FinishReason::Stop(next_tok));
+                        outputs.push(StepOutput {
+                            id: seq.id,
+                            token: Some(next_tok),
+                            finish_reason: Some(FinishReason::Stop(next_tok)),
+                        });
+                    } else {
+                        seq.output.push(next_tok);
+                        if seq.output.len() >= seq.params.max_new_tokens {
+                            seq.phase = SequencePhase::Finished(FinishReason::Length);
+                            outputs.push(StepOutput {
+                                id: seq.id,
+                                token: Some(next_tok),
+                                finish_reason: Some(FinishReason::Length),
+                            });
+                        } else {
+                            outputs.push(StepOutput {
+                                id: seq.id,
+                                token: Some(next_tok),
+                                finish_reason: None,
+                            });
+                        }
+                    }
+                }
+                SequencePhase::Finished(_) => {}
+            }
+        }
+
+        // 3. Немедленное освобождение памяти завершившихся запросов в BlockPool
+        let mut still_running = Vec::with_capacity(self.running.len());
+        for mut seq in self.running.drain(..) {
+            if matches!(seq.phase, SequencePhase::Finished(_)) {
+                // Все блоки возвращаются в общий пул
+                seq.cache.release(&mut self.pool);
+                self.finished.push(seq);
+            } else {
+                still_running.push(seq);
+            }
+        }
+        self.running = still_running;
+
+        outputs
+    }
+
+    /// Запускает планировщик до полного завершения всех запросов (ожидающих и активных).
+    pub fn run_all(&mut self) -> Vec<StepOutput> {
+        let mut all_outputs = Vec::new();
+        while self.has_pending() {
+            let step_out = self.step();
+            all_outputs.extend(step_out);
+        }
+        all_outputs
+    }
+}

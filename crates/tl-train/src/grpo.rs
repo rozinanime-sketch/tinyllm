@@ -120,16 +120,61 @@ pub fn extract_answer(completion: &str) -> &str {
     }
 }
 
-/// Проверяет правильность ответа (Accuracy Reward) по эталонному значению (target).
+/// Нормализует строку для сравнения ответов:
+/// приводит к нижнему регистру, обрезает крайнюю пунктуацию и нормализует пробелы.
+pub fn normalize_answer(s: &str) -> String {
+    let trimmed = s.trim().trim_matches(|c: char| c.is_ascii_punctuation());
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Проверяет, содержится ли `target` в `text` как отдельное изолированное слово или число
+/// (с соблюдением границ слов/токенов, исключая ложные совпадения подстрок, напр. "cat" в "scatter" или "4" в "40").
+pub fn contains_isolated_word(text: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let text_bytes = text.as_bytes();
+    let target_bytes = target.as_bytes();
+    let t_len = target_bytes.len();
+
+    if text_bytes.len() < t_len {
+        return false;
+    }
+
+    for i in 0..=text_bytes.len() - t_len {
+        if &text_bytes[i..i + t_len] == target_bytes {
+            let left_ok = if i == 0 {
+                true
+            } else {
+                let prev = text_bytes[i - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_'
+            };
+            let right_ok = if i + t_len == text_bytes.len() {
+                true
+            } else {
+                let next = text_bytes[i + t_len];
+                !next.is_ascii_alphanumeric() && next != b'_'
+            };
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Проверяет правильность ответа (Accuracy Reward) по эталонному значению (target)
+/// с нормализацией регистра/пунктуации и строгой проверкой границ слов/чисел.
 pub fn accuracy_reward(completion: &str, target: &str) -> f32 {
-    let ans = extract_answer(completion).to_lowercase();
-    let tgt = target.trim().to_lowercase();
-    if ans.is_empty() || tgt.is_empty() {
+    let raw_ans = extract_answer(completion);
+    let norm_ans = normalize_answer(raw_ans);
+    let norm_tgt = normalize_answer(target);
+    if norm_ans.is_empty() || norm_tgt.is_empty() {
         return 0.0;
     }
-    if ans == tgt {
+    if norm_ans == norm_tgt {
         1.0
-    } else if ans.contains(&tgt) {
+    } else if contains_isolated_word(&norm_ans, &norm_tgt) {
         0.8
     } else {
         0.0
