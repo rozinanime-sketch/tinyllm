@@ -10,8 +10,10 @@ use crate::KvCache;
 
 #[derive(Clone, Debug)]
 struct PrefixNode {
+    model_id: u64,
     tokens: Vec<usize>,
     cache: KvCache,
+    last_logits: Option<Vec<f32>>,
     last_accessed: Instant,
     hits: usize,
 }
@@ -35,6 +37,17 @@ impl PrefixKvCache {
     /// Ищет самый длинный закэшированный префикс для переданной последовательности токенов.
     /// Возвращает длину совпавшего префикса и соответствующий снимок KV-кэша.
     pub fn match_longest(&mut self, tokens: &[usize]) -> Option<(usize, KvCache)> {
+        self.match_longest_for_model(0, tokens).map(|(len, kv, _)| (len, kv))
+    }
+
+    /// Ищет самый длинный закэшированный префикс для заданной модели и последовательности токенов.
+    /// Возвращает `(длина_префикса, снимок_кэша, кэшированные_логиты)`.
+    /// Если совпал весь закэшированный префикс целиком, возвращаются готовые логиты последнего токена.
+    pub fn match_longest_for_model(
+        &mut self,
+        model_id: u64,
+        tokens: &[usize],
+    ) -> Option<(usize, KvCache, Option<Vec<f32>>)> {
         if tokens.is_empty() || self.entries.is_empty() {
             return None;
         }
@@ -43,6 +56,10 @@ impl PrefixKvCache {
         let mut best_match_len = 0;
 
         for (idx, entry) in self.entries.iter().enumerate() {
+            if model_id != 0 && entry.model_id != 0 && entry.model_id != model_id {
+                continue;
+            }
+
             let common_len = entry
                 .tokens
                 .iter()
@@ -63,26 +80,48 @@ impl PrefixKvCache {
                 entry.hits += 1;
 
                 let mut kv = entry.cache.clone();
+                let copy_dim = entry.cache.layers.first().map_or(0, |l| l.head_dim);
+                let logits = if match_len == entry.tokens.len() {
+                    entry.last_logits.clone()
+                } else {
+                    None
+                };
+
                 if match_len < entry.tokens.len() {
-                    // Откатываем кэш до длины общего префикса
-                    kv.truncate(match_len, 0);
+                    // Откатываем кэш до длины общего префикса с корректной размерностью CopyHead
+                    kv.truncate(match_len, copy_dim);
                 }
-                return Some((match_len, kv));
+                return Some((match_len, kv, logits));
             }
         }
 
         None
     }
 
-    /// Сохраняет последовательность токенов и её KV-кэш в префиксное дерево.
+    /// Сохраняет последовательность токенов и её KV-кэш в префиксный кэш.
     pub fn insert(&mut self, tokens: &[usize], cache: &KvCache) {
+        self.insert_for_model(0, tokens, cache, None);
+    }
+
+    /// Сохраняет последовательность токенов, её KV-кэш и логиты для конкретной модели.
+    pub fn insert_for_model(
+        &mut self,
+        model_id: u64,
+        tokens: &[usize],
+        cache: &KvCache,
+        last_logits: Option<&[f32]>,
+    ) {
         if tokens.is_empty() {
             return;
         }
 
-        // Проверяем, нет ли уже идентичной записи
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.tokens.as_slice() == tokens) {
+        // Проверяем, нет ли уже идентичной записи для этой модели
+        if let Some(entry) = self.entries.iter_mut().find(|e| {
+            (model_id == 0 || e.model_id == 0 || e.model_id == model_id) && e.tokens.as_slice() == tokens
+        }) {
+            entry.model_id = model_id;
             entry.cache = cache.clone();
+            entry.last_logits = last_logits.map(|l| l.to_vec());
             entry.last_accessed = Instant::now();
             entry.hits += 1;
             return;
@@ -93,8 +132,10 @@ impl PrefixKvCache {
         self.evict_if_needed(needed_tokens);
 
         self.entries.push(PrefixNode {
+            model_id,
             tokens: tokens.to_vec(),
             cache: cache.clone(),
+            last_logits: last_logits.map(|l| l.to_vec()),
             last_accessed: Instant::now(),
             hits: 1,
         });

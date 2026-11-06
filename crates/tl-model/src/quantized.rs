@@ -813,20 +813,46 @@ impl<'m> QuantizedSession<'m> {
         prefix_cache: &mut crate::PrefixKvCache,
         new_tokens: &[usize],
     ) -> Vec<f32> {
+        let model_id = self.model.cfg.model_id();
         if self.tokens.is_empty() {
-            if let Some((matched_len, cached_kv)) = prefix_cache.match_longest(new_tokens) {
+            if let Some((matched_len, cached_kv, cached_logits)) =
+                prefix_cache.match_longest_for_model(model_id, new_tokens)
+            {
                 if matched_len > 0 {
                     self.cache = cached_kv;
                     self.tokens.extend_from_slice(&new_tokens[..matched_len]);
                     let suffix = &new_tokens[matched_len..];
-                    let res = self.feed(suffix);
-                    prefix_cache.insert(&self.tokens, &self.cache);
+
+                    let res = if suffix.is_empty() {
+                        if let Some(logits) = cached_logits {
+                            self.last_logits = Some(logits.clone());
+                            logits
+                        } else {
+                            let last_tok = new_tokens[matched_len - 1];
+                            self.rollback(matched_len - 1);
+                            self.feed(&[last_tok])
+                        }
+                    } else {
+                        self.feed(suffix)
+                    };
+
+                    prefix_cache.insert_for_model(
+                        model_id,
+                        &self.tokens,
+                        &self.cache,
+                        self.last_logits.as_deref(),
+                    );
                     return res;
                 }
             }
         }
         let res = self.feed(new_tokens);
-        prefix_cache.insert(&self.tokens, &self.cache);
+        prefix_cache.insert_for_model(
+            model_id,
+            &self.tokens,
+            &self.cache,
+            self.last_logits.as_deref(),
+        );
         res
     }
 

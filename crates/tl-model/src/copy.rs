@@ -129,7 +129,9 @@ impl CopyCache {
     pub fn truncate(&mut self, new_len: usize, dim: usize) {
         if new_len < self.ids.len() {
             self.ids.truncate(new_len);
-            self.k.truncate(new_len * dim);
+            if dim > 0 {
+                self.k.truncate(new_len * dim);
+            }
         }
     }
 

@@ -506,7 +506,12 @@ impl KvCache {
         for l in &mut self.layers {
             l.truncate(new_len);
         }
-        self.copy.truncate(new_len, copy_dim);
+        let dc = if copy_dim > 0 {
+            copy_dim
+        } else {
+            self.layers.first().map_or(0, |l| l.head_dim)
+        };
+        self.copy.truncate(new_len, dc);
     }
 
     /// Применяет политику StreamingLLM (Attention Sinks) ко всем слоям модели и к CopyCache.

@@ -254,3 +254,122 @@ fn quantized_session_prefix_caching_matches_fresh_feed() {
         assert!((a - b).abs() < 1e-4, "fresh {a} vs cached {b} differ");
     }
 }
+
+#[test]
+fn prefix_cache_full_match_returns_identical_logits_to_regular_prefill() {
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel = QuantizedModel::from_model(&model);
+
+    let prompt = vec![11, 22, 33, 44, 55];
+
+    // 1. Обычный prefill без кэша
+    let mut fresh_session = tl_model::QuantizedSession::new(&qmodel);
+    let fresh_logits = fresh_session.feed(&prompt);
+
+    // 2. Первый запрос: кэширует prompt
+    let mut prefix_cache = tl_model::PrefixKvCache::new(4096);
+    let mut session1 = tl_model::QuantizedSession::new(&qmodel);
+    let s1_logits = session1.feed_with_prefix_cache(&mut prefix_cache, &prompt);
+    assert_eq!(s1_logits, fresh_logits);
+
+    // 3. Второй запрос: ПОЛНОЕ совпадение промпта (suffix.is_empty())
+    // Раньше возвращал vec![0.0; vocab_size]
+    let mut session2 = tl_model::QuantizedSession::new(&qmodel);
+    let full_match_logits = session2.feed_with_prefix_cache(&mut prefix_cache, &prompt);
+
+    assert_eq!(full_match_logits.len(), cfg.vocab_size);
+    // Проверяем, что логиты не нулевые
+    assert!(!full_match_logits.iter().all(|&v| v == 0.0), "Full match must not return zero logits!");
+    assert_eq!(full_match_logits, fresh_logits, "Full prefix cache match must yield identical logits to regular prefill!");
+}
+
+#[test]
+fn prefix_cache_partial_match_with_copy_head_succeeds_without_panic() {
+    let mut cfg = test_config();
+    cfg.copy_head = true;
+    let model = Model::new(cfg.clone(), &mut Rng::new(77));
+    let qmodel = QuantizedModel::from_model(&model);
+
+    let system_prompt = vec![5, 10, 15, 20, 25];
+    let new_prompt = vec![5, 10, 15, 20, 25, 30, 35]; // Частичное совпадение префикса (5 из 7)
+
+    // 1. Обычный prefill без кэша
+    let mut fresh_session = tl_model::QuantizedSession::new(&qmodel);
+    let fresh_logits = fresh_session.feed(&new_prompt);
+
+    // 2. Инициализируем префиксный кэш
+    let mut prefix_cache = tl_model::PrefixKvCache::new(4096);
+    let mut s1 = tl_model::QuantizedSession::new(&qmodel);
+    s1.feed_with_prefix_cache(&mut prefix_cache, &system_prompt);
+
+    // 3. Запрос с частичным совпадением и включенной CopyHead
+    // Раньше паниковал из-за kv.truncate(match_len, 0) -> empty copy.k slice
+    let mut s2 = tl_model::QuantizedSession::new(&qmodel);
+    let cached_logits = s2.feed_with_prefix_cache(&mut prefix_cache, &new_prompt);
+
+    assert_eq!(cached_logits.len(), cfg.vocab_size);
+    assert!(!cached_logits.iter().any(|v| v.is_nan() || v.is_infinite()));
+    assert_eq!(s2.cache.copy_cache().len(), new_prompt.len());
+    for (a, b) in fresh_logits.iter().zip(&cached_logits) {
+        assert!((a - b).abs() < 1e-4, "CopyHead prefix cached {b} vs fresh {a} differ");
+    }
+}
+
+#[test]
+fn prefix_cache_rollback_preserves_kv_and_copy_cache_lengths() {
+    let mut cfg = test_config();
+    cfg.copy_head = true;
+    let model = Model::new(cfg.clone(), &mut Rng::new(99));
+    let qmodel = QuantizedModel::from_model(&model);
+
+    let long_prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let short_query = vec![1, 2, 3, 4, 5, 6]; // Общий префикс 6 токенов
+
+    let mut prefix_cache = tl_model::PrefixKvCache::new(4096);
+    let mut s1 = tl_model::QuantizedSession::new(&qmodel);
+    s1.feed_with_prefix_cache(&mut prefix_cache, &long_prompt);
+
+    // Ищем совпадение для более короткого запроса (требует отката кэша с 10 до 6)
+    let (match_len, truncated_kv, _) = prefix_cache
+        .match_longest_for_model(qmodel.cfg.model_id(), &short_query)
+        .expect("should match 6 tokens");
+
+    assert_eq!(match_len, 6);
+    assert_eq!(truncated_kv.len(), 6);
+    assert_eq!(truncated_kv.copy_cache().len(), 6);
+    assert_eq!(truncated_kv.copy_cache().ids(), &[1, 2, 3, 4, 5, 6]);
+    // Проверяем, что вектор ключей CopyCache также корректно обрезан до 6 * head_dim (а не 0!)
+    assert_eq!(
+        truncated_kv.copy_cache().len() * cfg.head_dim(),
+        6 * cfg.head_dim()
+    );
+}
+
+#[test]
+fn prefix_cache_isolates_different_models_by_model_id() {
+    let cfg1 = test_config();
+    let mut cfg2 = test_config();
+    cfg2.n_layers = 4; // Другая модель
+
+    let model1 = Model::new(cfg1.clone(), &mut Rng::new(1));
+    let qmodel1 = QuantizedModel::from_model(&model1);
+
+    let model2 = Model::new(cfg2.clone(), &mut Rng::new(2));
+    let qmodel2 = QuantizedModel::from_model(&model2);
+
+    assert_ne!(qmodel1.cfg.model_id(), qmodel2.cfg.model_id());
+
+    let mut prefix_cache = tl_model::PrefixKvCache::new(4096);
+    let prompt = vec![1, 2, 3, 4];
+
+    let mut s1 = tl_model::QuantizedSession::new(&qmodel1);
+    s1.feed_with_prefix_cache(&mut prefix_cache, &prompt);
+
+    // Запрос от qmodel2 не должен использовать префиксный кэш qmodel1
+    let matched = prefix_cache
+        .match_longest_for_model(qmodel2.cfg.model_id(), &prompt)
+        .map_or(0, |(m, _, _)| m);
+
+    assert_eq!(matched, 0, "Model 2 must not reuse prefix cache from Model 1!");
+}

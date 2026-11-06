@@ -83,6 +83,15 @@ impl Config {
         )
     }
 
+    /// Уникальный 64-битный хэш архитектуры и конфигурации модели.
+    /// Позволяет безопасно изолировать записи префиксного кэша разных моделей.
+    pub fn model_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.to_header().hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn from_header(text: &str) -> Result<Config, CheckpointError> {
         let get = |key: &str| -> Result<&str, CheckpointError> {
             text.lines()
