@@ -276,7 +276,19 @@ impl QuantizedModel {
         }
         let lm_head = AnyQuantizedMatrix::Q4(QuantizedMatrixQ4::from_f32(d, cfg.vocab_size, &tok_emb_t));
         let rope = Rope::with_optional_scaling(dh, cfg.rope_base, cfg.rope_scaling);
-        let copy = model.copy.clone();
+        let copy = model.copy.as_ref().map(|c| {
+            let dc = cfg.head_dim();
+            let wq_data = c.wq.weight.data().to_vec();
+            let wk_data = c.wk.weight.data().to_vec();
+            let gate_w_data = c.gate.weight.data().to_vec();
+            let gate_b_data = c.gate.bias.as_ref().map(|b| Tensor::from_vec(b.data().to_vec(), &[1]));
+            CopyHead {
+                wq: Linear { weight: Tensor::from_vec(wq_data, &[d, dc]), bias: None },
+                wk: Linear { weight: Tensor::from_vec(wk_data, &[d, dc]), bias: None },
+                gate: Linear { weight: Tensor::from_vec(gate_w_data, &[d, 1]), bias: gate_b_data },
+                dim: dc,
+            }
+        });
 
         QuantizedModel {
             cfg,
@@ -784,7 +796,8 @@ impl<'m> QuantizedSession<'m> {
             if self.cache.len() >= self.model.cfg.max_seq_len {
                 let max = self.model.cfg.max_seq_len;
                 let sink = 4.min(max / 4);
-                let window = max.saturating_sub(64).max(max.saturating_sub(sink + 1));
+                let evict_chunk = 64.min(max / 4).max(1);
+                let window = max.saturating_sub(sink + evict_chunk);
                 self.evict_streaming(sink, window);
             }
         }

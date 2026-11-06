@@ -8,6 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64"
 
 jobs:
   test:
@@ -28,6 +29,8 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v2-ci"
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

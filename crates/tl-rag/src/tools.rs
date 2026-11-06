@@ -535,12 +535,27 @@ mod tests {
         };
         let t0 = Instant::now();
 
+        let handle_pty_err = |e: String| -> bool {
+            let is_env_unsupported = e.contains("PTY read error")
+                || e.contains("PTY poll error")
+                || e.contains("PTY master EOF")
+                || e.contains("Failed to write to PTY master");
+            if is_env_unsupported {
+                eprintln!("Skipping PTY test (unsupported in container/sandbox environment): {e}");
+                true
+            } else {
+                panic!("PTY execution failed: {e}");
+            }
+        };
+
         // 1. Устанавливаем переменную сессии
         let res1 = match pty.exec("export TL_VAR=pty_rocks", 2000) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("Skipping PTY test (not supported in current environment): {e}");
-                return;
+                if handle_pty_err(e) {
+                    return;
+                }
+                unreachable!();
             }
         };
         assert!(res1.0);
@@ -549,8 +564,10 @@ mod tests {
         let res2 = match pty.exec("echo $TL_VAR", 2000) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("Skipping PTY test (not supported in current environment): {e}");
-                return;
+                if handle_pty_err(e) {
+                    return;
+                }
+                unreachable!();
             }
         };
         assert!(res2.0);
