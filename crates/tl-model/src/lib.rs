@@ -318,24 +318,20 @@ impl Attention {
         let k_raw = rope.apply_heads(&self.wk.forward(x).reshape(&[b, t, h_kv, dh]));
         let v_raw = self.wv.forward(x).reshape(&[b, t, h_kv, dh]).permute(&[0, 2, 1, 3]);
 
-        let (k, v) = if h_kv == h {
-            (k_raw, v_raw)
-        } else {
-            let groups = h / h_kv;
-            (k_raw.repeat_kv(groups), v_raw.repeat_kv(groups))
-        };
-
-        // [B, H, T, T]: насколько токен i «смотрит» на токен j; будущее закрыто маской.
-        // Мягкое ограничение логитов cap * tanh(scores / cap) предотвращает взрыв градиентов при обучении
         let scale = 1.0 / (dh as f32).sqrt();
-        let attn = match self.attn_logit_soft_cap {
+        let out = match self.attn_logit_soft_cap {
             Some(cap) if cap > 0.0 => {
+                let (k, v) = if h_kv == h {
+                    (k_raw, v_raw)
+                } else {
+                    let groups = h / h_kv;
+                    (k_raw.repeat_kv(groups), v_raw.repeat_kv(groups))
+                };
                 let scores = q.matmul(&k.transpose()).mul_scalar(scale).soft_cap(cap);
-                scores.causal_softmax(1.0)
+                scores.causal_softmax(1.0).matmul(&v)
             }
-            _ => q.matmul(&k.transpose()).causal_softmax(scale),
+            _ => q.flash_attn_causal(&k_raw, &v_raw, scale),
         };
-        let out = attn.matmul(&v); // [B, H, T, Dh]
         let merged = out.permute(&[0, 2, 1, 3]).reshape(&[b, t, d]);
         self.wo.forward(&merged)
     }
