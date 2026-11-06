@@ -16,6 +16,7 @@ struct PoolState {
     done_count: usize,
     shutdown: bool,
     task: Option<&'static (dyn Fn(usize, usize) + Send + Sync)>,
+    worker_panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
 unsafe impl Send for PoolState {}
@@ -39,6 +40,7 @@ impl ThreadPool {
                 done_count: 0,
                 shutdown: false,
                 task: None,
+                worker_panic: None,
             }),
             Condvar::new(), // work available
             Condvar::new(), // all done
@@ -78,7 +80,15 @@ impl ThreadPool {
 
                         if let Some(task) = task_opt {
                             if start < end {
-                                task(start, end);
+                                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    task(start, end);
+                                }));
+                                if let Err(payload) = res {
+                                    let mut s = lock.lock().unwrap();
+                                    if s.worker_panic.is_none() {
+                                        s.worker_panic = Some(payload);
+                                    }
+                                }
                             }
                         }
 
@@ -129,22 +139,38 @@ impl ThreadPool {
             s.chunk_size = chunk_size;
             s.done_count = 0;
             s.task = Some(static_ref);
+            s.worker_panic = None;
             s.epoch = s.epoch.wrapping_add(1);
             cvar_work.notify_all();
         }
 
-        // 2. Вызывающий поток выполняет последний чанк
+        // 2. Вызывающий поток выполняет свой чанк, отлавливая панику
         let master_start = self.num_workers * chunk_size;
-        if master_start < total {
-            f(master_start, total);
-        }
+        let master_res = if master_start < total {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f(master_start, total);
+            }))
+        } else {
+            Ok(())
+        };
 
-        // 3. Ждем пока все воркеры отчитаются о завершении
+        // 3. Ждем пока все воркеры отчитаются о завершении (даже если кто-то паниковал)
         let mut s = lock.lock().unwrap();
         while s.done_count < self.num_workers {
             s = cvar_done.wait(s).unwrap();
         }
         s.task = None;
+        let worker_panic = s.worker_panic.take();
+        drop(s);
+        drop(_caller_guard);
+
+        // 4. Безопасно возобновляем панику: стек мастера чист, воркеры уже не обращаются к f
+        if let Err(payload) = master_res {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -199,6 +225,57 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn thread_pool_recovers_from_worker_panic_without_deadlock() {
+        let pool = ThreadPool::new(2);
+
+        // Первый вызов: один из воркеров паникует
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.par_for(100, |start, _| {
+                if start < 50 {
+                    panic!("deliberate worker panic");
+                }
+            });
+        }));
+        assert!(res.is_err(), "Master must observe worker panic");
+
+        // Второй вызов: пул должен оставаться полностью работоспособным!
+        let mut data = vec![0.0f32; 100];
+        let ptr = data.as_mut_ptr() as usize;
+        pool.par_for(100, |start, end| {
+            let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, 100) };
+            for item in &mut slice[start..end] {
+                *item = 42.0;
+            }
+        });
+        assert!(data.iter().all(|&v| v == 42.0), "ThreadPool must recover and process subsequent tasks");
+    }
+
+    #[test]
+    fn thread_pool_handles_master_panic_safely() {
+        let pool = ThreadPool::new(2);
+
+        // Паника в вызывающем потоке на его чанке
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.par_for(100, |start, _| {
+                if start >= 66 {
+                    panic!("deliberate master panic");
+                }
+            });
+        }));
+        assert!(res.is_err(), "Master panic must be caught");
+
+        // Последующий нормальный вызов должен работать без проблем
+        let mut sum = 0usize;
+        let sum_ptr = &mut sum as *mut usize as usize;
+        let sum_lock = Mutex::new(());
+        pool.par_for(10, |_start, _end| {
+            let _g = sum_lock.lock().unwrap();
+            unsafe { *(sum_ptr as *mut usize) += 1; }
+        });
+        assert!(sum > 0);
     }
 }
 

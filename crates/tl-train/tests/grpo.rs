@@ -51,7 +51,7 @@ fn test_grpo_format_and_accuracy_rewards() {
 #[test]
 fn test_grpo_loss_updates_model_towards_high_advantage() {
     let cfg = Config {
-        vocab_size: 16,
+        vocab_size: 257,
         d_model: 16,
         n_layers: 2,
         n_heads: 2,
@@ -127,4 +127,160 @@ fn test_grpo_loss_updates_model_towards_high_advantage() {
         "GRPO optimization must decrease policy loss on positive advantage (init: {loss_init_val}, final: {})",
         loss_final.item()
     );
+}
+
+#[test]
+fn test_grpo_empty_prompt_and_completion_safety() {
+    let cfg = Config {
+        vocab_size: 257,
+        d_model: 16,
+        n_layers: 2,
+        n_heads: 2,
+        n_kv_heads: 2,
+        d_ff: 32,
+        max_seq_len: 16,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        copy_head: false,
+        qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg, &mut Rng::new(42));
+    let grpo_cfg = GrpoConfig::default();
+
+    // 1. prompt_len == 0 guard
+    let rollout_empty_prompt = GrpoRollout {
+        token_ids: vec![1, 2, 3],
+        prompt_len: 0,
+        completion_text: "".to_string(),
+        old_log_probs: vec![-1.0, -1.0, -1.0],
+        reward: 1.0,
+        advantage: 1.0,
+    };
+    let dummy_logits = tl_tensor::Tensor::zeros(&[3, 16]);
+    let (loss1, surr1) = grpo_completion_loss(&dummy_logits, &rollout_empty_prompt, &grpo_cfg, None);
+    assert_eq!(loss1.item(), 0.0);
+    assert_eq!(surr1, 0.0);
+
+    // 2. completion_len == 0 guard
+    let rollout_empty_completion = GrpoRollout {
+        token_ids: vec![1, 2],
+        prompt_len: 2,
+        completion_text: "".to_string(),
+        old_log_probs: vec![],
+        reward: 1.0,
+        advantage: 1.0,
+    };
+    let (loss2, surr2) = grpo_completion_loss(&dummy_logits, &rollout_empty_completion, &grpo_cfg, None);
+    assert_eq!(loss2.item(), 0.0);
+    assert_eq!(surr2, 0.0);
+
+    // 3. generate_group_rollouts with empty prompt string
+    let tok = tl_tokenizer::Tokenizer::from_merges(vec![], &["<|endoftext|>"]);
+    let mut rng = Rng::new(123);
+    let rollouts = tl_train::generate_group_rollouts(&model, &tok, "", None, &grpo_cfg, &mut rng);
+    assert_eq!(rollouts.len(), grpo_cfg.group_size);
+    for r in rollouts {
+        assert!(r.prompt_len >= 1, "prompt_len must be at least 1 even for empty prompt");
+        assert!(!r.token_ids.is_empty());
+    }
+}
+
+#[test]
+fn test_grpo_ppo_clipping_zeroes_gradient() {
+    let grpo_cfg = GrpoConfig {
+        group_size: 1,
+        clip_eps: 0.2,
+        kl_coeff: 0.0,
+        temperature: 1.0,
+        max_new_tokens: 1,
+    };
+
+    // Создаем логиты для 1 токена с 4 классами
+    let logits = tl_tensor::Tensor::param(vec![1.0, 2.0, 3.0, 4.0], &[1, 4]);
+
+    // Класс 3 — выбранный токен
+    // Вычисляем текущую log_prob для класса 3
+    let max_l = 4.0f32;
+    let sum_e = (-3.0f32).exp() + (-2.0f32).exp() + (-1.0f32).exp() + 0.0f32.exp();
+    let curr_log_prob = 4.0 - max_l - sum_e.ln();
+
+    // Случай 1: unclipped (old_log_prob == curr_log_prob, ratio = 1.0)
+    let rollout_unclipped = GrpoRollout {
+        token_ids: vec![1, 3], // prompt = [1], completion = [3]
+        prompt_len: 1,
+        completion_text: "3".to_string(),
+        old_log_probs: vec![curr_log_prob],
+        reward: 1.0,
+        advantage: 2.0,
+    };
+    let (loss_unclipped, surr_unclipped) = grpo_completion_loss(&logits, &rollout_unclipped, &grpo_cfg, None);
+    assert!((surr_unclipped - 2.0).abs() < 1e-4, "unclipped surrogate should be 2.0, got {surr_unclipped}");
+    assert!((loss_unclipped.item() - (-2.0)).abs() < 1e-4, "unclipped loss should be -2.0, got {}", loss_unclipped.item());
+    loss_unclipped.backward();
+    let grad_unclipped = logits.grad().expect("logits must have grad");
+    assert!(grad_unclipped.iter().any(|&g| g.abs() > 1e-4), "unclipped rollout must have non-zero grad");
+
+    // Случай 2: clipped (ratio > 1 + eps => ratio = 5.0, clip_eps = 0.2)
+    // Устанавливаем old_log_prob гораздо ниже curr_log_prob
+    let logits_clipped = tl_tensor::Tensor::param(vec![1.0, 2.0, 3.0, 4.0], &[1, 4]);
+    let rollout_clipped = GrpoRollout {
+        token_ids: vec![1, 3],
+        prompt_len: 1,
+        completion_text: "3".to_string(),
+        old_log_probs: vec![curr_log_prob - 2.0], // ratio = exp(2.0) = ~7.39 > 1.2
+        reward: 1.0,
+        advantage: 2.0,
+    };
+    let (loss_clipped, surr_clipped) = grpo_completion_loss(&logits_clipped, &rollout_clipped, &grpo_cfg, None);
+    assert!((surr_clipped - 2.4).abs() < 1e-4, "clipped surrogate should be 2.4, got {surr_clipped}");
+    assert!((loss_clipped.item() - (-2.4)).abs() < 1e-4, "clipped loss should be -2.4, got {}", loss_clipped.item());
+    loss_clipped.backward();
+    let grad_clipped = logits_clipped.grad().expect("logits must have grad");
+    assert!(grad_clipped.iter().all(|&g| g.abs() < 1e-12), "clipped rollout should produce zero gradient");
+}
+
+#[test]
+fn test_grpo_kl_penalty_participates_in_loss_and_grad() {
+    let grpo_cfg = GrpoConfig {
+        group_size: 1,
+        clip_eps: 0.2,
+        kl_coeff: 0.1,
+        temperature: 1.0,
+        max_new_tokens: 1,
+    };
+
+    let logits = tl_tensor::Tensor::param(vec![1.0, 2.0, 3.0, 4.0], &[1, 4]);
+
+    // Вычисляем log_prob для выбранного класса 3
+    let max_l = 4.0f32;
+    let sum_e = (-3.0f32).exp() + (-2.0f32).exp() + (-1.0f32).exp() + 0.0f32.exp();
+    let curr_log_prob = 4.0 - max_l - sum_e.ln();
+
+    let rollout = GrpoRollout {
+        token_ids: vec![1, 3],
+        prompt_len: 1,
+        completion_text: "3".to_string(),
+        old_log_probs: vec![curr_log_prob],
+        reward: 1.0,
+        advantage: 0.0, // Нулевое преимущество: весь сигнал идет от KL
+    };
+
+    // Случай 1: референсная модель имеет то же распределение (diff = 0 => KL = 0)
+    let (loss_zero_kl, surr_zero_kl) = grpo_completion_loss(&logits, &rollout, &grpo_cfg, Some(&[curr_log_prob]));
+    assert_eq!(loss_zero_kl.item(), 0.0);
+    assert_eq!(surr_zero_kl, 0.0);
+
+    // Случай 2: модель отклонилась от референсной (ref_log_prob = curr_log_prob - 1.0)
+    // Тогда diff = -1.0, D_KL = exp(-1.0) - (-1.0) - 1 = e^-1 > 0
+    let (loss_penalized, surr_penalized) =
+        grpo_completion_loss(&logits, &rollout, &grpo_cfg, Some(&[curr_log_prob - 1.0]));
+    assert!(surr_penalized < 0.0, "KL penalty must reduce surrogate objective");
+    assert!(loss_penalized.item() > 0.0, "KL penalty must increase loss to minimize");
+
+    loss_penalized.backward();
+    let grad = logits.grad().expect("logits must have grad from KL penalty");
+    assert!(grad.iter().any(|&g| g.abs() > 1e-4), "KL penalty must generate restoring gradients");
 }

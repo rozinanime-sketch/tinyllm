@@ -332,7 +332,7 @@ fn prefix_cache_rollback_preserves_kv_and_copy_cache_lengths() {
 
     // Ищем совпадение для более короткого запроса (требует отката кэша с 10 до 6)
     let (match_len, truncated_kv, _) = prefix_cache
-        .match_longest_for_model(qmodel.cfg.model_id(), &short_query)
+        .match_longest_for_model(qmodel.model_id(), &short_query)
         .expect("should match 6 tokens");
 
     assert_eq!(match_len, 6);
@@ -350,7 +350,7 @@ fn prefix_cache_rollback_preserves_kv_and_copy_cache_lengths() {
 fn prefix_cache_isolates_different_models_by_model_id() {
     let cfg1 = test_config();
     let mut cfg2 = test_config();
-    cfg2.n_layers = 4; // Другая модель
+    cfg2.n_layers = 4; // Другая архитектура
 
     let model1 = Model::new(cfg1.clone(), &mut Rng::new(1));
     let qmodel1 = QuantizedModel::from_model(&model1);
@@ -358,17 +358,35 @@ fn prefix_cache_isolates_different_models_by_model_id() {
     let model2 = Model::new(cfg2.clone(), &mut Rng::new(2));
     let qmodel2 = QuantizedModel::from_model(&model2);
 
-    assert_ne!(qmodel1.cfg.model_id(), qmodel2.cfg.model_id());
+    assert_ne!(qmodel1.model_id(), qmodel2.model_id());
+
+    // 2. Две модели с СОВЕРШЕННО ОДИНАКОВОЙ конфигурацией, но РАЗНЫМИ весами (дообучение / разные чекпоинты)
+    let model1_base = Model::new(cfg1.clone(), &mut Rng::new(100));
+    let qmodel1_base = QuantizedModel::from_model(&model1_base);
+
+    let model1_finetuned = Model::new(cfg1.clone(), &mut Rng::new(200));
+    let qmodel1_finetuned = QuantizedModel::from_model(&model1_finetuned);
+
+    // Архитектура совпадает, но отпечатки весов и model_id() обязаны различаться!
+    assert_eq!(qmodel1_base.cfg.model_id(), qmodel1_finetuned.cfg.model_id());
+    assert_ne!(qmodel1_base.weights_fingerprint(), qmodel1_finetuned.weights_fingerprint());
+    assert_ne!(qmodel1_base.model_id(), qmodel1_finetuned.model_id());
 
     let mut prefix_cache = tl_model::PrefixKvCache::new(4096);
     let prompt = vec![1, 2, 3, 4];
 
-    let mut s1 = tl_model::QuantizedSession::new(&qmodel1);
+    let mut s1 = tl_model::QuantizedSession::new(&qmodel1_base);
     s1.feed_with_prefix_cache(&mut prefix_cache, &prompt);
 
-    // Запрос от qmodel2 не должен использовать префиксный кэш qmodel1
+    // Запрос от дообученной qmodel1_finetuned не должен забрать кэш базовой модели!
+    let matched_same_arch = prefix_cache
+        .match_longest_for_model(qmodel1_finetuned.model_id(), &prompt)
+        .map_or(0, |(m, _, _)| m);
+    assert_eq!(matched_same_arch, 0, "Fine-tuned model must not reuse prefix cache from base model despite same config!");
+
+    // Запрос от qmodel2 также изолирован
     let matched = prefix_cache
-        .match_longest_for_model(qmodel2.cfg.model_id(), &prompt)
+        .match_longest_for_model(qmodel2.model_id(), &prompt)
         .map_or(0, |(m, _, _)| m);
 
     assert_eq!(matched, 0, "Model 2 must not reuse prefix cache from Model 1!");

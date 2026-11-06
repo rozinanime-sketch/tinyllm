@@ -169,3 +169,41 @@ fn test_config_from_hf_json_parses_rope_scaling() {
         Some(tl_model::RopeScaling::yarn_with_params(8.0, 4096, 32.0, 1.0, 1.2))
     );
 }
+
+#[test]
+fn test_config_from_hf_json_rejects_untied_word_embeddings() {
+    let json_untied = r#"{
+        "vocab_size": 32000,
+        "hidden_size": 2048,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 16,
+        "tie_word_embeddings": false
+    }"#;
+    let err = tl_convert::config_from_hf_json(json_untied).unwrap_err();
+    assert!(err.contains("requires tied word embeddings"), "unexpected error: {err}");
+
+    let json_tied = r#"{
+        "vocab_size": 32000,
+        "hidden_size": 2048,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 16,
+        "tie_word_embeddings": true
+    }"#;
+    assert!(tl_convert::config_from_hf_json(json_tied).is_ok());
+}
+
+#[test]
+fn test_config_from_hf_json_rejects_unsupported_rope_scaling() {
+    let json_unsupported = r#"{
+        "vocab_size": 32000,
+        "hidden_size": 2048,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 16,
+        "rope_scaling": {
+            "type": "llama3",
+            "factor": 8.0
+        }
+    }"#;
+    let err = tl_convert::config_from_hf_json(json_unsupported).unwrap_err();
+    assert!(err.contains("unsupported rope_scaling type 'llama3'"), "unexpected error: {err}");
+}

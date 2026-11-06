@@ -251,6 +251,10 @@ pub fn serialize_safetensors(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<
 pub fn config_from_hf_json(json_str: &str) -> Result<Config, String> {
     let v: serde_json::Value = serde_json::from_str(json_str).map_err(|e| e.to_string())?;
 
+    if let Some(false) = v.get("tie_word_embeddings").and_then(|x| x.as_bool()) {
+        return Err("tinyllm requires tied word embeddings (tie_word_embeddings must be true)".into());
+    }
+
     let vocab_size = v.get("vocab_size").and_then(|x| x.as_u64()).unwrap_or(32000) as usize;
     let d_model = v.get("hidden_size").and_then(|x| x.as_u64()).ok_or("missing hidden_size")? as usize;
     let n_layers = v.get("num_hidden_layers").and_then(|x| x.as_u64()).ok_or("missing num_hidden_layers")? as usize;
@@ -263,25 +267,45 @@ pub fn config_from_hf_json(json_str: &str) -> Result<Config, String> {
     let qkv_bias = v.get("attention_bias").and_then(|x| x.as_bool()).unwrap_or(false);
     let attn_logit_soft_cap = v.get("attn_logit_softcapping").and_then(|x| x.as_f64()).map(|x| x as f32);
     let final_logit_soft_cap = v.get("final_logit_softcapping").and_then(|x| x.as_f64()).map(|x| x as f32);
-    let rope_scaling = v.get("rope_scaling").and_then(|r| {
-        let type_str = r.get("rope_type").or_else(|| r.get("type")).and_then(|t| t.as_str())?;
-        let factor = r.get("factor").and_then(|f| f.as_f64()).map(|f| f as f32)?;
-        match type_str.to_lowercase().as_str() {
-            "linear" => Some(tl_model::RopeScaling::linear(factor)),
-            "yarn" => {
-                let orig = r
-                    .get("original_max_position_embeddings")
-                    .or_else(|| r.get("original_max_seq_len"))
-                    .and_then(|m| m.as_u64())
-                    .unwrap_or(2048) as usize;
-                let beta_fast = r.get("beta_fast").and_then(|b| b.as_f64()).map(|b| b as f32).unwrap_or(32.0);
-                let beta_slow = r.get("beta_slow").and_then(|b| b.as_f64()).map(|b| b as f32).unwrap_or(1.0);
-                let mscale = r.get("mscale").and_then(|m| m.as_f64()).map(|m| m as f32).unwrap_or(1.0);
-                Some(tl_model::RopeScaling::yarn_with_params(factor, orig, beta_fast, beta_slow, mscale))
+    let rope_scaling = if let Some(r) = v.get("rope_scaling") {
+        if r.is_null() {
+            None
+        } else if let Some(obj) = r.as_object() {
+            let type_str = obj
+                .get("rope_type")
+                .or_else(|| obj.get("type"))
+                .and_then(|t| t.as_str())
+                .ok_or_else(|| "rope_scaling specified without type or rope_type".to_string())?;
+            let factor = obj
+                .get("factor")
+                .and_then(|f| f.as_f64())
+                .map(|f| f as f32)
+                .ok_or_else(|| format!("rope_scaling type '{type_str}' missing factor"))?;
+            match type_str.to_lowercase().as_str() {
+                "linear" => Some(tl_model::RopeScaling::linear(factor)),
+                "yarn" => {
+                    let orig = obj
+                        .get("original_max_position_embeddings")
+                        .or_else(|| obj.get("original_max_seq_len"))
+                        .and_then(|m| m.as_u64())
+                        .unwrap_or(2048) as usize;
+                    let beta_fast = obj.get("beta_fast").and_then(|b| b.as_f64()).map(|b| b as f32).unwrap_or(32.0);
+                    let beta_slow = obj.get("beta_slow").and_then(|b| b.as_f64()).map(|b| b as f32).unwrap_or(1.0);
+                    let mscale = obj.get("mscale").and_then(|m| m.as_f64()).map(|m| m as f32).unwrap_or(1.0);
+                    Some(tl_model::RopeScaling::yarn_with_params(factor, orig, beta_fast, beta_slow, mscale))
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported rope_scaling type '{other}'; tinyllm only supports 'linear' and 'yarn'"
+                    ));
+                }
             }
-            _ => None,
+        } else {
+            return Err("rope_scaling must be a JSON object or null".into());
         }
-    });
+    } else {
+        None
+    };
 
     Ok(Config {
         vocab_size,

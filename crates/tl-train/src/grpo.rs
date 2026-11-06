@@ -147,32 +147,25 @@ pub fn grpo_completion_loss(
     let prompt_len = rollout.prompt_len;
     let completion_len = t_total.saturating_sub(prompt_len);
 
-    if completion_len == 0 {
+    if completion_len == 0 || prompt_len == 0 {
         return (Tensor::scalar(0.0), 0.0);
     }
 
     let vocab_size = model_logits.shape()[1];
+    let n_logits = model_logits.shape()[0];
     let logits_data = model_logits.data();
 
-    // Собираем потери по токенам ответа
     let mut total_surrogate = 0.0f32;
     let adv = rollout.advantage;
+    let inv_len = 1.0 / (completion_len as f32).max(1.0);
 
-    // Вектор целевых кросс-энтропийных таргетов с IGNORE для промпта
-    let mut targets = vec![tl_tensor::IGNORE; t_total.saturating_sub(1)];
-    for t in 0..completion_len {
-        let pos = prompt_len + t;
-        if pos < t_total {
-            targets[pos - 1] = rollout.token_ids[pos];
-        }
-    }
-
-    // Для каждого токена ответа вычисляем лог-вероятность log_pi_theta
-    // через cross_entropy к соответствующей позиции логитов
-    let mut token_losses = Vec::with_capacity(completion_len);
+    let mut total_loss: Option<Tensor> = None;
 
     for (step, &token_id) in rollout.token_ids[prompt_len..].iter().enumerate() {
         let logit_idx = prompt_len - 1 + step;
+        if logit_idx >= n_logits {
+            break;
+        }
         let row = &logits_data[logit_idx * vocab_size..(logit_idx + 1) * vocab_size];
 
         // Softmax лог-вероятность для выбранного токена
@@ -195,34 +188,59 @@ pub fn grpo_completion_loss(
         let ppo_surr = surr1.min(surr2);
 
         // KL штраф относительно опорной модели: D_KL ~ exp(log_ref - log_curr) - (log_ref - log_curr) - 1
-        let kl_penalty = if let Some(ref_lps) = ref_log_probs {
+        let (kl_penalty, kl_grad_weight) = if let Some(ref_lps) = ref_log_probs {
             if step < ref_lps.len() {
                 let log_ref = ref_lps[step];
                 let diff = log_ref - log_pi_curr;
-                diff.exp() - diff - 1.0
+                (diff.exp() - diff - 1.0, cfg.kl_coeff * (diff.exp() - 1.0))
             } else {
-                0.0
+                (0.0, 0.0)
             }
         } else {
-            0.0
+            (0.0, 0.0)
         };
 
         let token_obj = ppo_surr - cfg.kl_coeff * kl_penalty;
         total_surrogate += token_obj;
 
-        // Эффективный вес для градиента: при положительном преимуществе минимизируем CE (увеличиваем log_pi)
-        // Масштабируем градиент через cross_entropy с весом adv / completion_len
-        token_losses.push(-token_obj);
+        // PPO clipping: если surr1 > surr2, градиент суррогата клипирован (равен 0)
+        let ppo_weight = if surr1 <= surr2 {
+            ratio * adv
+        } else {
+            0.0
+        };
+
+        let token_weight = (ppo_weight + kl_grad_weight) * inv_len;
+
+        if token_weight.abs() > 1e-12 {
+            let mut single_target = vec![tl_tensor::IGNORE; n_logits];
+            single_target[logit_idx] = token_id;
+            let ce_t = model_logits.cross_entropy(&single_target);
+            let ce_val = -log_pi_curr;
+            let ce_diff = ce_t.add_scalar(-ce_val);
+            let weighted_ce = ce_diff.mul_scalar(token_weight);
+            total_loss = match total_loss {
+                Some(acc) => Some(acc + &weighted_ce),
+                None => Some(weighted_ce),
+            };
+        }
     }
 
-    // Дифференцируемая часть: используем cross_entropy среза ответа, взвешенную по -adv.
-    // Так как Tensor::cross_entropy уже делит сумму на число валидных токенов (completion_len),
-    // умножение на -adv дает точный средний градиент d/dz [ (1/|o|) sum log_pi * A ].
-    let ce_tensor = model_logits.cross_entropy(&targets);
-    let scale_factor = -adv;
-    let loss_tensor = ce_tensor.mul_scalar(scale_factor);
+    let inv_len = 1.0 / (completion_len as f32).max(1.0);
+    let avg_surrogate = total_surrogate * inv_len;
 
-    let avg_surrogate = total_surrogate / (completion_len as f32).max(1.0);
+    let base_loss = match total_loss {
+        Some(acc) => acc,
+        None => {
+            if model_logits.requires_grad() {
+                model_logits.sum().mul_scalar(0.0)
+            } else {
+                Tensor::scalar(0.0)
+            }
+        }
+    };
+
+    let loss_tensor = base_loss.add_scalar(-avg_surrogate);
     (loss_tensor, avg_surrogate)
 }
 
@@ -236,7 +254,10 @@ pub fn generate_group_rollouts(
     rng: &mut Rng,
 ) -> Vec<GrpoRollout> {
     let eot = tok.special_id("<|endoftext|>").unwrap_or(0) as usize;
-    let prompt_tokens: Vec<usize> = tok.encode(prompt).into_iter().map(|t| t as usize).collect();
+    let mut prompt_tokens: Vec<usize> = tok.encode(prompt).into_iter().map(|t| t as usize).collect();
+    if prompt_tokens.is_empty() {
+        prompt_tokens.push(eot);
+    }
 
     let sampler = Sampler {
         temperature: cfg.temperature,
@@ -253,20 +274,25 @@ pub fn generate_group_rollouts(
         let mut session = Session::new(model);
 
         // Прогреваем кэш промптом и получаем логиты первого токена
-        let mut logits = if !tokens.is_empty() {
-            session.feed(&tokens)
-        } else {
-            session.feed(&[0])
-        };
+        let mut logits = session.feed(&tokens);
 
         // Авторегрессионная генерация ответа
         for _ in 0..cfg.max_new_tokens {
-            let next_token = sampler.sample(&logits, rng);
+            let probs = sampler.probabilities(&logits);
+            let r = rng.next_f32();
+            let mut acc = 0.0;
+            let mut next_token = 0;
+            for (i, &p) in probs.iter().enumerate() {
+                if p > 0.0 {
+                    acc += p;
+                    next_token = i;
+                    if r < acc {
+                        break;
+                    }
+                }
+            }
 
-            // Запоминаем log_pi_old для шага PPO
-            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let sum_exp: f32 = logits.iter().map(|&x| (x - max_l).exp()).sum();
-            let log_prob = logits[next_token] - max_l - sum_exp.ln();
+            let log_prob = probs[next_token].max(1e-12).ln();
 
             old_log_probs.push(log_prob);
             tokens.push(next_token);

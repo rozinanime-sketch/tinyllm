@@ -220,11 +220,31 @@ impl MlaAttention {
         let scores_rope = q_r.matmul(&full_kr.transpose());
         let scores = (&scores_content + &scores_rope).mul_scalar(scale);
 
-        // Для новых токенов: softmax по всем прошлым токенам кэша (с учетом soft_cap, как в forward)
-        let attn = match self.cfg.soft_cap {
-            Some(cap) if cap > 0.0 => scores.soft_cap(cap).softmax(),
-            _ => scores.softmax(),
+        // Мягкое ограничение скоров (Gemma 2 soft-capping)
+        let scores_capped = match self.cfg.soft_cap {
+            Some(cap) if cap > 0.0 => scores.soft_cap(cap),
+            _ => scores,
         };
+
+        // Если передана пачка токенов (t > 1), накладываем причинную маску (causal mask)
+        // на будущие позиции текущей пачки: токен i видит только 0..=(cur_pos + i)
+        let masked_scores = if t > 1 {
+            let mut data = scores_capped.data().to_vec();
+            for head in 0..h {
+                for i in 0..t {
+                    let allowed = cur_pos + i + 1;
+                    let row_start = (head * t + i) * total_t;
+                    for j in allowed..total_t {
+                        data[row_start + j] = f32::NEG_INFINITY;
+                    }
+                }
+            }
+            Tensor::from_vec(data, &[1, h, t, total_t])
+        } else {
+            scores_capped
+        };
+
+        let attn = masked_scores.softmax();
         let out = attn.matmul(&v_c);
         let merged = out.permute(&[0, 2, 1, 3]).reshape(&[1, t, h * dh]);
         self.w_o.forward(&merged)

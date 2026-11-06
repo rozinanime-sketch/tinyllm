@@ -653,6 +653,51 @@ impl Model {
         self.rope.set_scaling(scaling);
     }
 
+    /// 64-битный отпечаток (fingerprint) весов модели.
+    /// Позволяет отличать чекпоинты и дообученные модели с одинаковой конфигурацией.
+    pub fn weights_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let tok_data = self.tok_emb.weight.data();
+        let stride = (tok_data.len() / 64).max(1);
+        for &val in tok_data.iter().step_by(stride) {
+            val.to_bits().hash(&mut hasher);
+        }
+        let norm_data = self.norm.gamma.data();
+        for &val in norm_data.iter() {
+            val.to_bits().hash(&mut hasher);
+        }
+        if let Some(b) = self.blocks.first() {
+            let wq_data = b.attn.wq.weight.data();
+            let stride = (wq_data.len() / 32).max(1);
+            for &val in wq_data.iter().step_by(stride) {
+                val.to_bits().hash(&mut hasher);
+            }
+        }
+        if let Some(b) = self.blocks.last() {
+            let w2_data = b.ffn.w2.weight.data();
+            let stride = (w2_data.len() / 32).max(1);
+            for &val in w2_data.iter().step_by(stride) {
+                val.to_bits().hash(&mut hasher);
+            }
+        }
+        if let Some(copy) = &self.copy {
+            for &val in copy.gate.weight.data().iter() {
+                val.to_bits().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Уникальный 64-битный идентификатор модели, объединяющий архитектуру и фактические веса.
+    pub fn model_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.cfg.model_id().hash(&mut hasher);
+        self.weights_fingerprint().hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Переносит параметры на видеокарту: дальше прямой и обратный проходы и шаг
     /// оптимизатора считаются там. Ошибка — если видеокарты нет.
     pub fn to_gpu(&self) -> Result<String, String> {

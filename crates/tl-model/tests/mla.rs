@@ -104,3 +104,60 @@ fn test_mla_cached_generation_matches_forward() {
         }
     }
 }
+
+#[test]
+fn test_mla_multi_token_cached_chunk_matches_forward() {
+    let d = 16;
+    let (h, dh) = (2, 8);
+    let mut rng = Rng::new(1234);
+
+    let mut cfg = MlaConfig::new(d, h, dh);
+    cfg.kv_lora_rank = 8;
+    cfg.qk_rope_head_dim = 4;
+    cfg.soft_cap = Some(15.0);
+
+    let mla = MlaAttention::new(cfg, 0.02, &mut rng);
+    let rope = Rope::new(4, 10000.0);
+
+    let mut cache = MlaCache::new(8, 4);
+
+    // 1. Подаем сразу чанк из 4 токенов (t = 4 > 1) в forward_cached
+    let chunk1 = Tensor::randn(&[1, 4, d], 0.5, &mut rng);
+    let out_cached1 = mla.forward_cached(&chunk1, &rope, &mut cache);
+    assert_eq!(out_cached1.shape(), &[1, 4, d]);
+    assert_eq!(cache.len(), 4);
+
+    let out_full1 = mla.forward(&chunk1, &rope);
+    assert_eq!(out_full1.shape(), &[1, 4, d]);
+
+    // Проверяем строгое совпадение с forward благодаря causal mask
+    let d_c1 = out_cached1.data();
+    let d_f1 = out_full1.data();
+    for (i, (&a, &b)) in d_c1.iter().zip(d_f1.iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "Chunk 1 mismatch at index {i}: cached {a}, full {b}"
+        );
+    }
+
+    // 2. Добавляем второй чанк из 2 токенов поверх уже заполненного кэша
+    let chunk2 = Tensor::randn(&[1, 2, d], 0.5, &mut rng);
+    let out_cached2 = mla.forward_cached(&chunk2, &rope, &mut cache);
+    assert_eq!(out_cached2.shape(), &[1, 2, d]);
+    assert_eq!(cache.len(), 6);
+
+    // Полный forward по всем 6 токенам
+    let mut full_6 = chunk1.data().to_vec();
+    full_6.extend_from_slice(&chunk2.data());
+    let full_tensor = Tensor::from_vec(full_6, &[1, 6, d]);
+    let full_out_6 = mla.forward(&full_tensor, &rope);
+    let d_f_last2 = &full_out_6.data()[4 * d..6 * d];
+    let d_c2 = out_cached2.data();
+
+    for (i, (&a, &b)) in d_c2.iter().zip(d_f_last2).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "Chunk 2 continuation mismatch at index {i}: cached {a}, full {b}"
+        );
+    }
+}

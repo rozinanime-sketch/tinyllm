@@ -738,6 +738,53 @@ impl QuantizedModel {
         self.rope.set_scaling(scaling);
     }
 
+    /// 64-битный отпечаток (fingerprint) квантованных весов модели.
+    pub fn weights_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let stride = (self.tok_emb.len() / 64).max(1);
+        for &val in self.tok_emb.iter().step_by(stride) {
+            val.to_bits().hash(&mut hasher);
+        }
+        for &val in &self.norm {
+            val.to_bits().hash(&mut hasher);
+        }
+        if let Some(b) = self.blocks.first() {
+            match &b.wq.weight {
+                AnyQuantizedMatrix::Q4(m) => {
+                    for blk in m.blocks.iter().take(8) {
+                        blk.d.to_bits().hash(&mut hasher);
+                    }
+                }
+                AnyQuantizedMatrix::Q4_K(m) => {
+                    for blk in m.blocks.iter().take(4) {
+                        blk.d.to_bits().hash(&mut hasher);
+                    }
+                }
+                AnyQuantizedMatrix::Q3_K(m) => {
+                    for blk in m.blocks.iter().take(4) {
+                        blk.d.to_bits().hash(&mut hasher);
+                    }
+                }
+                AnyQuantizedMatrix::Q6_K(m) => {
+                    for blk in m.blocks.iter().take(4) {
+                        blk.d.to_bits().hash(&mut hasher);
+                    }
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Уникальный 64-битный идентификатор квантованной модели (архитектура + веса).
+    pub fn model_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.cfg.model_id().hash(&mut hasher);
+        self.weights_fingerprint().hash(&mut hasher);
+        hasher.finish()
+    }
+
     #[inline]
     fn apply_rope_heads(&self, x: &mut [f32], pos: usize, n_heads: usize, _head_dim: usize) {
         self.rope.apply_to_slice(x, pos, n_heads);
@@ -817,7 +864,7 @@ impl<'m> QuantizedSession<'m> {
         prefix_cache: &mut crate::PrefixKvCache,
         new_tokens: &[usize],
     ) -> Vec<f32> {
-        let model_id = self.model.cfg.model_id();
+        let model_id = self.model.model_id();
         if self.tokens.is_empty() {
             if let Some((matched_len, cached_kv, cached_logits)) =
                 prefix_cache.match_longest_for_model(model_id, new_tokens)
