@@ -18,8 +18,8 @@ log() { echo "$(date +%T) $*"; }
 
 # данные: каталог датасета (там лежит словарь)
 if [ -z "${DATA:-}" ]; then
-    BPE=$(find /kaggle/input -name 'arknights-ru-4k.bpe' 2>/dev/null | head -1)
-    [ -n "$BPE" ] || { echo "no dataset with arknights-ru-4k.bpe in /kaggle/input: add it as input"; exit 1; }
+    BPE=$(find /kaggle/input \( -name 'arknights-ru-4k.bpe' -o -name 'arknights-v3-8k.bpe' -o -name '*.bpe' \) 2>/dev/null | head -1)
+    [ -n "$BPE" ] || { echo "no dataset with *.bpe in /kaggle/input: add tinyllm-data as input"; exit 1; }
     DATA=$(dirname "$BPE")
 fi
 log "data: $DATA"
