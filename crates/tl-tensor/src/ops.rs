@@ -765,6 +765,36 @@ impl Tensor {
         *self.0.gpu.borrow_mut() = None;
     }
 
+    /// Выделяет непрерывный срез строк `start..start + len` по первой размерности.
+    /// Результат имеет форму `[len, ...]`.
+    pub fn slice_rows(&self, start: usize, len: usize) -> Tensor {
+        let n = self.shape()[0];
+        assert!(start + len <= n, "slice_rows: start {start} + len {len} > n {n}");
+        let row_size = self.numel() / n;
+        let mut new_shape = self.shape().to_vec();
+        new_shape[0] = len;
+
+        let data = self.data();
+        let s = start * row_size;
+        let e = (start + len) * row_size;
+        let slice = data[s..e].to_vec();
+        drop(data);
+
+        if self.is_gpu() {
+            Tensor::from_gpu_op(
+                crate::gpu::upload(&slice),
+                new_shape,
+                Op::SliceRows(self.clone(), start, len),
+            )
+        } else {
+            Tensor::from_op(
+                slice,
+                new_shape,
+                Op::SliceRows(self.clone(), start, len),
+            )
+        }
+    }
+
     /// Раскладывает веса позиций по токенам: self [B, T, S], `ids` — B·S токенов,
     /// результат [B, T, V], где out[b, t, ids[b, s]] += self[b, t, s].
     /// То же, что `self · onehot(ids)`, но за B·T·S операций вместо B·T·S·V.
@@ -1135,6 +1165,32 @@ impl Tensor {
                         grow[targets[r]] -= scale;
                     });
                     a.accum_grad(&ga);
+                }
+            }
+            Op::SliceRows(a, start, len) => {
+                if a.requires_grad() {
+                    let row_size = a.numel() / a.shape()[0];
+                    let s = *start * row_size;
+                    let e = (*start + *len) * row_size;
+                    if a.is_gpu() {
+                        let mut full_g = vec![0.0f32; a.numel()];
+                        full_g[s..e].copy_from_slice(g);
+                        a.accum_grad(&full_g);
+                    } else {
+                        let mut gr = a.0.grad.borrow_mut();
+                        match gr.as_mut() {
+                            None => {
+                                let mut v = vec![0.0f32; a.numel()];
+                                v[s..e].copy_from_slice(g);
+                                *gr = Some(v);
+                            }
+                            Some(v) => {
+                                for (dst, &src) in v[s..e].iter_mut().zip(g) {
+                                    *dst += src;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Op::PointerMix(zt, st, ct, eps) => {

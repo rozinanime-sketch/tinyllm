@@ -586,3 +586,52 @@ fn truncate_after_streaming_eviction_preserves_absolute_position() {
     assert_eq!(cache.absolute_position(), 23);
 }
 
+#[test]
+fn chunked_loss_matches_full_loss_and_gradients() {
+    let cfg = Config {
+        max_seq_len: 64,
+        ..tiny()
+    };
+    let model1 = Model::new(cfg.clone(), &mut Rng::new(42));
+    let model2 = Model::new(cfg, &mut Rng::new(42)); // identical weights
+
+    // Batch = 2, Seq = 16 (total 32 tokens)
+    let ids: Vec<usize> = (0..32).map(|i| (i % 9) + 1).collect();
+    let mut targets: Vec<usize> = (0..32).map(|i| ((i + 1) % 9) + 1).collect();
+    // Insert some IGNORE tokens to test masked elements
+    targets[3] = tl_tensor::IGNORE;
+    targets[18] = tl_tensor::IGNORE;
+
+    // Direct unchunked loss
+    let loss_full = {
+        let logits = model1.forward(&ids, 2);
+        logits.reshape(&[ids.len(), model1.cfg.vocab_size]).cross_entropy(&targets)
+    };
+    loss_full.backward();
+
+    // Chunked loss with small chunk size 6 to force multiple uneven chunks
+    let loss_chunked = model2.chunked_loss(&ids, &targets, 2, 6);
+    loss_chunked.backward();
+
+    let diff_val = (loss_full.item() - loss_chunked.item()).abs();
+    assert!(
+        diff_val < 1e-4,
+        "Loss value mismatch: full {} vs chunked {}",
+        loss_full.item(),
+        loss_chunked.item()
+    );
+
+    // Verify all parameter gradients match
+    for (p1, p2) in model1.parameters().iter().zip(model2.parameters()) {
+        let g1 = p1.grad().expect("p1 grad");
+        let g2 = p2.grad().expect("p2 grad");
+        assert_eq!(g1.len(), g2.len());
+        for (idx, (&v1, &v2)) in g1.iter().zip(&g2).enumerate() {
+            assert!(
+                (v1 - v2).abs() < 1e-4,
+                "Gradient mismatch at index {idx}: full {v1} vs chunked {v2}"
+            );
+        }
+    }
+}
+

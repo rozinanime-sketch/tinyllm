@@ -836,19 +836,8 @@ impl Model {
     /// Логиты следующего токена для каждой позиции.
     /// `ids` — `batch` последовательностей одной длины подряд; результат [B, T, V].
     pub fn forward(&self, ids: &[usize], batch: usize) -> Tensor {
-        assert!(batch > 0 && ids.len().is_multiple_of(batch), "ids length {} is not a multiple of batch {batch}", ids.len());
-        let t = ids.len() / batch;
-        assert!(
-            t <= self.cfg.max_seq_len,
-            "sequence length {t} exceeds max_seq_len {}",
-            self.cfg.max_seq_len
-        );
-        let mut x = self.tok_emb.forward(ids).reshape(&[batch, t, self.cfg.d_model]);
-        for block in &self.blocks {
-            x = block.forward(&x, &self.rope);
-        }
+        let h = self.forward_hidden(ids, batch);
         // выход использует ту же матрицу, что и вход: токен, похожий на вектор x, получает высокий логит
-        let h = self.norm.forward(&x);
         let mut logits = h.matmul(&self.tok_emb.weight.transpose());
         if let Some(cap) = self.cfg.final_logit_soft_cap {
             if cap > 0.0 {
@@ -861,11 +850,89 @@ impl Model {
         }
     }
 
+    /// Возвращает нормализованные скрытые состояния после всех блоков трансформера [B, T, D].
+    pub fn forward_hidden(&self, ids: &[usize], batch: usize) -> Tensor {
+        assert!(batch > 0 && ids.len().is_multiple_of(batch), "ids length {} is not a multiple of batch {batch}", ids.len());
+        let t = ids.len() / batch;
+        assert!(
+            t <= self.cfg.max_seq_len,
+            "sequence length {t} exceeds max_seq_len {}",
+            self.cfg.max_seq_len
+        );
+        let mut x = self.tok_emb.forward(ids).reshape(&[batch, t, self.cfg.d_model]);
+        for block in &self.blocks {
+            x = block.forward(&x, &self.rope);
+        }
+        self.norm.forward(&x)
+    }
+
     /// Средняя кросс-энтропия предсказания `targets` (обычно это `ids`, сдвинутые на один токен).
+    /// Для длинных последовательностей без копирующей головы автоматически использует
+    /// Chunked Cross-Entropy, предотвращая материализацию гигантского тензора логитов.
     pub fn loss(&self, ids: &[usize], targets: &[usize], batch: usize) -> Tensor {
         assert_eq!(ids.len(), targets.len(), "ids and targets must have the same length");
+        if ids.len() > 512 && self.copy.is_none() {
+            return self.chunked_loss(ids, targets, batch, 256);
+        }
         let logits = self.forward(ids, batch);
         logits.reshape(&[ids.len(), self.cfg.vocab_size]).cross_entropy(targets)
+    }
+
+    /// Вычисляет кросс-энтропию по чанкам (Chunked Cross-Entropy), избегая одновременной
+    /// материализации логитов словаря [B * T, V] для всей последовательности.
+    /// Это существенно снижает пик памяти и ускоряет обучение на больших контекстах.
+    pub fn chunked_loss(
+        &self,
+        ids: &[usize],
+        targets: &[usize],
+        batch: usize,
+        chunk_size: usize,
+    ) -> Tensor {
+        assert_eq!(ids.len(), targets.len(), "ids and targets must have the same length");
+        assert!(batch > 0 && ids.len().is_multiple_of(batch), "ids length {} is not a multiple of batch {batch}", ids.len());
+        assert!(chunk_size > 0, "chunk_size must be positive");
+
+        if self.copy.is_some() || ids.len() <= chunk_size {
+            let logits = self.forward(ids, batch);
+            return logits.reshape(&[ids.len(), self.cfg.vocab_size]).cross_entropy(targets);
+        }
+
+        let counted_total = targets.iter().filter(|&&tgt| tgt != tl_tensor::IGNORE).count();
+        if counted_total == 0 {
+            return Tensor::zeros(&[1]);
+        }
+
+        let h = self.forward_hidden(ids, batch).reshape(&[ids.len(), self.cfg.d_model]);
+        let w_t = self.tok_emb.weight.transpose();
+        let mut total_loss = None;
+
+        for start in (0..ids.len()).step_by(chunk_size) {
+            let cur_len = chunk_size.min(ids.len() - start);
+            let chunk_targets = &targets[start..start + cur_len];
+            let counted_chunk = chunk_targets.iter().filter(|&&tgt| tgt != tl_tensor::IGNORE).count();
+            if counted_chunk == 0 {
+                continue;
+            }
+
+            let h_chunk = h.slice_rows(start, cur_len);
+            let mut logits_chunk = h_chunk.matmul(&w_t);
+            if let Some(cap) = self.cfg.final_logit_soft_cap {
+                if cap > 0.0 {
+                    logits_chunk = logits_chunk.soft_cap(cap);
+                }
+            }
+
+            let loss_chunk = logits_chunk.cross_entropy(chunk_targets);
+            let chunk_weight = counted_chunk as f32 / counted_total as f32;
+            let weighted_loss = loss_chunk.mul_scalar(chunk_weight);
+
+            total_loss = match total_loss {
+                None => Some(weighted_loss),
+                Some(prev) => Some(prev.add(&weighted_loss)),
+            };
+        }
+
+        total_loss.unwrap_or_else(|| Tensor::zeros(&[1]))
     }
 
     /// Логиты следующего токена после `context` (берутся последние max_seq_len токенов).

@@ -812,6 +812,23 @@ pub(crate) fn backward_step(t: &Tensor) {
             });
             slots.into_iter().for_each(Slot::done);
         }
+        Op::SliceRows(a, start, len) => {
+            if a.requires_grad() {
+                let g_vec = download(&g);
+                let row_size = a.numel() / a.shape()[0];
+                let s = *start * row_size;
+                let e = (*start + *len) * row_size;
+                let mut full_g = vec![0.0f32; a.numel()];
+                full_g[s..e].copy_from_slice(&g_vec);
+                if let Some(s_slot) = slot(a) {
+                    let buf_up = upload(&full_g);
+                    record(|r| r.add(&s_slot.buf, &buf_up, &s_slot.buf));
+                    s_slot.done();
+                } else {
+                    a.accum_grad(&full_g);
+                }
+            }
+        }
         Op::Leaf => {}
         _ => unreachable!("unary ops are handled above"),
     }

@@ -116,6 +116,8 @@ pub(crate) enum Op {
     RepeatKv(Tensor, usize),
     /// FlashAttention причинное внимание: Q [B, H_q, T, D], K [B, H_kv, T, D], V [B, H_kv, T, D], scale.
     FlashAttnCausal(Tensor, Tensor, Tensor, f32),
+    /// Срез строк: x [N, ...], start, len -> [len, ...].
+    SliceRows(Tensor, usize, usize),
 }
 
 impl Op {
@@ -154,6 +156,7 @@ impl Op {
             Op::SiluMul(..) => "silu_mul",
             Op::RepeatKv(..) => "repeat_kv",
             Op::FlashAttnCausal(..) => "flash_attn_causal",
+            Op::SliceRows(..) => "slice_rows",
         }
     }
 
@@ -188,6 +191,7 @@ impl Op {
             | Op::CausalSoftmax(a, _)
             | Op::CrossEntropy(a, _, _)
             | Op::Embedding(a, _)
+            | Op::SliceRows(a, _, _)
             | Op::ScatterCols(a, _) => vec![a],
         }
     }

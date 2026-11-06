@@ -333,3 +333,14 @@ fn flash_attn_causal_gradcheck() {
         |x| x[0].flash_attn_causal(&x[1], &x[2], 0.5),
     );
 }
+
+#[test]
+fn slice_rows_gradcheck() {
+    // [N=6, D=5], срез со 2 строки длины 3
+    check(
+        "slice_rows",
+        &[&[6, 5]],
+        false,
+        |x| x[0].slice_rows(2, 3),
+    );
+}
