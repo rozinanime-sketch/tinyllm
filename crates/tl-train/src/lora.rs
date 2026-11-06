@@ -98,9 +98,9 @@ impl LoraLayer {
         vec![self.a.clone(), self.b.clone()]
     }
 
-    /// Вычисляет матрицу дельты весов $\Delta W = \frac{\alpha}{r} (B \cdot A) \in \mathbb{R}^{d_{out} \times d_{in}}$.
+    /// Вычисляет матрицу дельты весов $\Delta W = \frac{\alpha}{r} (A^T \cdot B^T) = \frac{\alpha}{r} (B \cdot A)^T \in \mathbb{R}^{d_{in} \times d_{out}}$.
     pub fn weight_delta(&self) -> Tensor {
-        self.b.matmul(&self.a).mul_scalar(self.scale())
+        self.b.matmul(&self.a).transpose().mul_scalar(self.scale())
     }
 }
 
@@ -116,13 +116,15 @@ impl LoraAdapter {
         let mut layers = HashMap::new();
         let d = model.cfg.d_model;
         let d_ff = model.cfg.d_ff;
+        let d_kv = model.cfg.actual_n_kv_heads() * model.cfg.head_dim();
         let (r, alpha) = (config.r, config.alpha);
 
         for i in 0..model.blocks.len() {
             for target in &config.target_modules {
                 let name = format!("layers.{i}.{target}");
                 let (d_in, d_out) = match target.as_str() {
-                    "attn.wq" | "attn.wk" | "attn.wv" => (d, d),
+                    "attn.wq" => (d, d),
+                    "attn.wk" | "attn.wv" => (d, d_kv),
                     "attn.wo" => (d, d),
                     "ffn.w1" | "ffn.w3" => (d, d_ff),
                     "ffn.w2" => (d_ff, d),

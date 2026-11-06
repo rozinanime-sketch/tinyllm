@@ -477,7 +477,7 @@ fn test_performance_and_stress() {
         let t_gen = Instant::now();
         let tok = &answerer.tok;
         let ids: Vec<usize> = tok.encode(test_prompt).into_iter().map(|i| i as usize).collect();
-        let qm = match &answerer.backend {
+        let qm = match &*answerer.backend {
             tl_rag::ModelBackend::Quant(m) => m,
             _ => panic!("Expected quantized backend"),
         };

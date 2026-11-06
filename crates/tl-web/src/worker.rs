@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -181,20 +182,35 @@ struct ActiveClient {
 
 /// Состояние загруженной модели и активного движка непрерывного батчинга.
 struct ModelState {
-    own: Box<OwnModel>,
-    engine: ContinuousBatchEngine<'static, ModelBackend>,
+    own: OwnModel,
+    engine: ContinuousBatchEngine<Rc<ModelBackend>>,
 }
 
 pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initial_model: Option<String>) {
     let mut model_state: Option<ModelState> = None;
 
     let load = |path: &str| -> Result<ModelState, String> {
-        let mut m = OwnModel::load_auto(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut own = OwnModel::load_auto(path).map_err(|e| format!("{path}: {e}"))?;
         let names = index.lock().unwrap().operator_names(COLLECTION).map_err(|e| e.to_string())?;
-        m.gate = tl_rag::gate::AnswerGate::load_default(names);
-        let own = Box::new(m);
-        let backend_ptr: &'static ModelBackend = unsafe { std::mem::transmute(&own.backend) };
-        let engine = ContinuousBatchEngine::new(backend_ptr, 2048, 16, 16);
+        own.gate = tl_rag::gate::AnswerGate::load_default(names);
+
+        if let Ok(layers_str) = std::env::var("TL_GPU_LAYERS") {
+            if let Ok(n) = layers_str.parse::<usize>() {
+                if n > 0 {
+                    match own.to_hybrid_gpu(n) {
+                        Ok(msg) => eprintln!("GPU hybrid acceleration: {msg}"),
+                        Err(e) => eprintln!("GPU hybrid acceleration warning: {e}"),
+                    }
+                }
+            }
+        } else if std::env::var("TL_GPU").is_ok_and(|v| v != "0") {
+            match own.to_gpu() {
+                Ok(msg) => eprintln!("GPU acceleration: {msg}"),
+                Err(e) => eprintln!("GPU acceleration warning: {e}"),
+            }
+        }
+
+        let engine = ContinuousBatchEngine::new(own.backend.clone(), 2048, 16, 16);
         Ok(ModelState { own, engine })
     };
 
@@ -268,8 +284,8 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initi
                                 chat.finish(id, Some("модель не загружена: выберите её на вкладке «Модели»".to_string()));
                             }
                             Some(state) => {
-                                let own: &'static OwnModel = unsafe { std::mem::transmute(&*state.own) };
-                                match prepare_request(&chat, id, &question, own, &index) {
+                                let prep = prepare_request(&chat, id, &question, &state.own, &index);
+                                match prep {
                                     Ok(Some((prompt_ids, eot))) => {
                                         let params = SamplingParams {
                                             max_new_tokens: state.own.max_answer_tokens,
@@ -315,42 +331,45 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initi
         for out in step_outputs {
             let id = out.id;
             if let Some(tok) = out.token {
-                chat.total_tokens.fetch_add(1, Ordering::Relaxed);
-                if let Some(client) = clients.get_mut(&id) {
-                    client.out_tokens.push(tok);
-                    client.pending.extend_from_slice(state.own.tok.token_bytes(tok as u32));
-                    let valid = match std::str::from_utf8(&client.pending) {
-                        Ok(s) => s.len(),
-                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                        Err(_) => client.pending.len(),
-                    };
-                    if valid > 0 {
-                        let text = String::from_utf8_lossy(&client.pending[..valid]).into_owned();
-                        client.pending.drain(..valid);
-                        chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
-                    }
-
-                    // Детекция многотокенного зацикливания (период от 2 до 8 токенов повторен 3 раза подряд)
-                    let is_looping = client.out_tokens.len() >= 12 && (2..=8).any(|period| {
-                        let n = client.out_tokens.len();
-                        if n < 3 * period {
-                            return false;
-                        }
-                        let tail = &client.out_tokens[n - period..];
-                        let mid = &client.out_tokens[n - 2 * period..n - period];
-                        let prev = &client.out_tokens[n - 3 * period..n - 2 * period];
-                        tail == mid && mid == prev
-                    });
-
-                    if is_looping {
-                        state.engine.cancel_request(id);
-                        if !client.pending.is_empty() {
-                            let text = String::from_utf8_lossy(&client.pending).into_owned();
+                let is_stop = state.own.tok.special_id("<|endoftext|>").is_some_and(|eot| tok == eot as usize);
+                if !is_stop {
+                    chat.total_tokens.fetch_add(1, Ordering::Relaxed);
+                    if let Some(client) = clients.get_mut(&id) {
+                        client.out_tokens.push(tok);
+                        client.pending.extend_from_slice(state.own.tok.token_bytes(tok as u32));
+                        let valid = match std::str::from_utf8(&client.pending) {
+                            Ok(s) => s.len(),
+                            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                            Err(_) => client.pending.len(),
+                        };
+                        if valid > 0 {
+                            let text = String::from_utf8_lossy(&client.pending[..valid]).into_owned();
+                            client.pending.drain(..valid);
                             chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
                         }
-                        chat.finish(id, None);
-                        clients.remove(&id);
-                        continue;
+
+                        // Детекция многотокенного зацикливания (период от 2 до 8 токенов повторен 3 раза подряд)
+                        let is_looping = client.out_tokens.len() >= 12 && (2..=8).any(|period| {
+                            let n = client.out_tokens.len();
+                            if n < 3 * period {
+                                return false;
+                            }
+                            let tail = &client.out_tokens[n - period..];
+                            let mid = &client.out_tokens[n - 2 * period..n - period];
+                            let prev = &client.out_tokens[n - 3 * period..n - 2 * period];
+                            tail == mid && mid == prev
+                        });
+
+                        if is_looping {
+                            state.engine.cancel_request(id);
+                            if !client.pending.is_empty() {
+                                let text = String::from_utf8_lossy(&client.pending).into_owned();
+                                chat.update(id, ChatEvent::Token { id, text: text.clone() }, |m| m.answer.push_str(&text));
+                            }
+                            chat.finish(id, None);
+                            clients.remove(&id);
+                            continue;
+                        }
                     }
                 }
             }
@@ -554,7 +573,7 @@ fn prepare_request(
     chat: &Chat,
     id: u64,
     question: &str,
-    own: &'static OwnModel,
+    own: &OwnModel,
     index: &Mutex<Index>,
 ) -> Result<PreparedRequest, String> {
     // 0. Проверка системных инструментов агента (Tool Calling)
@@ -773,7 +792,9 @@ mod tests {
         let (events_tx, mut events_rx) = broadcast::channel(128);
         let chat = Arc::new(Chat::new(events_tx));
         let (jobs_tx, jobs_rx) = mpsc::channel();
-        let index = Arc::new(Mutex::new(Index::open(resolve_path("data/store")).unwrap()));
+        let test_store_dir = std::env::temp_dir().join("test_store_web_cb");
+        let _ = std::fs::create_dir_all(&test_store_dir);
+        let index = Arc::new(Mutex::new(Index::open(&test_store_dir).unwrap()));
 
         let chat_clone = chat.clone();
         let path_str = model_path.display().to_string();

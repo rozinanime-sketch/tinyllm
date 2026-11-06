@@ -83,7 +83,7 @@ impl AnswerGate {
         let name_in_any = !names.is_empty() && used.iter().any(|h| names.iter().any(|n| h.title.contains(n.as_str()) || h.text.contains(n.as_str())));
         let q_words = crate::rerank::words(query);
         let field = crate::rerank::asked_field(&q_words);
-        let field_in_any = field > 0 && used.iter().any(|h| field == 7 || h.text.contains(crate::rerank::FIELDS[field - 1].1));
+        let field_in_any = field > 0 && used.iter().any(|h| hit_has_field(h, field));
 
         let bonus = match (name_in_any, field_in_any) {
             (true, true) => 0.35,
@@ -106,12 +106,21 @@ impl AnswerGate {
         // если в любом из источников есть точное совпадение по имени персонажа и искомому атрибуту
         for hit in used {
             let has_name = !names.is_empty() && names.iter().any(|n| hit.title.contains(n.as_str()) || hit.text.contains(n.as_str()));
-            let has_field = field > 0 && (field == 7 || hit.text.contains(crate::rerank::FIELDS[field - 1].1));
+            let has_field = field > 0 && hit_has_field(hit, field);
             if has_name && has_field && hit.score >= 5.0 {
                 return false;
             }
         }
         self.calibrated_probability(query, used) < self.threshold
+    }
+}
+
+/// Проверяет наличие запрашиваемого поля в источнике (включая валидацию класса оператора).
+fn hit_has_field(hit: &Hit, field: usize) -> bool {
+    match field {
+        0 => false,
+        7 => crate::rerank::hit_has_class(hit),
+        f => hit.text.contains(crate::rerank::FIELDS[f - 1].1),
     }
 }
 
@@ -129,7 +138,7 @@ mod tests {
         let b_model = tl_boost::Model::load(&model_text).unwrap();
         let gate = AnswerGate {
             model: b_model,
-            threshold: 0.1,
+            threshold: 0.7,
             operator_names: operators,
         };
 
@@ -140,7 +149,7 @@ mod tests {
             chunk_id: 1,
             title: "Operator file: Amiya".to_string(),
             canon: true,
-            text: "Amiya is the leader of Rhodes Island. Race: Cautus.".to_string(),
+            text: "Amiya is the leader of Rhodes Island. [Race] Cautus.".to_string(),
             score: 8.5,
         };
 
@@ -155,5 +164,25 @@ mod tests {
 
         let used = vec![hit_dummy, hit_match];
         assert!(!gate.refuses("Какая раса у Amiya?", &used));
+
+        // Проверяем вопрос о классе (field == 7): если источник БЕЗ класса, отказ НЕ сбрасывается!
+        let hit_no_class = Hit {
+            chunk_id: 3,
+            title: "Story of Amiya".to_string(),
+            canon: true,
+            text: "Amiya walking in the garden without mentioning any role or profession.".to_string(),
+            score: 7.0,
+        };
+        assert!(gate.refuses("Какой класс у Amiya?", &[hit_no_class]));
+
+        // Если источник содержит класс оператора в формате досье
+        let hit_with_class = Hit {
+            chunk_id: 4,
+            title: "Operator file: Amiya (Caster, rhodes)".to_string(),
+            canon: true,
+            text: "[Basic Info]\n[Code Name] Amiya\n[Class] Caster".to_string(),
+            score: 7.0,
+        };
+        assert!(!gate.refuses("Какой класс у Amiya?", &[hit_with_class]));
     }
 }

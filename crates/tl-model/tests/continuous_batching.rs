@@ -163,11 +163,60 @@ fn continuous_batching_stops_on_stop_token_and_frees_memory() {
     );
 
     let outputs = engine.run_all();
-    let finish_step = outputs.iter().find(|o| o.id == id && o.finish_reason.is_some());
-    assert!(finish_step.is_some(), "Request should finish on stop token");
+    let finish_step = outputs.iter().find(|o| o.id == id && o.finish_reason.is_some()).expect("Request should finish on stop token");
+    assert_eq!(finish_step.finish_reason, Some(tl_model::FinishReason::Stop(first_pred)));
+    assert_eq!(finish_step.token, None, "Stop token must NOT be emitted in token output stream");
 
     // Память возвращена
     assert_eq!(engine.free_blocks(), initial_free);
+}
+
+#[test]
+fn continuous_batching_temperature_sampling_support() {
+    let mut rng = Rng::new(888);
+    let cfg = Config {
+        vocab_size: 20,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 2,
+        n_kv_heads: 2,
+        d_ff: 64,
+        max_seq_len: 64,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        final_logit_soft_cap: None,
+        attn_logit_soft_cap: None,
+        copy_head: false,
+        qkv_bias: false,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg, &mut rng);
+    let prompt = vec![1, 3, 5];
+
+    let mut engine = ContinuousBatchEngine::new(&model, 32, 4, 2);
+    let id_greedy = engine.add_request(
+        &prompt,
+        SamplingParams {
+            max_new_tokens: 8,
+            stop_tokens: vec![],
+            temperature: 0.0,
+        },
+    );
+    let id_temp = engine.add_request(
+        &prompt,
+        SamplingParams {
+            max_new_tokens: 8,
+            stop_tokens: vec![],
+            temperature: 1.5,
+        },
+    );
+
+    let _ = engine.run_all();
+    let out_greedy = engine.get_finished_output(id_greedy).expect("greedy out");
+    let out_temp = engine.get_finished_output(id_temp).expect("temp out");
+
+    assert_eq!(out_greedy.len(), 8);
+    assert_eq!(out_temp.len(), 8);
 }
 
 #[test]

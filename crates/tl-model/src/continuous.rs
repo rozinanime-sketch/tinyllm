@@ -63,6 +63,26 @@ impl<M: PagedForwardModel + ?Sized> PagedForwardModel for Box<M> {
     }
 }
 
+impl<M: PagedForwardModel + ?Sized> PagedForwardModel for std::rc::Rc<M> {
+    fn config(&self) -> &Config {
+        (**self).config()
+    }
+
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32> {
+        (**self).forward_paged_step(tok, cache, pool)
+    }
+}
+
+impl<M: PagedForwardModel + ?Sized> PagedForwardModel for std::sync::Arc<M> {
+    fn config(&self) -> &Config {
+        (**self).config()
+    }
+
+    fn forward_paged_step(&self, tok: usize, cache: &mut PagedKvCache, pool: &mut BlockPool) -> Vec<f32> {
+        (**self).forward_paged_step(tok, cache, pool)
+    }
+}
+
 /// Причина завершения генерации последовательности.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinishReason {
@@ -128,23 +148,24 @@ pub struct StepOutput {
 }
 
 /// Движок непрерывного батчинга (Continuous Batching Engine).
-pub struct ContinuousBatchEngine<'m, M: PagedForwardModel + ?Sized = Model> {
-    pub model: &'m M,
+pub struct ContinuousBatchEngine<M: PagedForwardModel = Model> {
+    pub model: M,
     pub pool: BlockPool,
     pub block_size: usize,
     pub max_batch_size: usize,
     /// Максимальное число токенов промпта, обрабатываемых за один шаг для одной последовательности (Chunked Prefill).
     pub max_prefill_per_step: usize,
+    pub rng: tl_tensor::Rng,
     waiting: VecDeque<Sequence>,
     running: Vec<Sequence>,
     finished: Vec<Sequence>,
     next_id: u64,
 }
 
-impl<'m, M: PagedForwardModel + ?Sized> ContinuousBatchEngine<'m, M> {
+impl<M: PagedForwardModel> ContinuousBatchEngine<M> {
     /// Создаёт движок с заданным пулом блоков и максимальным размером батча.
     pub fn new(
-        model: &'m M,
+        model: M,
         num_blocks: usize,
         block_size: usize,
         max_batch_size: usize,
@@ -158,6 +179,7 @@ impl<'m, M: PagedForwardModel + ?Sized> ContinuousBatchEngine<'m, M> {
             block_size: block_size.max(1),
             max_batch_size: max_batch_size.max(1),
             max_prefill_per_step: 32,
+            rng: tl_tensor::Rng::new(42),
             waiting: VecDeque::new(),
             running: Vec::new(),
             finished: Vec::new(),
@@ -166,7 +188,7 @@ impl<'m, M: PagedForwardModel + ?Sized> ContinuousBatchEngine<'m, M> {
     }
 
     /// Конструктор с параметрами по умолчанию (1024 блока по 16 токенов, до 16 запросов одновременно).
-    pub fn with_defaults(model: &'m M) -> Self {
+    pub fn with_defaults(model: M) -> Self {
         Self::new(model, 1024, DEFAULT_BLOCK_SIZE, 16)
     }
 
@@ -257,6 +279,35 @@ impl<'m, M: PagedForwardModel + ?Sized> ContinuousBatchEngine<'m, M> {
         self.finished.iter().find(|s| s.id == id).map(|s| s.output.as_slice())
     }
 
+    /// Выбирает следующий токен: жадный выбор при `temperature <= 0.0`
+    /// или вероятностное (мультиномиальное) сэмплирование с температурным масштабированием при `temperature > 0.0`.
+    pub fn sample_token(rng: &mut tl_tensor::Rng, logits: &[f32], output: &[usize], temperature: f32) -> usize {
+        if temperature <= 0.0 {
+            return greedy_no_repeat(logits, output);
+        }
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let inv_t = 1.0 / temperature;
+        let mut exps: Vec<f32> = Vec::with_capacity(logits.len());
+        let mut sum = 0.0f32;
+        for &l in logits {
+            let e = ((l - max_l) * inv_t).exp();
+            exps.push(e);
+            sum += e;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return greedy_no_repeat(logits, output);
+        }
+        let r = rng.next_f32() * sum;
+        let mut acc = 0.0f32;
+        for (i, &p) in exps.iter().enumerate() {
+            acc += p;
+            if r <= acc {
+                return i;
+            }
+        }
+        logits.len().saturating_sub(1)
+    }
+
     /// Выполняет один такт (шаг) планировщика:
     /// 1. Принимает новые запросы из очереди `waiting` при наличии свободных блоков.
     /// 2. Продвигает активные запросы на 1 шаг (prefill чанка или декодирование токена).
@@ -311,13 +362,13 @@ impl<'m, M: PagedForwardModel + ?Sized> ContinuousBatchEngine<'m, M> {
                             });
                             continue;
                         }
-                        let next_tok = greedy_no_repeat(&last_l, &seq.output);
+                        let next_tok = Self::sample_token(&mut self.rng, &last_l, &seq.output, seq.params.temperature);
 
                         if seq.params.stop_tokens.contains(&next_tok) {
                             seq.phase = SequencePhase::Finished(FinishReason::Stop(next_tok));
                             outputs.push(StepOutput {
                                 id: seq.id,
-                                token: Some(next_tok),
+                                token: None,
                                 finish_reason: Some(FinishReason::Stop(next_tok)),
                             });
                         } else {
@@ -344,13 +395,13 @@ impl<'m, M: PagedForwardModel + ?Sized> ContinuousBatchEngine<'m, M> {
                     let last_tok = *seq.output.last().unwrap();
                     let logits = self.model.forward_paged_step(last_tok, &mut seq.cache, &mut self.pool);
                     seq.last_logits = Some(logits.clone());
-                    let next_tok = greedy_no_repeat(&logits, &seq.output);
+                    let next_tok = Self::sample_token(&mut self.rng, &logits, &seq.output, seq.params.temperature);
 
                     if seq.params.stop_tokens.contains(&next_tok) {
                         seq.phase = SequencePhase::Finished(FinishReason::Stop(next_tok));
                         outputs.push(StepOutput {
                             id: seq.id,
-                            token: Some(next_tok),
+                            token: None,
                             finish_reason: Some(FinishReason::Stop(next_tok)),
                         });
                     } else {

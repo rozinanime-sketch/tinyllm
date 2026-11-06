@@ -42,6 +42,44 @@ pub const FIELDS: &[(&[&str], &str)] = &[
 ];
 pub const CLASS_WORDS: &[&str] = &["class", "класс", "класса", "классу"];
 
+pub const ARKNIGHTS_CLASSES: &[&str] = &[
+    "guard", "caster", "sniper", "defender", "medic", "supporter", "specialist", "vanguard",
+    "гвардеец", "заклинатель", "кастер", "снайпер", "защитник", "медик", "поддержка", "саппорт", "специалист", "авангард",
+];
+
+/// Проверяет, содержит ли найденный источник информацию о классе персонажа/оператора.
+pub fn hit_has_class(hit: &Hit) -> bool {
+    let lower_title = hit.title.to_lowercase();
+    let lower_text = hit.text.to_lowercase();
+    let first_line = lower_text.lines().next().unwrap_or("");
+
+    // 1. Формат Operator file: X (Class, faction)
+    if (lower_title.contains("operator file:") || first_line.contains("operator file:"))
+        && (lower_title.contains(" (") || first_line.contains(" ("))
+    {
+        let bracket_content = lower_title
+            .split_once(" (")
+            .or_else(|| first_line.split_once(" ("))
+            .map(|(_, r)| r);
+        if let Some(content) = bracket_content {
+            if ARKNIGHTS_CLASSES.iter().any(|&c| content.contains(c)) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Явное поле [Class] или «Класс:»
+    if lower_text.contains("[class]") || lower_text.contains("класс:") || lower_text.contains("class:") {
+        return true;
+    }
+
+    // 3. Упоминание одного из 8 классов рядом со словом оператор/персонаж
+    ARKNIGHTS_CLASSES.iter().any(|&c| {
+        (lower_title.contains(c) || first_line.contains(c))
+            && (lower_text.contains("operator") || lower_text.contains("оператор") || lower_text.contains("class") || lower_text.contains("класс"))
+    })
+}
+
 pub fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
@@ -83,11 +121,10 @@ pub fn features(query: &str, names: &[String], hit: &Hit, rank: usize, best: f32
     let q_words = words(query);
     let text = hit.text.to_lowercase();
     let t_words = words(&hit.text);
-    let first_line = hit.text.lines().next().unwrap_or("");
     let field = asked_field(&q_words);
     let has_field = match field {
         0 => 0.0,
-        7 => first_line.contains(" (") as u8 as f32, // «Operator file: X (Caster, rhodes)»
+        7 => hit_has_class(hit) as u8 as f32,
         f => hit.text.contains(FIELDS[f - 1].1) as u8 as f32,
     };
     let content: Vec<&String> = q_words.iter().filter(|w| w.chars().count() > 2).collect();

@@ -117,3 +117,54 @@ fn test_lora_merge_into_model() {
     // Отпечаток модели должен измениться, так как веса обновились
     assert_ne!(id_before, id_after, "model_id must change after merging LoRA");
 }
+
+#[test]
+fn test_lora_merge_with_grouped_query_attention() {
+    let mut rng = Rng::new(456);
+    let gqa_cfg = Config {
+        vocab_size: 32,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2, // GQA: 4 query heads, 2 KV heads (d_kv = 16 < d_model = 32)
+        d_ff: 64,
+        max_seq_len: 16,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        copy_head: false,
+        qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
+    };
+    let mut model = Model::new(gqa_cfg, &mut rng);
+    let mut lora = LoraAdapter::new(
+        &model,
+        LoraConfig {
+            r: 4,
+            alpha: 8.0,
+            target_modules: vec![
+                "attn.wq".to_string(),
+                "attn.wk".to_string(),
+                "attn.wv".to_string(),
+                "ffn.w1".to_string(),
+                "ffn.w2".to_string(),
+            ],
+        },
+        &mut rng,
+    );
+
+    // Задаем ненулевые веса для B
+    for layer in lora.layers.values_mut() {
+        let num_elements = layer.d_out * layer.r;
+        let b_weights: Vec<f32> = (0..num_elements).map(|i| (i as f32) * 0.02).collect();
+        layer.b.set_data(b_weights);
+    }
+
+    let id_before = model.model_id();
+    // Проверяем, что merge_into_model не паникует из-за несовпадения размерностей GQA и FFN
+    lora.merge_into_model(&mut model);
+    let id_after = model.model_id();
+
+    assert_ne!(id_before, id_after, "model_id must change after merging LoRA on GQA model");
+}
