@@ -338,3 +338,65 @@ fn test_grpo_policy_probabilities_distribution_aligned_with_sampling() {
         "At step 0 with matching temperature, surrogate must equal advantage 1.5, got {surr}"
     );
 }
+
+#[test]
+fn test_grpo_gradient_matches_numerical_derivative_of_temperature_softmax() {
+    let grpo_cfg = GrpoConfig {
+        group_size: 1,
+        clip_eps: 0.2,
+        kl_coeff: 0.05,
+        temperature: 0.7, // Неединичная температура для строгой проверки производной (1/T)
+        max_new_tokens: 1,
+    };
+
+    let logits_raw = vec![1.2, -0.5, 2.8, 0.4];
+    let logits = tl_tensor::Tensor::param(logits_raw.clone(), &[1, 4]);
+
+    // Вычисляем log_prob для выбранного класса 2 при T = 0.7
+    let curr_log_prob = tl_train::token_log_prob(&logits_raw, 2, 0.7);
+
+    let rollout = GrpoRollout {
+        token_ids: vec![1, 2], // prompt = [1], completion = [2]
+        prompt_len: 1,
+        completion_text: "2".to_string(),
+        old_log_probs: vec![curr_log_prob],
+        reward: 1.0,
+        advantage: 1.5,
+    };
+
+    let ref_log_probs = vec![curr_log_prob - 0.3]; // Отклонение от ref модели для проверки KL градиента
+
+    // 1. Аналитический градиент через autograd
+    let (loss, _) = grpo_completion_loss(&logits, &rollout, &grpo_cfg, Some(&ref_log_probs));
+    loss.backward();
+    let analytical_grad = logits.grad().expect("logits must have grad");
+
+    // 2. Численный градиент через конечные разности: dL/dz_i ~ (L(z+eps) - L(z-eps)) / (2*eps)
+    let eps = 1e-3;
+    let mut numerical_grad = vec![0.0f32; logits_raw.len()];
+    for i in 0..logits_raw.len() {
+        let mut pos = logits_raw.clone();
+        pos[i] += eps;
+        let t_pos = tl_tensor::Tensor::from_vec(pos, &[1, 4]);
+        let (loss_pos, _) = grpo_completion_loss(&t_pos, &rollout, &grpo_cfg, Some(&ref_log_probs));
+
+        let mut neg = logits_raw.clone();
+        neg[i] -= eps;
+        let t_neg = tl_tensor::Tensor::from_vec(neg, &[1, 4]);
+        let (loss_neg, _) = grpo_completion_loss(&t_neg, &rollout, &grpo_cfg, Some(&ref_log_probs));
+
+        numerical_grad[i] = (loss_pos.item() - loss_neg.item()) / (2.0 * eps);
+    }
+
+    // 3. Сверяем каждый элемент градиента
+    for i in 0..logits_raw.len() {
+        let diff = (analytical_grad[i] - numerical_grad[i]).abs();
+        assert!(
+            diff < 1e-3,
+            "Gradient mismatch at index {i}: analytical {}, numerical {}, diff {}",
+            analytical_grad[i],
+            numerical_grad[i],
+            diff
+        );
+    }
+}

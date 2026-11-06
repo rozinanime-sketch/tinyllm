@@ -278,6 +278,7 @@ impl Config {
 // внимание
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
 pub struct Attention {
     pub wq: Linear,
     pub wk: Linear,
@@ -560,6 +561,7 @@ pub fn causal_mask(t: usize) -> Tensor {
 // блок и модель
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
 pub struct Block {
     pub attn_norm: RMSNorm,
     pub attn: Attention,
@@ -609,6 +611,7 @@ impl Block {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Model {
     pub cfg: Config,
     pub tok_emb: Embedding,
@@ -654,39 +657,27 @@ impl Model {
     }
 
     /// 64-битный отпечаток (fingerprint) весов модели.
-    /// Позволяет отличать чекпоинты и дообученные модели с одинаковой конфигурацией,
-    /// проверяя все слои и матрицы весов.
+    /// Последовательно передаёт в хэшер полные байтовые срезы всех матриц и параметров модели.
     pub fn weights_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
 
-        let tok_data = self.tok_emb.weight.data();
-        let mut emb_xor = 0u64;
-        let mut emb_sum = 0u64;
-        for (i, &val) in tok_data.iter().enumerate() {
-            let b = val.to_bits() as u64;
-            emb_xor ^= b.wrapping_mul((i as u64).wrapping_add(1));
-            emb_sum = emb_sum.wrapping_add(b);
+        #[inline]
+        fn hash_raw_bytes<T: Copy>(slice: &[T], h: &mut impl Hasher) {
+            let byte_len = std::mem::size_of_val(slice);
+            let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, byte_len) };
+            h.write(bytes);
         }
-        emb_xor.hash(&mut hasher);
-        emb_sum.hash(&mut hasher);
+
+        let tok_data = self.tok_emb.weight.data();
+        hash_raw_bytes(&tok_data, &mut hasher);
 
         let norm_data = self.norm.gamma.data();
-        for &val in norm_data.iter() {
-            val.to_bits().hash(&mut hasher);
-        }
+        hash_raw_bytes(&norm_data, &mut hasher);
 
         fn hash_tensor(t: &tl_tensor::Tensor, h: &mut impl Hasher) {
             let d = t.data();
-            let mut xor_acc = 0u64;
-            let mut sum_acc = 0u64;
-            for (i, &val) in d.iter().enumerate() {
-                let b = val.to_bits() as u64;
-                xor_acc ^= b.wrapping_mul((i as u64).wrapping_add(1));
-                sum_acc = sum_acc.wrapping_add(b);
-            }
-            xor_acc.hash(h);
-            sum_acc.hash(h);
+            hash_raw_bytes(&d, h);
         }
 
         fn hash_linear(lin: &tl_nn::Linear, h: &mut impl Hasher) {
@@ -711,9 +702,19 @@ impl Model {
         }
 
         if let Some(copy) = &self.copy {
-            for &val in copy.gate.weight.data().iter() {
-                val.to_bits().hash(&mut hasher);
+            hash_tensor(&copy.wq.weight, &mut hasher);
+            if let Some(b) = &copy.wq.bias {
+                hash_tensor(b, &mut hasher);
             }
+            hash_tensor(&copy.wk.weight, &mut hasher);
+            if let Some(b) = &copy.wk.bias {
+                hash_tensor(b, &mut hasher);
+            }
+            hash_tensor(&copy.gate.weight, &mut hasher);
+            if let Some(b) = &copy.gate.bias {
+                hash_tensor(b, &mut hasher);
+            }
+            copy.dim.hash(&mut hasher);
         }
         hasher.finish()
     }

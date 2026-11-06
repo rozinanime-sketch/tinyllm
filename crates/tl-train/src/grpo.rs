@@ -165,6 +165,13 @@ pub fn grpo_completion_loss(
         return (Tensor::scalar(0.0), 0.0);
     }
 
+    // Дифференцируемое температурное масштабирование логитов:
+    // log_pi_theta(y) = (z_y / T) - LSE(z / T) = - CE(z / T, y).
+    // Масштабирование через mul_scalar(1/T) гарантирует корректность градиента d(loss)/dz = (1/T) * (softmax(z/T) - 1_y).
+    let temp = if cfg.temperature > 0.0 { cfg.temperature } else { 1.0 };
+    let inv_t = 1.0 / temp;
+    let scaled_logits = model_logits.mul_scalar(inv_t);
+
     let vocab_size = model_logits.shape()[1];
     let n_logits = model_logits.shape()[0];
     let logits_data = model_logits.data();
@@ -183,7 +190,7 @@ pub fn grpo_completion_loss(
         let row = &logits_data[logit_idx * vocab_size..(logit_idx + 1) * vocab_size];
 
         // Лог-вероятность по согласованной с генерацией политике (с учётом температуры)
-        let log_pi_curr = token_log_prob(row, token_id, cfg.temperature);
+        let log_pi_curr = token_log_prob(row, token_id, temp);
 
         let log_pi_old = if step < rollout.old_log_probs.len() {
             rollout.old_log_probs[step]
@@ -227,7 +234,7 @@ pub fn grpo_completion_loss(
         if token_weight.abs() > 1e-12 {
             let mut single_target = vec![tl_tensor::IGNORE; n_logits];
             single_target[logit_idx] = token_id;
-            let ce_t = model_logits.cross_entropy(&single_target);
+            let ce_t = scaled_logits.cross_entropy(&single_target);
             let ce_val = -log_pi_curr;
             let ce_diff = ce_t.add_scalar(-ce_val);
             let weighted_ce = ce_diff.mul_scalar(token_weight);
@@ -238,14 +245,13 @@ pub fn grpo_completion_loss(
         }
     }
 
-    let inv_len = 1.0 / (completion_len as f32).max(1.0);
     let avg_surrogate = total_surrogate * inv_len;
 
     let base_loss = match total_loss {
         Some(acc) => acc,
         None => {
             if model_logits.requires_grad() {
-                model_logits.sum().mul_scalar(0.0)
+                scaled_logits.sum().mul_scalar(0.0)
             } else {
                 Tensor::scalar(0.0)
             }
@@ -271,11 +277,13 @@ pub fn generate_group_rollouts(
         prompt_tokens.push(eot);
     }
 
+    // В GRPO (DeepSeek-R1) сэмплирование вариантов выполняется из чистого температурного распределения политики
+    // без усечений top-k/top-p/min-p, чтобы реальное распределение сэмплера строго совпадало с дифференцируемым softmax.
     let sampler = Sampler {
         temperature: cfg.temperature,
-        top_k: 40,
-        top_p: 0.95,
-        min_p: 0.05,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
     };
 
     let mut rollouts = Vec::with_capacity(cfg.group_size);

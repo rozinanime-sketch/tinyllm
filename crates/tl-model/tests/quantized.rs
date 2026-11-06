@@ -459,3 +459,194 @@ fn quantized_model_handles_zero_n_kv_heads_and_scratch_buffer_resizing() {
     let l2 = s2.feed(&[4, 5, 6]);
     assert_eq!(l2.len(), cfg2.vocab_size);
 }
+
+#[test]
+fn prefix_cache_fingerprint_covers_copy_head_and_all_parameters() {
+    let mut cfg = test_config();
+    cfg.copy_head = true;
+    let model = Model::new(cfg.clone(), &mut Rng::new(1234));
+    let qmodel_base = QuantizedModel::from_model(&model);
+    let base_fp = qmodel_base.weights_fingerprint();
+
+    // 1. Изменение gate.weight
+    {
+        let mut qm = qmodel_base.clone();
+        let copy = qm.copy.as_mut().unwrap();
+        let mut d = copy.gate.weight.data().to_vec();
+        d[0] += 0.5;
+        copy.gate.weight = tl_tensor::Tensor::from_vec(d, copy.gate.weight.shape());
+        assert_ne!(qm.weights_fingerprint(), base_fp, "copy.gate.weight must affect fingerprint");
+    }
+
+    // 2. Изменение gate.bias
+    {
+        let mut qm = qmodel_base.clone();
+        let copy = qm.copy.as_mut().unwrap();
+        copy.gate.bias = Some(tl_tensor::Tensor::from_vec(vec![1.0], &[1]));
+        assert_ne!(qm.weights_fingerprint(), base_fp, "copy.gate.bias must affect fingerprint");
+    }
+
+    // 3. Изменение wq.weight
+    {
+        let mut qm = qmodel_base.clone();
+        let copy = qm.copy.as_mut().unwrap();
+        let mut d = copy.wq.weight.data().to_vec();
+        d[0] += 0.5;
+        copy.wq.weight = tl_tensor::Tensor::from_vec(d, copy.wq.weight.shape());
+        assert_ne!(qm.weights_fingerprint(), base_fp, "copy.wq.weight must affect fingerprint");
+    }
+
+    // 4. Изменение wq.bias
+    {
+        let mut qm = qmodel_base.clone();
+        let copy = qm.copy.as_mut().unwrap();
+        let out_dim = copy.wq.weight.shape()[1];
+        copy.wq.bias = Some(tl_tensor::Tensor::from_vec(vec![0.5; out_dim], &[out_dim]));
+        assert_ne!(qm.weights_fingerprint(), base_fp, "copy.wq.bias must affect fingerprint");
+    }
+
+    // 5. Изменение wk.weight
+    {
+        let mut qm = qmodel_base.clone();
+        let copy = qm.copy.as_mut().unwrap();
+        let mut d = copy.wk.weight.data().to_vec();
+        d[0] += 0.5;
+        copy.wk.weight = tl_tensor::Tensor::from_vec(d, copy.wk.weight.shape());
+        assert_ne!(qm.weights_fingerprint(), base_fp, "copy.wk.weight must affect fingerprint");
+    }
+
+    // 6. Изменение wk.bias
+    {
+        let mut qm = qmodel_base.clone();
+        let copy = qm.copy.as_mut().unwrap();
+        let out_dim = copy.wk.weight.shape()[1];
+        copy.wk.bias = Some(tl_tensor::Tensor::from_vec(vec![0.5; out_dim], &[out_dim]));
+        assert_ne!(qm.weights_fingerprint(), base_fp, "copy.wk.bias must affect fingerprint");
+    }
+
+    // 7. Проверка для FP32 Model::weights_fingerprint()
+    let model_base_fp = model.weights_fingerprint();
+    {
+        let mut m = model.clone();
+        let copy = m.copy.as_mut().unwrap();
+        copy.gate.bias = Some(tl_tensor::Tensor::from_vec(vec![1.0], &[1]));
+        assert_ne!(m.weights_fingerprint(), model_base_fp, "Model: copy.gate.bias must affect fingerprint");
+    }
+    {
+        let mut m = model.clone();
+        let copy = m.copy.as_mut().unwrap();
+        let mut d = copy.wq.weight.data().to_vec();
+        d[0] += 0.5;
+        copy.wq.weight = tl_tensor::Tensor::from_vec(d, copy.wq.weight.shape());
+        assert_ne!(m.weights_fingerprint(), model_base_fp, "Model: copy.wq.weight must affect fingerprint");
+    }
+    {
+        let mut m = model.clone();
+        let copy = m.copy.as_mut().unwrap();
+        let out_dim = copy.wq.weight.shape()[1];
+        copy.wq.bias = Some(tl_tensor::Tensor::from_vec(vec![0.5; out_dim], &[out_dim]));
+        assert_ne!(m.weights_fingerprint(), model_base_fp, "Model: copy.wq.bias must affect fingerprint");
+    }
+}
+
+#[test]
+fn prefix_cache_fingerprint_covers_k_quant_formats_scales_and_high_bytes() {
+    let cfg = test_config();
+    let model = Model::new(cfg.clone(), &mut Rng::new(1234));
+    let qmodel = QuantizedModel::from_model(&model);
+
+    // Q4_K test: заменяем веса слоя на матрицу Q4_K
+    {
+        use tl_tensor::{BlockQ4_K, QuantizedMatrixQ4_K};
+        let mut qm1 = qmodel.clone();
+        let qmat = QuantizedMatrixQ4_K {
+            in_features: 256,
+            out_features: 1,
+            blocks: vec![BlockQ4_K::default()],
+        };
+        qm1.blocks[0].wo.weight = tl_model::AnyQuantizedMatrix::Q4_K(qmat);
+        let base_fp = qm1.weights_fingerprint();
+
+        // Модифицируем scales (байт 5, который ранее мог пропускаться)
+        let mut qm_scale = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q4_K(m) = &mut qm_scale.blocks[0].wo.weight {
+            m.blocks[0].scales[5] = 0xAB;
+        }
+        assert_ne!(qm_scale.weights_fingerprint(), base_fp, "Q4_K scales must affect fingerprint");
+
+        // Модифицируем qs далеко за пределами первых 8 байт (например, индекс 100)
+        let mut qm_qs = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q4_K(m) = &mut qm_qs.blocks[0].wo.weight {
+            m.blocks[0].qs[100] = 0xCD;
+        }
+        assert_ne!(qm_qs.weights_fingerprint(), base_fp, "Q4_K deep qs bytes must affect fingerprint");
+    }
+
+    // Q3_K test: заменяем веса слоя на матрицу Q3_K
+    {
+        use tl_tensor::{BlockQ3_K, QuantizedMatrixQ3_K};
+        let mut qm1 = qmodel.clone();
+        let qmat = QuantizedMatrixQ3_K {
+            in_features: 256,
+            out_features: 1,
+            blocks: vec![BlockQ3_K::default()],
+        };
+        qm1.blocks[0].wo.weight = tl_model::AnyQuantizedMatrix::Q3_K(qmat);
+        let base_fp = qm1.weights_fingerprint();
+
+        // Модифицируем hmask (ранее пропускался)
+        let mut qm_hmask = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q3_K(m) = &mut qm_hmask.blocks[0].wo.weight {
+            m.blocks[0].hmask[15] = 0xEF;
+        }
+        assert_ne!(qm_hmask.weights_fingerprint(), base_fp, "Q3_K hmask must affect fingerprint");
+
+        // Модифицируем scales (ранее пропускался)
+        let mut qm_scale = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q3_K(m) = &mut qm_scale.blocks[0].wo.weight {
+            m.blocks[0].scales[7] = 0x12;
+        }
+        assert_ne!(qm_scale.weights_fingerprint(), base_fp, "Q3_K scales must affect fingerprint");
+
+        // Модифицируем qs на позиции 50 (за пределами первых 8 байт)
+        let mut qm_qs = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q3_K(m) = &mut qm_qs.blocks[0].wo.weight {
+            m.blocks[0].qs[50] = 0x34;
+        }
+        assert_ne!(qm_qs.weights_fingerprint(), base_fp, "Q3_K deep qs bytes must affect fingerprint");
+    }
+
+    // Q6_K test: заменяем веса слоя на матрицу Q6_K
+    {
+        use tl_tensor::{BlockQ6_K, QuantizedMatrixQ6_K};
+        let mut qm1 = qmodel.clone();
+        let qmat = QuantizedMatrixQ6_K {
+            in_features: 256,
+            out_features: 1,
+            blocks: vec![BlockQ6_K::default()],
+        };
+        qm1.blocks[0].wo.weight = tl_model::AnyQuantizedMatrix::Q6_K(qmat);
+        let base_fp = qm1.weights_fingerprint();
+
+        // Модифицируем qh (весь массив qh ранее пропускался)
+        let mut qm_qh = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q6_K(m) = &mut qm_qh.blocks[0].wo.weight {
+            m.blocks[0].qh[30] = 0x56;
+        }
+        assert_ne!(qm_qh.weights_fingerprint(), base_fp, "Q6_K qh must affect fingerprint");
+
+        // Модифицируем scales (ранее пропускался)
+        let mut qm_scale = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q6_K(m) = &mut qm_scale.blocks[0].wo.weight {
+            m.blocks[0].scales[10] = 17;
+        }
+        assert_ne!(qm_scale.weights_fingerprint(), base_fp, "Q6_K scales must affect fingerprint");
+
+        // Модифицируем ql на позиции 80 (за пределами первых 8 байт)
+        let mut qm_ql = qm1.clone();
+        if let tl_model::AnyQuantizedMatrix::Q6_K(m) = &mut qm_ql.blocks[0].wo.weight {
+            m.blocks[0].ql[80] = 0x78;
+        }
+        assert_ne!(qm_ql.weights_fingerprint(), base_fp, "Q6_K deep ql bytes must affect fingerprint");
+    }
+}

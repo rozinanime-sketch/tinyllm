@@ -66,6 +66,7 @@ impl Module for Linear {
 // ---------------------------------------------------------------------------
 
 /// Нормализация по последнему измерению: (x - mean) / sqrt(var + eps) * gamma + beta.
+#[derive(Clone, Debug)]
 pub struct LayerNorm {
     pub gamma: Tensor,
     pub beta: Tensor,
@@ -103,6 +104,7 @@ impl Module for LayerNorm {
 
 /// Нормализация как в Llama: x / sqrt(mean(x²) + eps) * gamma.
 /// В отличие от LayerNorm, не вычитает среднее и не имеет beta.
+#[derive(Clone, Debug)]
 pub struct RMSNorm {
     pub gamma: Tensor,
     pub eps: f32,
@@ -132,6 +134,7 @@ impl Module for RMSNorm {
 /// MLP-блок Llama: w2( silu(x·w1) ⊙ (x·w3) ). Без смещений.
 ///
 /// «Ворота» x·w3 решают, какая часть активации silu(x·w1) проходит дальше.
+#[derive(Clone, Debug)]
 pub struct SwiGLU {
     pub w1: Linear,
     pub w3: Linear,
@@ -166,6 +169,7 @@ impl Module for SwiGLU {
 // ---------------------------------------------------------------------------
 
 /// Таблица векторов: id токена -> строка весов [dim].
+#[derive(Clone, Debug)]
 pub struct Embedding {
     pub weight: Tensor,
 }
