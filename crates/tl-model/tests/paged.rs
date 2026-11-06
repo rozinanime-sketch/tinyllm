@@ -352,3 +352,48 @@ fn paged_attention_matches_standard_model_across_streaming_eviction_cycles() {
         }
     }
 }
+
+#[test]
+fn paged_truncate_after_streaming_eviction_preserves_absolute_position() {
+    let mut pool = BlockPool::new(16, 4, 2, 8);
+    let mut layer = PagedLayerCache::new(2, 8, 4);
+
+    let k = vec![1.0; 2 * 8];
+    let v = vec![1.0; 2 * 8];
+
+    // 1. Добавляем 20 токенов (5 блоков по 4 токена)
+    for _ in 0..20 {
+        layer.append_token(&mut pool, &k, &v);
+    }
+    assert_eq!(layer.len, 20);
+    assert_eq!(layer.absolute_position, 20);
+    assert_eq!(layer.block_table.len(), 5);
+
+    // 2. Вытесняем 2 средних блока: оставляем 1 sink (блок 0) и 2 window (блоки 3, 4)
+    layer.evict_streaming(&mut pool, 1, 2);
+    assert_eq!(layer.len, 12);
+    assert_eq!(layer.absolute_position, 20);
+    assert_eq!(layer.block_table.len(), 3);
+
+    // 3. Добавляем 3 спекулятивных токена
+    for _ in 0..3 {
+        layer.append_token(&mut pool, &k, &v);
+    }
+    assert_eq!(layer.len, 15);
+    assert_eq!(layer.absolute_position, 23);
+    assert_eq!(layer.block_table.len(), 4);
+
+    // 4. Откатываем 2 токена (new_len = 13)
+    layer.truncate(&mut pool, 13);
+    assert_eq!(layer.len, 13);
+    // КРИТИЧНО: absolute_position уменьшается только на 2 (23 - 2 = 21), а не сбрасывается в 13!
+    assert_eq!(layer.absolute_position, 21);
+    // 13 токенов при block_size=4 требуют 4 блока (ceil(13/4) = 4)
+    assert_eq!(layer.block_table.len(), 4);
+
+    // 5. Откатываем до 12 токенов (ровно 3 блока)
+    layer.truncate(&mut pool, 12);
+    assert_eq!(layer.len, 12);
+    assert_eq!(layer.absolute_position, 20);
+    assert_eq!(layer.block_table.len(), 3); // 4-й блок освобождён обратно в пул!
+}

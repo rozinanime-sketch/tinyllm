@@ -448,15 +448,16 @@ impl LayerCache {
         (Tensor::from_vec(self.k.concat(), &shape), Tensor::from_vec(self.v.concat(), &shape))
     }
 
-    /// Откатывает кэш слоя до `new_len` токенов.
+    /// Откатывает кэш слоя до `new_len` токенов с сохранением монотонности абсолютной позиции RoPE.
     pub fn truncate(&mut self, new_len: usize) {
         if new_len < self.len {
+            let diff = self.len - new_len;
             for h in 0..self.heads {
                 self.k[h].truncate(new_len * self.head_dim);
                 self.v[h].truncate(new_len * self.head_dim);
             }
             self.len = new_len;
-            self.absolute_position = new_len;
+            self.absolute_position = self.absolute_position.saturating_sub(diff);
         }
     }
 

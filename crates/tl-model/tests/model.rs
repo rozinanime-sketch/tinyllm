@@ -505,3 +505,49 @@ fn copy_cache_evicts_streaming_in_sync_with_kv_cache() {
     assert_eq!(cache.copy_cache().len(), 13);
 }
 
+#[test]
+fn truncate_after_streaming_eviction_preserves_absolute_position() {
+    let mut cfg = tiny();
+    cfg.max_seq_len = 64;
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let mut cache = tl_model::KvCache::new(&cfg);
+
+    // 1. Добавляем 20 токенов
+    for i in 0..20 {
+        let tok = (i % (cfg.vocab_size - 1)) + 1;
+        model.forward_cached(&[tok], &mut cache);
+    }
+    assert_eq!(cache.len(), 20);
+    assert_eq!(cache.absolute_position(), 20);
+
+    // 2. Вытесняем промежуточные токены: оставляем 2 sink и 6 window токенов (итого 8)
+    cache.evict_streaming(2, 6);
+    assert_eq!(cache.len(), 8);
+    // Абсолютная позиция остаётся равной 20
+    assert_eq!(cache.absolute_position(), 20);
+
+    // 3. Спекулятивно добавляем 4 кандидата
+    for i in 0..4 {
+        let tok = ((i + 7) % (cfg.vocab_size - 1)) + 1;
+        model.forward_cached(&[tok], &mut cache);
+    }
+    assert_eq!(cache.len(), 12);
+    assert_eq!(cache.absolute_position(), 24);
+
+    // 4. Откатываем 2 отклонённых токена через truncate: оставляем 10 токенов
+    cache.truncate(10, cfg.head_dim());
+    assert_eq!(cache.len(), 10);
+    // КРИТИЧНО: абсолютная позиция должна стать 24 - 2 = 22, а НЕ 10!
+    assert_eq!(
+        cache.absolute_position(),
+        22,
+        "truncate must decrease absolute_position by the number of truncated tokens, not reset to new_len"
+    );
+
+    // 5. Следующий токен должен получить абсолютную позицию 22
+    let next_tok = 5;
+    model.forward_cached(&[next_tok], &mut cache);
+    assert_eq!(cache.len(), 11);
+    assert_eq!(cache.absolute_position(), 23);
+}
+

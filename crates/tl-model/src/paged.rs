@@ -216,6 +216,22 @@ impl PagedLayerCache {
         let tokens_evicted = num_evict * self.block_size;
         self.len = self.len.saturating_sub(tokens_evicted);
     }
+
+    /// Откатывает страничный кэш слоя до `new_len` токенов с сохранением монотонности абсолютной позиции RoPE,
+    /// возвращая освобождённые хвостовые блоки в пул.
+    pub fn truncate(&mut self, pool: &mut BlockPool, new_len: usize) {
+        if new_len < self.len {
+            let diff = self.len - new_len;
+            self.len = new_len;
+            self.absolute_position = self.absolute_position.saturating_sub(diff);
+
+            let needed_blocks = new_len.div_ceil(self.block_size);
+            while self.block_table.len() > needed_blocks {
+                let block_id = self.block_table.pop().unwrap();
+                pool.free_block(block_id);
+            }
+        }
+    }
 }
 
 /// Полный страничный KV-кэш для всех слоёв модели.
@@ -255,6 +271,13 @@ impl PagedKvCache {
     pub fn evict_streaming(&mut self, pool: &mut BlockPool, sink_blocks: usize, window_blocks: usize) {
         for l in &mut self.layers {
             l.evict_streaming(pool, sink_blocks, window_blocks);
+        }
+    }
+
+    /// Откатывает все слои страничного кэша до `new_len` токенов с освобождением хвостовых блоков в пул.
+    pub fn truncate(&mut self, pool: &mut BlockPool, new_len: usize) {
+        for l in &mut self.layers {
+            l.truncate(pool, new_len);
         }
     }
 }
@@ -416,6 +439,14 @@ impl<'m> PagedSession<'m> {
             self.evict_streaming(pool, sink_blocks, window_blocks);
         }
         self.step(pool, next_tok)
+    }
+
+    /// Откатывает сессию генерации до `new_len` токенов (кэш и вектор `tokens`).
+    pub fn truncate(&mut self, pool: &mut BlockPool, new_len: usize) {
+        if new_len < self.tokens.len() {
+            self.tokens.truncate(new_len);
+        }
+        self.cache.truncate(pool, new_len);
     }
 
     /// Освобождает страницы памяти сессии обратно в общий пул
