@@ -9,6 +9,7 @@
 //! при параллельной генерации нескольких сессий.
 
 use crate::Config;
+use crate::copy::CopyCache;
 
 /// Размер блока по умолчанию (16 токенов на блок).
 pub const DEFAULT_BLOCK_SIZE: usize = 16;
@@ -234,10 +235,11 @@ impl PagedLayerCache {
     }
 }
 
-/// Полный страничный KV-кэш для всех слоёв модели.
+/// Полный страничный KV-кэш для всех слоёв модели и кэш копирующей головы.
 #[derive(Clone, Debug)]
 pub struct PagedKvCache {
     pub layers: Vec<PagedLayerCache>,
+    pub copy: CopyCache,
 }
 
 impl PagedKvCache {
@@ -246,7 +248,10 @@ impl PagedKvCache {
         let layers = (0..cfg.n_layers)
             .map(|_| PagedLayerCache::new(n_kv, cfg.head_dim(), block_size))
             .collect();
-        PagedKvCache { layers }
+        PagedKvCache {
+            layers,
+            copy: CopyCache::default(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -265,20 +270,26 @@ impl PagedKvCache {
         for l in &mut self.layers {
             l.release(pool);
         }
+        self.copy.truncate(0, 0);
     }
 
-    /// Реализует политику StreamingLLM (Attention Sinks + Sliding Window) для всех слоёв кэша.
+    /// Реализует политику StreamingLLM (Attention Sinks + Sliding Window) для всех слоёв кэша и CopyCache.
     pub fn evict_streaming(&mut self, pool: &mut BlockPool, sink_blocks: usize, window_blocks: usize) {
         for l in &mut self.layers {
             l.evict_streaming(pool, sink_blocks, window_blocks);
         }
+        let copy_dim = self.layers.first().map_or(0, |l| l.head_dim);
+        let block_size = self.layers.first().map_or(16, |l| l.block_size);
+        self.copy.evict_streaming(sink_blocks * block_size, window_blocks * block_size, copy_dim);
     }
 
-    /// Откатывает все слои страничного кэша до `new_len` токенов с освобождением хвостовых блоков в пул.
+    /// Откатывает все слои страничного кэша и CopyCache до `new_len` токенов с освобождением хвостовых блоков в пул.
     pub fn truncate(&mut self, pool: &mut BlockPool, new_len: usize) {
         for l in &mut self.layers {
             l.truncate(pool, new_len);
         }
+        let copy_dim = self.layers.first().map_or(0, |l| l.head_dim);
+        self.copy.truncate(new_len, copy_dim);
     }
 }
 
@@ -441,10 +452,14 @@ impl<'m> PagedSession<'m> {
         self.step(pool, next_tok)
     }
 
-    /// Откатывает сессию генерации до `new_len` токенов (кэш и вектор `tokens`).
+    /// Откатывает сессию генерации до `new_len` токенов (кэш и вектор `tokens`), сбрасывая устаревшие логиты.
     pub fn truncate(&mut self, pool: &mut BlockPool, new_len: usize) {
         if new_len < self.tokens.len() {
             self.tokens.truncate(new_len);
+            self.last_logits = None;
+        }
+        if new_len < self.cache.len() {
+            self.last_logits = None;
         }
         self.cache.truncate(pool, new_len);
     }

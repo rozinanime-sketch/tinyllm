@@ -858,7 +858,14 @@ impl Model {
                     }
                 }
             }
-            logits
+            match &self.copy {
+                Some(copy) => {
+                    let h_last = Tensor::from_vec(h.to_vec(), &[1, d]);
+                    copy.append(&h, &[tok], &mut cache.copy);
+                    copy.last(&h_last, &logits, &cache.copy)
+                }
+                None => logits,
+            }
         })
     }
 }

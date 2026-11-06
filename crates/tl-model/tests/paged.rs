@@ -397,3 +397,172 @@ fn paged_truncate_after_streaming_eviction_preserves_absolute_position() {
     assert_eq!(layer.absolute_position, 20);
     assert_eq!(layer.block_table.len(), 3); // 4-й блок освобождён обратно в пул!
 }
+
+#[test]
+fn paged_session_truncate_clears_last_logits_and_syncs_lengths() {
+    let mut rng = tl_tensor::Rng::new(55);
+    let cfg = Config {
+        vocab_size: 16,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 64,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        qkv_bias: false,
+        copy_head: false,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg, &mut rng);
+    let block_size = 4;
+    let mut pool = BlockPool::new(16, block_size, 2, 8);
+    let mut session = PagedSession::new(&model, block_size);
+
+    // 1. Префилл 4 токена
+    let prompt = vec![1, 2, 3, 4];
+    session.prefill(&mut pool, &prompt);
+    assert!(session.last_logits.is_some(), "prefill should populate last_logits");
+    assert_eq!(session.tokens.len(), 4);
+    assert_eq!(session.cache.len(), 4);
+
+    // 2. Откатываем до 2 токенов
+    session.truncate(&mut pool, 2);
+    assert!(session.last_logits.is_none(), "truncate must clear last_logits to prevent stale logits sampling");
+    assert_eq!(session.tokens.len(), 2);
+    assert_eq!(session.cache.len(), 2);
+    assert_eq!(session.tokens, vec![1, 2]);
+
+    // 3. Следующий шаг после отката заполняет last_logits заново
+    let logits = session.step(&mut pool, 5);
+    assert!(session.last_logits.is_some());
+    assert_eq!(session.tokens, vec![1, 2, 5]);
+    assert_eq!(session.cache.len(), 3);
+    assert_eq!(session.last_logits.as_ref().unwrap().len(), logits.len());
+}
+
+#[test]
+fn rollback_after_streaming_llm_preserves_absolute_position_and_returns_blocks() {
+    let mut rng = tl_tensor::Rng::new(77);
+    let cfg = Config {
+        vocab_size: 16,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 64,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        qkv_bias: false,
+        copy_head: false,
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg, &mut rng);
+    let block_size = 4;
+    let sink_blocks = 1;
+    let window_blocks = 2;
+    let max_tokens = 16;
+
+    let mut pool = BlockPool::new(32, block_size, 2, 8);
+    let initial_free = pool.num_free();
+    let mut session = PagedSession::new(&model, block_size);
+
+    // 1. Прогоняем 24 токена через streaming и сжимаем до целевого окна
+    for i in 0..24 {
+        let tok = (i % 14) + 1;
+        session.step_streaming(&mut pool, tok, max_tokens, sink_blocks, window_blocks);
+    }
+    session.evict_streaming(&mut pool, sink_blocks, window_blocks);
+    assert_eq!(session.cache.len(), 12);
+    assert_eq!(session.tokens.len(), 12);
+    assert_eq!(session.absolute_position(), 24);
+    // Для 2 слоев выделено 3 блока на слой = 6 блоков суммарно
+    assert_eq!(pool.num_free(), initial_free - 6);
+
+    // 2. Спекулятивно добавляем 3 токена через обычный step (занимает 4-й блок в каждом слое)
+    for i in 0..3 {
+        session.step(&mut pool, i + 1);
+    }
+    assert_eq!(session.cache.len(), 15);
+    assert_eq!(session.tokens.len(), 15);
+    assert_eq!(session.absolute_position(), 27);
+    // 4 блока на слой = 8 блоков суммарно
+    assert_eq!(pool.num_free(), initial_free - 8);
+
+    // 3. Откатываем обратно до 12 токенов
+    session.truncate(&mut pool, 12);
+    assert_eq!(session.cache.len(), 12);
+    assert_eq!(session.tokens.len(), 12);
+    // КРИТИЧНО: абсолютная позиция уменьшилась ровно на 3 (27 - 3 = 24), а не сбросилась в 12!
+    assert_eq!(session.absolute_position(), 24);
+    // Лишние хвостовые блоки возвращены в пул (снова 6 блоков свободно)
+    assert_eq!(pool.num_free(), initial_free - 6);
+    assert!(session.last_logits.is_none());
+}
+
+#[test]
+fn copy_head_matches_between_standard_and_paged_attention() {
+    let mut rng = tl_tensor::Rng::new(101);
+    let cfg = Config {
+        vocab_size: 16,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 64,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        qkv_bias: false,
+        copy_head: true, // Включаем копирующую голову!
+        rope_scaling: None,
+    };
+    let model = Model::new(cfg.clone(), &mut rng);
+    let block_size = 4;
+
+    let mut pool = BlockPool::new(16, block_size, cfg.actual_n_kv_heads(), cfg.head_dim());
+    let mut paged_session = PagedSession::new(&model, block_size);
+    let mut std_cache = tl_model::KvCache::new(&cfg);
+
+    let prompt = vec![2, 5, 8, 11];
+
+    // 1. Префилл через стандартный forward_cached
+    let mut std_logits = Vec::new();
+    for &tok in &prompt {
+        std_logits = model.forward_cached(&[tok], &mut std_cache);
+    }
+
+    // 2. Префилл через PagedSession
+    let paged_logits = paged_session.prefill(&mut pool, &prompt);
+
+    // 3. Проверяем полное совпадение логитов с учётом CopyHead
+    assert_eq!(paged_logits.len(), std_logits.len());
+    for (i, (&p, &s)) in paged_logits.iter().zip(&std_logits).enumerate() {
+        assert!(
+            (p - s).abs() < 1e-4,
+            "copy_head mismatch at prefill logit {i}: paged {p} vs std {s}"
+        );
+    }
+    assert_eq!(paged_session.cache.copy.len(), std_cache.copy_cache().len());
+
+    // 4. Декодирование следующего токена (с возможностью копирования токена 2)
+    let next_tok = 2;
+    let std_next = model.forward_cached(&[next_tok], &mut std_cache);
+    let paged_next = paged_session.step(&mut pool, next_tok);
+
+    for (i, (&p, &s)) in paged_next.iter().zip(&std_next).enumerate() {
+        assert!(
+            (p - s).abs() < 1e-4,
+            "copy_head mismatch at step logit {i}: paged {p} vs std {s}"
+        );
+    }
+    assert_eq!(paged_session.cache.copy.len(), std_cache.copy_cache().len());
+}
