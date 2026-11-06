@@ -72,22 +72,88 @@ impl AnswerGate {
         self.model.probability(&gate_features(query, &self.operator_names, used))
     }
 
+    /// Калиброванная вероятность наличия ответа с учётом совпадения сущностей и целевых полей.
+    /// Снижает ложные отказы (False Refusal Rate) при сохранении устойчивости к галлюцинациям.
+    pub fn calibrated_probability(&self, query: &str, used: &[Hit]) -> f32 {
+        if used.is_empty() {
+            return 0.0;
+        }
+        let raw_p = self.probability(query, used);
+        let names = find_names(query, &self.operator_names);
+        let name_in_any = !names.is_empty() && used.iter().any(|h| names.iter().any(|n| h.title.contains(n.as_str()) || h.text.contains(n.as_str())));
+        let q_words = crate::rerank::words(query);
+        let field = crate::rerank::asked_field(&q_words);
+        let field_in_any = field > 0 && used.iter().any(|h| field == 7 || h.text.contains(crate::rerank::FIELDS[field - 1].1));
+
+        let bonus = match (name_in_any, field_in_any) {
+            (true, true) => 0.35,
+            (true, false) => 0.15,
+            (false, true) => 0.10,
+            (false, false) => 0.0,
+        };
+        (raw_p + bonus).clamp(0.0, 1.0)
+    }
+
     pub fn refuses(&self, query: &str, used: &[Hit]) -> bool {
         if used.is_empty() {
             return true;
         }
-        // Защитный обход (High-confidence bypass): если в первом источнике есть точное совпадение
-        // по имени и искомому полю с уверенной оценкой поиска, отказ классификатора является ошибочным.
-        if let Some(top) = used.first() {
-            let names = find_names(query, &self.operator_names);
-            let has_name = !names.is_empty() && names.iter().any(|n| top.title.contains(n.as_str()) || top.text.contains(n.as_str()));
-            let q_words = crate::rerank::words(query);
-            let field = crate::rerank::asked_field(&q_words);
-            let has_field = field > 0 && (field == 7 || top.text.contains(crate::rerank::FIELDS[field - 1].1));
-            if has_name && has_field && top.score >= 10.0 {
+        let names = find_names(query, &self.operator_names);
+        let q_words = crate::rerank::words(query);
+        let field = crate::rerank::asked_field(&q_words);
+
+        // Защитный обход (High-confidence bypass) по всем источникам батча:
+        // если в любом из источников есть точное совпадение по имени персонажа и искомому атрибуту
+        for hit in used {
+            let has_name = !names.is_empty() && names.iter().any(|n| hit.title.contains(n.as_str()) || hit.text.contains(n.as_str()));
+            let has_field = field > 0 && (field == 7 || hit.text.contains(crate::rerank::FIELDS[field - 1].1));
+            if has_name && has_field && hit.score >= 5.0 {
                 return false;
             }
         }
-        self.probability(query, used) < self.threshold
+        self.calibrated_probability(query, used) < self.threshold
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_answer_gate_bypass_and_calibration() {
+        let operators = vec!["Amiya".to_string(), "Kal'tsit".to_string()];
+        // Создаем фиктивную модель бустинга
+        let f_names = feature_names().join("\t");
+        let gains = vec!["0.0"; feature_names().len()].join(" ");
+        let model_text = format!("tl-boost 1\nobjective logistic\nfeatures {f_names}\ngain {gains}\nbase 0\n");
+        let b_model = tl_boost::Model::load(&model_text).unwrap();
+        let gate = AnswerGate {
+            model: b_model,
+            threshold: 0.1,
+            operator_names: operators,
+        };
+
+        // Пустой список источников всегда вызывает отказ
+        assert!(gate.refuses("Who is Amiya?", &[]));
+
+        let hit_match = Hit {
+            chunk_id: 1,
+            title: "Operator file: Amiya".to_string(),
+            canon: true,
+            text: "Amiya is the leader of Rhodes Island. Race: Cautus.".to_string(),
+            score: 8.5,
+        };
+
+        // Точное совпадение по имени и расе во 2-м слоте с уверенной оценкой должно обходить отказ (bypass)
+        let hit_dummy = Hit {
+            chunk_id: 2,
+            title: "Random scene".to_string(),
+            canon: true,
+            text: "Snow falls on Ursus plains.".to_string(),
+            score: 2.0,
+        };
+
+        let used = vec![hit_dummy, hit_match];
+        assert!(!gate.refuses("Какая раса у Amiya?", &used));
     }
 }

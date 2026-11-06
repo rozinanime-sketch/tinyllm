@@ -109,3 +109,60 @@ fn gpu_generate_batch_matches_cpu() {
 fn gpu_generate_batch_matches_cpu_with_copy_head() {
     check_generate(true);
 }
+
+#[test]
+fn hybrid_layer_split_inference_matches_cpu() {
+    if let Err(e) = tl_tensor::gpu::available() {
+        assert!(std::env::var("TL_GPU_REQUIRE").is_err(), "no GPU: {e}");
+        eprintln!("skipping: {e}");
+        return;
+    }
+
+    let cfg_hybrid = Config {
+        vocab_size: 60,
+        d_model: 32,
+        n_layers: 4,
+        n_heads: 4,
+        n_kv_heads: 4,
+        d_ff: 48,
+        max_seq_len: 32,
+        rope_base: 10000.0,
+        norm_eps: 1e-5,
+        copy_head: false,
+        qkv_bias: false,
+        attn_logit_soft_cap: None,
+        final_logit_soft_cap: None,
+        rope_scaling: None,
+    };
+
+    let cpu = Model::new(cfg_hybrid.clone(), &mut Rng::new(42));
+    let hybrid = Model::new(cfg_hybrid.clone(), &mut Rng::new(42));
+    // Переносим первые 2 слоя на GPU, остальные 2 слоя остаются на CPU
+    hybrid.to_hybrid_gpu(2).unwrap();
+
+    let mut rng = Rng::new(101);
+    let prompt: Vec<usize> = (0..16).map(|_| rng.gen_range(60)).collect();
+
+    // 1. Проверяем forward_hidden
+    let cpu_h = cpu.forward_hidden(&prompt, 1).to_vec();
+    let hybrid_h = hybrid.forward_hidden(&prompt, 1).to_vec();
+    close(&hybrid_h, &cpu_h, "hybrid forward_hidden");
+
+    // 2. Проверяем forward логиты
+    let cpu_logits = cpu.forward(&prompt, 1).to_vec();
+    let hybrid_logits = hybrid.forward(&prompt, 1).to_vec();
+    close(&hybrid_logits, &cpu_logits, "hybrid forward logits");
+
+    // 3. Проверяем forward_cached инференс с KV-кэшем
+    let mut cpu_cache = tl_model::KvCache::new(&cfg_hybrid);
+    let mut hybrid_cache = tl_model::KvCache::new(&cfg_hybrid);
+    let cpu_step = cpu.forward_cached(&prompt, &mut cpu_cache);
+    let hybrid_step = hybrid.forward_cached(&prompt, &mut hybrid_cache);
+    close(&hybrid_step, &cpu_step, "hybrid forward_cached");
+
+    // 4. Пошаговое декодирование следующего токена
+    let next_tok = 25;
+    let cpu_next = cpu.forward_cached(&[next_tok], &mut cpu_cache);
+    let hybrid_next = hybrid.forward_cached(&[next_tok], &mut hybrid_cache);
+    close(&hybrid_next, &cpu_next, "hybrid step next token");
+}

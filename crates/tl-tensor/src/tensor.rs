@@ -357,6 +357,29 @@ impl Tensor {
         self.0.on_gpu.set(true);
     }
 
+    /// Переносит тензор обратно в память процессора и освобождает буфер видеокарты.
+    pub fn move_to_cpu(&self) {
+        if !self.is_gpu() {
+            return;
+        }
+        let _ = self.data();
+        *self.0.gpu.borrow_mut() = None;
+        if let Some(g_gpu) = self.0.grad_gpu.borrow_mut().take() {
+            *self.0.grad.borrow_mut() = Some(crate::gpu::download(&g_gpu));
+        }
+        self.0.on_gpu.set(false);
+    }
+
+    /// Возвращает независимый тензор в памяти хоста (CPU).
+    /// Если тензор уже на CPU, возвращает его клон.
+    pub fn to_cpu(&self) -> Tensor {
+        if !self.is_gpu() {
+            return self.clone();
+        }
+        let data = self.to_vec();
+        Tensor::from_vec(data, self.shape())
+    }
+
     /// Данные тензора. У тензора на видеокарте сначала копируются в память процессора.
     pub fn data(&self) -> Ref<'_, Vec<f32>> {
         if !self.0.host_ok.get() {

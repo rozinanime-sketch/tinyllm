@@ -57,6 +57,24 @@ impl CopyHead {
         2 * cfg.d_model * cfg.head_dim() + cfg.d_model + 1
     }
 
+    pub fn to_gpu(&self) {
+        self.wq.weight.to_gpu();
+        if let Some(b) = &self.wq.bias { b.to_gpu(); }
+        self.wk.weight.to_gpu();
+        if let Some(b) = &self.wk.bias { b.to_gpu(); }
+        self.gate.weight.to_gpu();
+        if let Some(b) = &self.gate.bias { b.to_gpu(); }
+    }
+
+    pub fn to_cpu(&self) {
+        self.wq.weight.move_to_cpu();
+        if let Some(b) = &self.wq.bias { b.move_to_cpu(); }
+        self.wk.weight.move_to_cpu();
+        if let Some(b) = &self.wk.bias { b.move_to_cpu(); }
+        self.gate.weight.move_to_cpu();
+        if let Some(b) = &self.gate.bias { b.move_to_cpu(); }
+    }
+
     /// `h` [B, T, D] после финальной нормы, `logits` [B, T, V] словаря, `ids` — входные токены,
     /// Позиция t смотрит на позиции 0..=t. Результат — log p [B, T, V].
     pub fn forward(&self, h: &Tensor, logits: &Tensor, ids: &[usize]) -> Tensor {

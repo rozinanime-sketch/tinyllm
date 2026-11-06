@@ -591,6 +591,40 @@ impl Block {
         &x + &self.ffn.forward(&self.ffn_norm.forward(&x))
     }
 
+    pub fn to_gpu(&self) {
+        self.attn_norm.gamma.to_gpu();
+        self.attn.wq.weight.to_gpu();
+        self.attn.wk.weight.to_gpu();
+        self.attn.wv.weight.to_gpu();
+        self.attn.wo.weight.to_gpu();
+        if let Some(b) = &self.attn.wq.bias { b.to_gpu(); }
+        if let Some(b) = &self.attn.wk.bias { b.to_gpu(); }
+        if let Some(b) = &self.attn.wv.bias { b.to_gpu(); }
+        self.ffn_norm.gamma.to_gpu();
+        self.ffn.w1.weight.to_gpu();
+        self.ffn.w3.weight.to_gpu();
+        self.ffn.w2.weight.to_gpu();
+    }
+
+    pub fn to_cpu(&self) {
+        self.attn_norm.gamma.move_to_cpu();
+        self.attn.wq.weight.move_to_cpu();
+        self.attn.wk.weight.move_to_cpu();
+        self.attn.wv.weight.move_to_cpu();
+        self.attn.wo.weight.move_to_cpu();
+        if let Some(b) = &self.attn.wq.bias { b.move_to_cpu(); }
+        if let Some(b) = &self.attn.wk.bias { b.move_to_cpu(); }
+        if let Some(b) = &self.attn.wv.bias { b.move_to_cpu(); }
+        self.ffn_norm.gamma.move_to_cpu();
+        self.ffn.w1.weight.move_to_cpu();
+        self.ffn.w3.weight.move_to_cpu();
+        self.ffn.w2.weight.move_to_cpu();
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        self.attn.wq.weight.is_gpu()
+    }
+
     fn named_parameters(&self, prefix: &str) -> Vec<(String, Tensor)> {
         let p = |name: &str, t: &Tensor| (format!("{prefix}.{name}"), t.clone());
         let mut list = vec![
@@ -826,6 +860,45 @@ impl Model {
         Ok(name)
     }
 
+    /// Переносит модель обратно в оперативную память хоста (CPU), освобождая видеопамять.
+    pub fn to_cpu(&self) {
+        for p in self.parameters() {
+            p.move_to_cpu();
+        }
+    }
+
+    /// Переносит первые `n_gpu_layers` слоев (и входные эмбеддинги) на видеокарту.
+    /// Остальные слои остаются на CPU, обеспечивая гибридный инференс (Hybrid CPU/GPU)
+    /// для оборудования с ограниченным объемом VRAM (например, GTX 1650 4GB).
+    pub fn to_hybrid_gpu(&self, n_gpu_layers: usize) -> Result<String, String> {
+        let name = tl_tensor::gpu::available()?;
+        let n = n_gpu_layers.min(self.blocks.len());
+        if n > 0 {
+            self.tok_emb.weight.to_gpu();
+        } else {
+            self.tok_emb.weight.move_to_cpu();
+        }
+        for (i, block) in self.blocks.iter().enumerate() {
+            if i < n {
+                block.to_gpu();
+            } else {
+                block.to_cpu();
+            }
+        }
+        if n == self.blocks.len() {
+            self.norm.gamma.to_gpu();
+            if let Some(copy) = &self.copy {
+                copy.to_gpu();
+            }
+        } else {
+            self.norm.gamma.move_to_cpu();
+            if let Some(copy) = &self.copy {
+                copy.to_cpu();
+            }
+        }
+        Ok(name)
+    }
+
     /// Добавляет копирующую голову к уже обученной модели (если её ещё нет).
     /// Затвор сначала почти закрыт, так что поведение модели почти не меняется.
     pub fn with_copy_head(mut self, rng: &mut Rng) -> Model {
@@ -864,8 +937,33 @@ impl Model {
             self.cfg.max_seq_len
         );
         let mut x = self.tok_emb.forward(ids).reshape(&[batch, t, self.cfg.d_model]);
-        for block in &self.blocks {
+        if let Some(first) = self.blocks.first() {
+            if x.is_gpu() && !first.is_gpu() {
+                x = x.to_cpu();
+            } else if !x.is_gpu() && first.is_gpu() {
+                x.to_gpu();
+            }
+        }
+        for (i, block) in self.blocks.iter().enumerate() {
+            if i > 0 {
+                let prev_gpu = self.blocks[i - 1].is_gpu();
+                let cur_gpu = block.is_gpu();
+                if prev_gpu && !cur_gpu {
+                    x = x.to_cpu();
+                } else if !prev_gpu && cur_gpu {
+                    x.to_gpu();
+                }
+            }
             x = block.forward(&x, &self.rope);
+        }
+        if let Some(last) = self.blocks.last() {
+            let last_gpu = last.is_gpu();
+            let norm_gpu = self.norm.gamma.is_gpu();
+            if last_gpu && !norm_gpu {
+                x = x.to_cpu();
+            } else if !last_gpu && norm_gpu {
+                x.to_gpu();
+            }
         }
         self.norm.forward(&x)
     }
@@ -962,11 +1060,30 @@ impl Model {
         let (t, d) = (ids.len(), self.cfg.d_model);
         tl_tensor::no_grad(|| {
             let mut x = self.tok_emb.forward(ids).reshape(&[1, t, d]);
-            for (block, layer) in self.blocks.iter().zip(&mut cache.layers) {
+            if let Some(first) = self.blocks.first() {
+                if x.is_gpu() && !first.is_gpu() {
+                    x = x.to_cpu();
+                } else if !x.is_gpu() && first.is_gpu() {
+                    x.to_gpu();
+                }
+            }
+            for (i, (block, layer)) in self.blocks.iter().zip(&mut cache.layers).enumerate() {
+                if i > 0 {
+                    let prev_gpu = self.blocks[i - 1].is_gpu();
+                    let cur_gpu = block.is_gpu();
+                    if prev_gpu && !cur_gpu {
+                        x = x.to_cpu();
+                    } else if !prev_gpu && cur_gpu {
+                        x.to_gpu();
+                    }
+                }
                 x = block.forward_cached(&x, &self.rope, layer);
             }
             // логиты нужны только для последней позиции: [1, D] · Eᵀ, без транспонирования всей E
             let last = Tensor::from_vec(x.data()[(t - 1) * d..].to_vec(), &[1, d]);
+            if self.norm.gamma.is_gpu() {
+                last.to_gpu();
+            }
             let h_last = self.norm.forward(&last);
             let hv = h_last.to_vec();
             let mut logits = vec![0.0f32; self.cfg.vocab_size];
@@ -980,6 +1097,15 @@ impl Model {
             }
             match &self.copy {
                 Some(copy) => {
+                    if let Some(last_block) = self.blocks.last() {
+                        let last_gpu = last_block.is_gpu();
+                        let norm_gpu = self.norm.gamma.is_gpu();
+                        if last_gpu && !norm_gpu {
+                            x = x.to_cpu();
+                        } else if !last_gpu && norm_gpu {
+                            x.to_gpu();
+                        }
+                    }
                     copy.append(&self.norm.forward(&x), ids, &mut cache.copy);
                     copy.last(&h_last, &logits, &cache.copy)
                 }
@@ -1001,8 +1127,33 @@ impl Model {
         let start = cache.len();
         let h_data = tl_tensor::no_grad(|| {
             let mut x = self.tok_emb.forward(ids).reshape(&[1, t, d]);
-            for (block, layer) in self.blocks.iter().zip(&mut cache.layers) {
+            if let Some(first) = self.blocks.first() {
+                if x.is_gpu() && !first.is_gpu() {
+                    x = x.to_cpu();
+                } else if !x.is_gpu() && first.is_gpu() {
+                    x.to_gpu();
+                }
+            }
+            for (i, (block, layer)) in self.blocks.iter().zip(&mut cache.layers).enumerate() {
+                if i > 0 {
+                    let prev_gpu = self.blocks[i - 1].is_gpu();
+                    let cur_gpu = block.is_gpu();
+                    if prev_gpu && !cur_gpu {
+                        x = x.to_cpu();
+                    } else if !prev_gpu && cur_gpu {
+                        x.to_gpu();
+                    }
+                }
                 x = block.forward_cached(&x, &self.rope, layer);
+            }
+            if let Some(last) = self.blocks.last() {
+                let last_gpu = last.is_gpu();
+                let norm_gpu = self.norm.gamma.is_gpu();
+                if last_gpu && !norm_gpu {
+                    x = x.to_cpu();
+                } else if !last_gpu && norm_gpu {
+                    x.to_gpu();
+                }
             }
             let h = self.norm.forward(&x);
             if let Some(copy) = &self.copy {
@@ -1081,8 +1232,33 @@ impl Model {
         let (t, _v) = (1, self.cfg.vocab_size);
         tl_tensor::no_grad(|| {
             let mut x = self.tok_emb.forward(&[tok]).reshape(&[1, t, d]);
-            for (block, layer) in self.blocks.iter().zip(&mut cache.layers) {
+            if let Some(first) = self.blocks.first() {
+                if x.is_gpu() && !first.is_gpu() {
+                    x = x.to_cpu();
+                } else if !x.is_gpu() && first.is_gpu() {
+                    x.to_gpu();
+                }
+            }
+            for (i, (block, layer)) in self.blocks.iter().zip(&mut cache.layers).enumerate() {
+                if i > 0 {
+                    let prev_gpu = self.blocks[i - 1].is_gpu();
+                    let cur_gpu = block.is_gpu();
+                    if prev_gpu && !cur_gpu {
+                        x = x.to_cpu();
+                    } else if !prev_gpu && cur_gpu {
+                        x.to_gpu();
+                    }
+                }
                 x = block.forward_paged(&x, &self.rope, layer, pool);
+            }
+            if let Some(last) = self.blocks.last() {
+                let last_gpu = last.is_gpu();
+                let norm_gpu = self.norm.gamma.is_gpu();
+                if last_gpu && !norm_gpu {
+                    x = x.to_cpu();
+                } else if !last_gpu && norm_gpu {
+                    x.to_gpu();
+                }
             }
             let h = self.norm.forward(&x);
             let mut logits = h.matmul(&self.tok_emb.weight.transpose()).to_vec();

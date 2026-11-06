@@ -41,6 +41,13 @@ impl OwnModel {
         }
     }
 
+    pub fn to_hybrid_gpu(&self, n_gpu_layers: usize) -> Result<String> {
+        match &self.backend {
+            ModelBackend::Full(m) => m.to_hybrid_gpu(n_gpu_layers).map_err(|e| e.into()),
+            ModelBackend::Quant(_) => Err("GPU not supported for quantized model directly; using CPU AVX2".into()),
+        }
+    }
+
     /// Загружает модель и автоматически подбирает совместимый токенизатор по размеру словаря.
     pub fn load_auto(model_path: &str) -> Result<OwnModel> {
         let is_quant = model_path.contains("-q4")
