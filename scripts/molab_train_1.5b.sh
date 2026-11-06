@@ -88,7 +88,15 @@ fi
 # Подготовка директории SFT данных
 SFT_DIR="$OUT_ROOT/sft-data"
 mkdir -p "$SFT_DIR"
-if [ -f "$DATA/sft-train.jsonl" ]; then
+if [ -f "$DATA/sft-v14-ru/train.jsonl" ]; then
+    log "Используется русский датасет sft-v14-ru..."
+    cp -u "$DATA/sft-v14-ru/train.jsonl" "$SFT_DIR/train.jsonl"
+    cp -u "$DATA/sft-v14-ru/eval.jsonl" "$SFT_DIR/eval.jsonl"
+elif [ -f "data/sft-v14-ru/train.jsonl" ]; then
+    log "Используется локальный русский датасет data/sft-v14-ru..."
+    cp -u "data/sft-v14-ru/train.jsonl" "$SFT_DIR/train.jsonl"
+    cp -u "data/sft-v14-ru/eval.jsonl" "$SFT_DIR/eval.jsonl"
+elif [ -f "$DATA/sft-train.jsonl" ]; then
     cp -u "$DATA/sft-train.jsonl" "$SFT_DIR/train.jsonl"
     cp -u "$DATA/sft-eval.jsonl" "$SFT_DIR/eval.jsonl"
 elif [ -f "$DATA/train.jsonl" ]; then
@@ -106,7 +114,10 @@ ACCUM=${ACCUM:-32}
 CTX=${CTX:-1024}
 
 # Проверяем, есть ли локальные pretrain весы
-if [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xxl/last.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xxl/model.tlm" ]; then
+if [ "${FROM_SCRATCH:-0}" = "1" ]; then
+    log "== [РЕЖИМ С НУЛЯ] FROM_SCRATCH=1: предыдущие веса игнорируются, запуск полного pretrain 1.53B..."
+    rm -rf "$OUT_ROOT/pretrain-xxl" "$OUT_ROOT/sft-xxl"
+elif [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xxl/last.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xxl/model.tlm" ]; then
     log "Локальный pretrain не найден. Проверка Kaggle $KAGGLE_USERNAME/tinyllm-15b-out..."
     if kaggle datasets files -d "$KAGGLE_USERNAME/tinyllm-15b-out" 2>/dev/null | grep -q "amiya-1.5b.safetensors"; then
         log "Найден amiya-1.5b.safetensors в Kaggle! Загрузка..."

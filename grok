@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Grok All-in-One Autonomous Agent
+exec python3 "$(dirname "$0")/scripts/grok_chat.py" "$@"

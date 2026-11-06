@@ -9,3 +9,7 @@ data/kaggle-data-ready/
 .env
 *.env
 
+
+# codebase-index cache (machine-local; do not commit)
+.claude/cache/codebase-index/
+.codex/
