@@ -22,6 +22,7 @@ pub mod quantized_cache;
 pub mod quantized;
 pub mod grammar;
 pub mod mla;
+pub mod speculative;
 
 use tl_nn::{Embedding, Linear, Module, RMSNorm, Rope, SwiGLU};
 use tl_tensor::{Rng, Tensor};
@@ -36,6 +37,7 @@ pub use paged::{paged_attention_decode_step, BlockPool, PagedBlock, PagedKvCache
 pub use prefix::PrefixKvCache;
 pub use quantized_cache::{QuantizedKvCache, QuantizedLayerCache};
 pub use quantized::{AnyQuantizedMatrix, QuantizedBlockQ4, QuantizedLinear, QuantizedModel, QuantizedSession};
+pub use speculative::{generate_speculative, generate_speculative_cb, SpeculativeStats};
 pub use tl_nn::RopeScaling;
 use copy::CopyCache;
 
@@ -1342,6 +1344,32 @@ impl<'m> Session<'m> {
         }
 
         (out, model_steps)
+    }
+
+    /// Выполняет спекулятивную генерацию токенов с использованием отдельной черновой модели `draft`.
+    ///
+    /// Результат в жадном режиме строго идентичен последовательной генерации целевой моделью,
+    /// но выполняется значительно быстрее за счёт параллельной верификации k токенов.
+    pub fn generate_speculative(
+        &mut self,
+        draft: &mut Session<'_>,
+        max_new: usize,
+        stop: Option<usize>,
+        k: usize,
+    ) -> (Vec<usize>, SpeculativeStats) {
+        speculative::generate_speculative(self, draft, max_new, stop, k)
+    }
+
+    /// Выполняет спекулятивную генерацию токенов с черновой моделью и обратным вызовом `on_token`.
+    pub fn generate_speculative_cb(
+        &mut self,
+        draft: &mut Session<'_>,
+        max_new: usize,
+        stop: Option<usize>,
+        k: usize,
+        on_token: impl FnMut(usize),
+    ) -> (Vec<usize>, SpeculativeStats) {
+        speculative::generate_speculative_cb(self, draft, max_new, stop, k, on_token)
     }
 }
 
