@@ -4,6 +4,8 @@
 //! на каждом шаге итерации все активные запросы генерируют по одному токену
 //! в общем цикле, отдавая потоковый UTF-8 вывод клиентам без взаимных блокировок.
 
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -44,9 +46,13 @@ pub enum Job {
     SetModel { path: String, reply: oneshot::Sender<Result<(), String>> },
 }
 
+pub const MAX_CHAT_HISTORY: usize = 50;
+
 pub struct Chat {
     pub history: Mutex<Vec<ChatMessage>>,
     pub events: broadcast::Sender<ChatEvent>,
+    pub storage_path: Option<PathBuf>,
+    pub max_history: usize,
     /// Путь модели, которая сейчас отвечает.
     pub model_path: Mutex<Option<String>>,
     /// Число активных генераций в текущем батче.
@@ -56,13 +62,82 @@ pub struct Chat {
 }
 
 impl Chat {
+    #[allow(dead_code)]
     pub fn new(events: broadcast::Sender<ChatEvent>) -> Self {
-        Chat {
-            history: Mutex::new(Vec::new()),
-            events,
-            model_path: Mutex::new(None),
-            active_count: AtomicUsize::new(0),
-            total_tokens: AtomicU64::new(0),
+        Self::new_with_storage(events, None, MAX_CHAT_HISTORY).0
+    }
+
+    pub fn new_with_storage(
+        events: broadcast::Sender<ChatEvent>,
+        storage_path: Option<PathBuf>,
+        max_history: usize,
+    ) -> (Self, u64) {
+        let mut loaded = Vec::new();
+        let mut max_id = 0u64;
+
+        if let Some(path) = &storage_path {
+            if let Ok(file) = std::fs::File::open(path) {
+                let reader = std::io::BufReader::new(file);
+                for l in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                    if let Ok(msg) = serde_json::from_str::<ChatMessage>(&l) {
+                        max_id = max_id.max(msg.id);
+                        loaded.push(msg);
+                    }
+                }
+            }
+        }
+
+        if loaded.len() > max_history {
+            let drop_count = loaded.len() - max_history;
+            loaded.drain(0..drop_count);
+        }
+
+        (
+            Chat {
+                history: Mutex::new(loaded),
+                events,
+                storage_path,
+                max_history,
+                model_path: Mutex::new(None),
+                active_count: AtomicUsize::new(0),
+                total_tokens: AtomicU64::new(0),
+            },
+            max_id,
+        )
+    }
+
+    /// Добавляет сообщение в историю, ограничивая длину буфера в RAM.
+    pub fn push(&self, msg: ChatMessage) {
+        let mut h = self.history.lock().unwrap();
+        h.push(msg);
+        if h.len() > self.max_history {
+            h.remove(0);
+        }
+    }
+
+    /// Очищает историю и удаляет файл сохранения.
+    pub fn clear(&self) {
+        self.history.lock().unwrap().clear();
+        if let Some(path) = &self.storage_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Сохраняет ограниченную историю чата на диск в формате JSONL.
+    pub fn save_to_disk(&self) {
+        let Some(path) = &self.storage_path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let hist = self.history.lock().unwrap();
+        if let Ok(file) = std::fs::File::create(path) {
+            let mut writer = std::io::BufWriter::new(file);
+            for msg in hist.iter() {
+                if let Ok(json) = serde_json::to_string(msg) {
+                    let _ = writeln!(writer, "{json}");
+                }
+            }
+            let _ = writer.flush();
         }
     }
 
@@ -88,6 +163,7 @@ impl Chat {
                 memory().push("user", &m.question);
                 memory().push("assistant", &m.answer);
             }
+            self.save_to_disk();
             let _ = self.events.send(ChatEvent::Done(m));
         }
     }
@@ -211,7 +287,19 @@ pub fn run(chat: Arc<Chat>, jobs: Receiver<Job>, index: Arc<Mutex<Index>>, initi
         for (idx, req) in active.iter_mut().enumerate() {
             let next_tok = greedy_no_repeat(&req.cur_logits, &req.out_tokens);
 
-            if Some(next_tok) == req.stop || req.out_tokens.len() >= req.max_tokens {
+            // Детекция многотокенного зацикливания (период от 2 до 8 токенов повторен 3 раза подряд)
+            let is_looping = req.out_tokens.len() >= 12 && (2..=8).any(|period| {
+                let n = req.out_tokens.len();
+                if n < 3 * period {
+                    return false;
+                }
+                let tail = &req.out_tokens[n - period..];
+                let mid = &req.out_tokens[n - 2 * period..n - period];
+                let prev = &req.out_tokens[n - 3 * period..n - 2 * period];
+                tail == mid && mid == prev
+            });
+
+            if Some(next_tok) == req.stop || req.out_tokens.len() >= req.max_tokens || is_looping {
                 // Сброс остатка UTF-8 буфера
                 if !req.pending.is_empty() {
                     let text = String::from_utf8_lossy(&req.pending).into_owned();
@@ -345,78 +433,82 @@ fn canonicalize_for_model(question: &str, normalized: &str, hits: &[tl_rag::Hit]
     }
 
     // 1. Сюжет сцены / операции: "что происходит в ...", "о чем ...", "перескажи ..."
-    if lower.contains("происходит")
+    if lower.contains("происход")
         || lower.contains("случилось")
         || lower.contains("перескажи")
         || lower.contains("о чем")
         || lower.contains("о чём")
         || lower.contains("сюжет")
     {
-        if !target.is_empty() {
-            let full_scene = resolve_scene(&target);
+        let effective_tgt = if target.is_empty() {
+            if lower.contains("1 глав") || lower.contains("1-1") || lower.contains("первой глав") {
+                "1-1 Isolated Island"
+            } else if lower.contains("0 глав") || lower.contains("0-1") || lower.contains("пролог") {
+                "0-1 Collapse"
+            } else {
+                ""
+            }
+        } else if (target == "1" || target.contains("1")) && (lower.contains("глав") || lower.contains("част")) {
+            "1-1 Isolated Island"
+        } else if (target == "0" || target.contains("0")) && (lower.contains("глав") || lower.contains("част")) {
+            "0-1 Collapse"
+        } else {
+            &target
+        };
+
+        if !effective_tgt.is_empty() {
+            let full_scene = resolve_scene(effective_tgt);
             return format!("[ru] What happens in {full_scene}?");
         }
     }
 
     // 2. Раса: "раса", "расы", "народ"
-    if lower.contains("рас") || lower.contains("народ") {
-        if !target.is_empty() {
-            return format!("[ru] What is {target}'s race?");
-        }
+    if (lower.contains("рас") || lower.contains("народ")) && !target.is_empty() {
+        return format!("[ru] What is {target}'s race?");
     }
 
     // 3. Рост: "рост", "высота", "сантиметров"
-    if lower.contains("рост") || lower.contains("высок") || lower.contains("сантиметр") {
-        if !target.is_empty() {
-            return format!("[ru] How tall is {target}?");
-        }
+    if (lower.contains("рост") || lower.contains("высок") || lower.contains("сантиметр")) && !target.is_empty() {
+        return format!("[ru] How tall is {target}?");
     }
 
     // 4. Место рождения / происхождение: "откуда", "где родился", "родина"
-    if lower.contains("откуда") || lower.contains("родин") || lower.contains("родил") || lower.contains("страна") {
-        if !target.is_empty() {
-            return format!("[ru] Where was {target} born?");
-        }
+    if (lower.contains("откуда") || lower.contains("родин") || lower.contains("родил") || lower.contains("страна"))
+        && !target.is_empty()
+    {
+        return format!("[ru] Where was {target} born?");
     }
 
     // 5. День рождения: "день рождения", "дата рождения", "родилась"
-    if lower.contains("рождени") {
-        if !target.is_empty() {
-            return format!("[ru] When is {target}'s birthday?");
-        }
+    if lower.contains("рождени") && !target.is_empty() {
+        return format!("[ru] When is {target}'s birthday?");
     }
 
     // 6. Класс: "класс", "профессия"
-    if lower.contains("класс") || lower.contains("професси") {
-        if !target.is_empty() {
-            return format!("[ru] What class is {target}?");
-        }
+    if (lower.contains("класс") || lower.contains("професси")) && !target.is_empty() {
+        return format!("[ru] What class is {target}?");
     }
 
     // 7. Пол: "пол", "мужчина", "женщина", "парень", "девушка"
-    if lower.contains("пол") || lower.contains("мужчин") || lower.contains("женщин") {
-        if !target.is_empty() {
-            return format!("[ru] What is {target}'s gender?");
-        }
+    if (lower.contains("пол") || lower.contains("мужчин") || lower.contains("женщин")) && !target.is_empty() {
+        return format!("[ru] What is {target}'s gender?");
     }
 
     // 8. Боевой опыт: "боевой опыт", "опыт"
-    if lower.contains("опыт") || lower.contains("сражается") {
-        if !target.is_empty() {
-            return format!("[ru] How many years of combat experience does {target} have?");
-        }
+    if (lower.contains("опыт") || lower.contains("сражается")) && !target.is_empty() {
+        return format!("[ru] How many years of combat experience does {target} have?");
     }
 
     // 9. Кто такой / расскажи про / одиночное имя: "кто такой", "расскажи"
-    if lower.contains("кто") || lower.contains("расскажи") || is_single_entity_query(question, normalized) {
-        if !target.is_empty() {
-            return format!("Tell me about {target}.");
-        }
+    if (lower.contains("кто") || lower.contains("расскажи") || is_single_entity_query(question, normalized))
+        && !target.is_empty()
+    {
+        return format!("[ru] Tell me about {target}.");
     }
 
     // Если шаблон не подошел, но есть латинская цель и мало слов — запрос о персонаже
     if !target.is_empty() && is_single_entity_query(question, normalized) {
-        return format!("Tell me about {target}.");
+        return format!("[ru] Tell me about {target}.");
     }
 
     // Дефолт для русского вопроса: префикс [ru]
@@ -440,10 +532,8 @@ fn prepare_request(
             Some(SystemTool::Processes)
         } else if let Some(cmd) = t.strip_prefix("/exec ") {
             Some(SystemTool::Exec(cmd.to_string()))
-        } else if let Some(path) = t.strip_prefix("/read ") {
-            Some(SystemTool::ReadFile(path.to_string()))
         } else {
-            None
+            t.strip_prefix("/read ").map(|path| SystemTool::ReadFile(path.to_string()))
         }
     });
 
@@ -467,6 +557,36 @@ fn prepare_request(
         return Ok(None);
     }
 
+    // 0.2. Воспоминания из долговременной памяти (DialogueMemory recall через BM25)
+    let lower_q = question.to_lowercase();
+    if lower_q.contains("помниш") || lower_q.contains("что я говорил") || lower_q.contains("что я спрашивал") || lower_q.contains("наш разговор") {
+        let mut recalled = memory().recall(question, 3);
+        if recalled.is_empty() {
+            // Если точных ключевых совпадений в архиве нет, берём недавние реплики из активного окна
+            let active = memory().active_turns();
+            recalled = active
+                .iter()
+                .rev()
+                .take(4)
+                .map(|t| tl_rag::MemorySnippet {
+                    role: t.role.clone(),
+                    content: t.content.clone(),
+                    score: 1.0,
+                })
+                .collect();
+        }
+        if !recalled.is_empty() {
+            let mut mem_resp = String::from("Да, Доктор, я помню наш недавний разговор:\n\n");
+            for r in recalled.iter().rev() {
+                let role_name = if r.role == "user" { "Доктор" } else { "Амия" };
+                mem_resp.push_str(&format!("• {}: «{}»\n", role_name, r.content.trim()));
+            }
+            chat.update(id, ChatEvent::Token { id, text: mem_resp.clone() }, |m| m.answer.push_str(&mem_resp));
+            chat.finish(id, None);
+            return Ok(None);
+        }
+    }
+
     // индекс занят только на время поиска: вкладка «Данные» не ждёт генерацию ответа
     let (normalized, query, hits, _is_bare_entity) = {
         let mut index = index.lock().unwrap();
@@ -488,13 +608,13 @@ fn prepare_request(
             if !exact.is_empty() {
                 hits = exact;
             }
-            // Для карточек персонажей Character: <Name> нормализуем заголовок до Operator file: <Name>,
-            // чтобы модель SFT однозначно воспринимала досье персонажа как досье оператора
-            for h in &mut hits {
-                if h.title.starts_with("Character: ") {
-                    h.title = h.title.replacen("Character: ", "Operator file: ", 1);
-                    h.text = h.text.replacen("Character: ", "Operator file: ", 1);
-                }
+        }
+        // Для карточек персонажей Character: <Name> нормализуем заголовок до Operator file: <Name>,
+        // чтобы модель SFT однозначно воспринимала досье персонажа как досье оператора
+        for h in &mut hits {
+            if h.title.starts_with("Character: ") {
+                h.title = h.title.replacen("Character: ", "Operator file: ", 1);
+                h.text = h.text.replacen("Character: ", "Operator file: ", 1);
             }
         }
         hits.truncate(6);

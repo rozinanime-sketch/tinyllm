@@ -81,6 +81,7 @@ async fn main() {
     let index = Arc::new(Mutex::new(index));
     let model = flag("--model").or_else(|| {
         [
+            "data/models/amiya-1.5b-q4.tlm",
             "data/models/molab/base-sft-best-q8.tlm",
             "data/models/base-sft-q4.tlm",
             "data/models/molab/base-sft-best-q4.tlm",
@@ -94,7 +95,12 @@ async fn main() {
     });
 
     let (events, _) = broadcast::channel(4096);
-    let chat = Arc::new(Chat::new(events));
+    let (chat, max_id) = Chat::new_with_storage(
+        events,
+        Some(std::path::PathBuf::from("data/store/chat_history.jsonl")),
+        worker::MAX_CHAT_HISTORY,
+    );
+    let chat = Arc::new(chat);
     let (jobs_tx, jobs_rx) = mpsc::channel();
     {
         let (chat, index) = (chat.clone(), index.clone());
@@ -102,7 +108,7 @@ async fn main() {
     }
     let swarm = Arc::new(tl_rag::SwarmManager::new("local-node", "Alex-Laptop", &addr, "amiya-1.5b-q4", 13.8));
     swarm.start_lan_discovery(3039);
-    let app = Arc::new(App { chat, jobs: Mutex::new(jobs_tx), next_id: AtomicU64::new(1), index, swarm });
+    let app = Arc::new(App { chat, jobs: Mutex::new(jobs_tx), next_id: AtomicU64::new(max_id + 1), index, swarm });
 
     if !Path::new(UI_DIR).join("index.html").exists() {
         eprintln!("note: {UI_DIR} is missing — build the page with `trunk build --release` in crates/tl-web-ui");
@@ -183,7 +189,7 @@ async fn chat_ask(State(app): Shared, Json(req): Json<AskRequest>) -> Result<Jso
         error: None,
         graph_relations: Vec::new(),
     };
-    app.chat.history.lock().unwrap().push(msg.clone());
+    app.chat.push(msg.clone());
     let _ = app.chat.events.send(ChatEvent::Asked(msg));
     app.jobs.lock().unwrap().send(Job::Ask { id }).map_err(fail)?;
     Ok(Json(id))
@@ -191,7 +197,7 @@ async fn chat_ask(State(app): Shared, Json(req): Json<AskRequest>) -> Result<Jso
 
 async fn chat_clear(State(app): Shared) -> Json<()> {
     let _ = app.jobs.lock().unwrap().send(Job::CancelAll);
-    app.chat.history.lock().unwrap().clear();
+    app.chat.clear();
     let _ = app.chat.events.send(ChatEvent::Cleared);
     let _ = app.chat.events.send(ChatEvent::Snapshot(Vec::new()));
     Json(())
