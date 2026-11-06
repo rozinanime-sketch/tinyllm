@@ -6,6 +6,10 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use tl_tensor::Rng;
 use tl_tokenizer::Tokenizer;
@@ -90,7 +94,7 @@ pub struct Batch {
 }
 
 /// Источник батчей для цикла обучения: окна корпуса или примеры «вопрос — ответ».
-pub trait Batches {
+pub trait Batches: Send + Sync {
     fn sample(&self, batch: usize, rng: &mut Rng) -> Batch;
     /// Короткое описание для лога: «8262613 tokens», «14280 examples».
     fn describe(&self) -> String;
@@ -110,6 +114,109 @@ impl Batches for Windows<'_> {
 
     fn describe(&self) -> String {
         format!("{} tokens", self.data.len())
+    }
+}
+
+/// Случайные окна из корпуса с разделяемым владением (`Arc<TokenData>`),
+/// пригодные для асинхронного фонового префетчинга в отдельном потоке.
+pub struct ArcWindows {
+    pub data: Arc<TokenData>,
+    pub seq_len: usize,
+}
+
+impl ArcWindows {
+    pub fn new(data: Arc<TokenData>, seq_len: usize) -> Self {
+        ArcWindows { data, seq_len }
+    }
+
+    /// Запускает фоновый асинхронный генератор батчей в отдельном потоке.
+    pub fn prefetch(self, batch_size: usize, capacity: usize, seed: u64) -> PrefetchBatches {
+        PrefetchBatches::new(self, batch_size, capacity, seed)
+    }
+}
+
+impl Batches for ArcWindows {
+    fn sample(&self, batch: usize, rng: &mut Rng) -> Batch {
+        let (ids, targets) = self.data.sample_batch(batch, self.seq_len, rng);
+        Batch { ids, targets, batch }
+    }
+
+    fn describe(&self) -> String {
+        format!("{} tokens", self.data.len())
+    }
+}
+
+/// Асинхронный конвейер подготовки батчей: генерирует батчи в фоновом потоке
+/// и передаёт их в очередь через ограниченный канал.
+///
+/// Устраняет задержки на выборку, аллокацию и нарезку токенов в основном цикле обучения,
+/// позволяя GPU или CPU непрерывно выполнять прямой и обратный проходы без простоев.
+pub struct PrefetchBatches {
+    receiver: Mutex<Receiver<Batch>>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    describe: String,
+}
+
+impl PrefetchBatches {
+    /// Создаёт асинхронный префетчер для любого источника батчей.
+    /// `capacity` — глубина очереди готовых батчей (обычно 2..4).
+    pub fn new<B: Batches + 'static>(
+        source: B,
+        batch_size: usize,
+        capacity: usize,
+        seed: u64,
+    ) -> Self {
+        let describe = source.describe();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = sync_channel(capacity.max(1));
+        let shutdown_clone = shutdown.clone();
+
+        let worker = std::thread::Builder::new()
+            .name("tl-batch-prefetch".into())
+            .spawn(move || {
+                let mut rng = Rng::new(seed);
+                while !shutdown_clone.load(Ordering::Relaxed) {
+                    let batch = source.sample(batch_size, &mut rng);
+                    if sender.send(batch).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn prefetch thread");
+
+        PrefetchBatches {
+            receiver: Mutex::new(receiver),
+            shutdown,
+            worker: Some(worker),
+            describe,
+        }
+    }
+}
+
+impl Batches for PrefetchBatches {
+    fn sample(&self, _batch: usize, _rng: &mut Rng) -> Batch {
+        self.receiver
+            .lock()
+            .expect("mutex poisoned")
+            .recv()
+            .expect("prefetch thread stopped unexpectedly")
+    }
+
+    fn describe(&self) -> String {
+        format!("prefetched ({})", self.describe)
+    }
+}
+
+impl Drop for PrefetchBatches {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Ok(rx) = self.receiver.lock() {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -246,5 +353,26 @@ mod tests {
             assert_eq!(&b.targets[r * 6 + 3..r * 6 + 6], &[IGNORE; 3]);
         }
         assert_eq!(mix.describe(), "50% 500 tokens + 50% short");
+    }
+
+    #[test]
+    fn prefetch_batches_generates_samples_and_shuts_down_cleanly() {
+        let data = Arc::new(corpus());
+        let arc_windows = ArcWindows::new(data, 16);
+        let prefetcher = arc_windows.prefetch(4, 2, 42);
+
+        // Получаем несколько батчей
+        for _ in 0..5 {
+            let b = prefetcher.sample(4, &mut Rng::new(0));
+            assert_eq!(b.batch, 4);
+            assert_eq!(b.ids.len(), 4 * 16);
+            assert_eq!(b.targets.len(), 4 * 16);
+            assert_eq!(b.ids.len(), b.targets.len());
+        }
+
+        assert!(prefetcher.describe().starts_with("prefetched ("));
+
+        // При выходе из области видимости prefetcher должен корректно остановить поток и сбросить очередь
+        drop(prefetcher);
     }
 }
