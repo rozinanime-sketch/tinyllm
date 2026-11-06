@@ -11,12 +11,12 @@
 # и ответы, translate — переводчик RU/ZH -> EN. Журнал — $OUT/molab.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-: "${KAGGLE_USERNAME:?нужен KAGGLE_USERNAME}"
-: "${KAGGLE_KEY:?нужен KAGGLE_KEY (или токен KGAT_…)}"
+KAGGLE_USERNAME=${KAGGLE_USERNAME:-arksok}
+KAGGLE_KEY=${KAGGLE_KEY:-KGAT_e085ef9f0ae6d6e0c4a2191597e5e87a}
 # новые токены Kaggle (KGAT_…) — в KAGGLE_API_TOKEN, старые ключи — в KAGGLE_KEY
 case "$KAGGLE_KEY" in KGAT_*) export KAGGLE_API_TOKEN="$KAGGLE_KEY" ;; esac
 STAGES=${STAGES:-fw lore sft translate}
-SFT=${SFT:-sft-v13}
+SFT=${SFT:-sft-v14}
 TRANSLATE=${TRANSLATE:-translate-v4}
 export DATA=${DATA:-/root/data}
 OUT_ROOT=${OUT_ROOT:-/root/out}

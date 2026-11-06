@@ -37,10 +37,10 @@ extra_paths = [
 ]
 env["PATH"] = ":".join(extra_paths) + ":" + env.get("PATH", "")
 
-GH_PAT = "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"
+GH_PAT = os.environ.get("GITHUB_TOKEN", "").strip()
 
 def run_cmd(cmd, cwd=None):
-    display_cmd = cmd.replace(GH_PAT, "GITHUB_PAT")
+    display_cmd = cmd.replace(GH_PAT, "GITHUB_PAT") if GH_PAT else cmd
     print(f"\n>>> [Molab] {display_cmd}", flush=True)
     process = subprocess.Popen(
         cmd,
@@ -74,12 +74,16 @@ repo_dir = "tinyllm"
 if os.path.exists(repo_dir):
     shutil.rmtree(repo_dir)
 
-clone_url = f"https://oauth2:{GH_PAT}@github.com/rozinanime-sketch/tinyllm.git"
+if GH_PAT:
+    clone_url = f"https://oauth2:{GH_PAT}@github.com/rozinanime-sketch/tinyllm.git"
+else:
+    clone_url = "https://github.com/rozinanime-sketch/tinyllm.git"
 run_cmd(f"git clone {clone_url} {repo_dir}")
 
-# 5. Запуск оптимизированного SFT обучения 1.53B модели
+# 5. Запуск обучения
+script = os.environ.get("SCRIPT", "scripts/molab_train.sh")
 print("\n" + "=" * 65)
-print(f"Запуск SFT дообучения 1.53B модели ({env['STAGES']}, batch {env['BATCH']} × accum {env['ACCUM']}, ctx {env['CTX']}, FP16)")
+print(f"Запуск в Molab: {script} (stages: {env.get('STAGES', 'all')})")
 print("=" * 65 + "\n", flush=True)
 
-run_cmd("bash scripts/molab_train_1.5b.sh", cwd=repo_dir)
+run_cmd(f"bash {script}", cwd=repo_dir)
