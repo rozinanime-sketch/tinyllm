@@ -535,13 +535,17 @@ impl QuantizedModel {
         let d = self.cfg.d_model;
         let dh = self.cfg.head_dim();
         let h_q = self.cfg.n_heads;
-        let h_kv = self.cfg.n_kv_heads;
-        let groups = h_q / h_kv;
+        let h_kv = self.cfg.actual_n_kv_heads();
+        let groups = (h_q / h_kv).max(1);
         let scale = 1.0 / (dh as f32).sqrt();
 
         SCRATCH.with(|sc_cell| {
             let mut sc = sc_cell.borrow_mut();
-            if sc.x.len() != d {
+            if sc.x.len() != d
+                || sc.ffn_gate.len() != self.cfg.d_ff
+                || sc.k.len() != h_kv * dh
+                || sc.attn_out.len() != d
+            {
                 sc.x.resize(d, 0.0);
                 sc.norm_buf.resize(d, 0.0);
                 sc.q.resize(d, 0.0);

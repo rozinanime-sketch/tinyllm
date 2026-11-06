@@ -373,3 +373,26 @@ fn prefix_cache_isolates_different_models_by_model_id() {
 
     assert_eq!(matched, 0, "Model 2 must not reuse prefix cache from Model 1!");
 }
+
+#[test]
+fn quantized_model_handles_zero_n_kv_heads_and_scratch_buffer_resizing() {
+    // 1. Модель с n_kv_heads = 0 (должна корректно fallback на MHA n_heads без деления на ноль)
+    let mut cfg1 = test_config();
+    cfg1.n_kv_heads = 0;
+    cfg1.d_ff = 64;
+    let model1 = Model::new(cfg1.clone(), &mut Rng::new(10));
+    let qmodel1 = QuantizedModel::from_model(&model1);
+    let mut s1 = tl_model::QuantizedSession::new(&qmodel1);
+    let l1 = s1.feed(&[1, 2, 3]);
+    assert_eq!(l1.len(), cfg1.vocab_size);
+
+    // 2. Вторая модель на том же потоке с тем же d_model, но другим d_ff (128 вместо 64)
+    // Проверяет, что thread_local scratch корректно перевыделяет буферы FFN
+    let mut cfg2 = test_config();
+    cfg2.d_ff = 128;
+    let model2 = Model::new(cfg2.clone(), &mut Rng::new(20));
+    let qmodel2 = QuantizedModel::from_model(&model2);
+    let mut s2 = tl_model::QuantizedSession::new(&qmodel2);
+    let l2 = s2.feed(&[4, 5, 6]);
+    assert_eq!(l2.len(), cfg2.vocab_size);
+}

@@ -27,6 +27,9 @@ impl Rng {
 
     /// Равномерное целое в [0, n).
     pub fn gen_range(&mut self, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
         (self.next_u64() % n as u64) as usize
     }
 

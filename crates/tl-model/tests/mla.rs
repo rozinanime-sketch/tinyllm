@@ -56,27 +56,51 @@ fn test_mla_memory_compression_ratio() {
 
 #[test]
 fn test_mla_cached_generation_matches_forward() {
-    let (_t, d) = (4, 16);
+    let d = 16;
     let (h, dh) = (2, 8);
     let mut rng = Rng::new(99);
 
     let mut cfg = MlaConfig::new(d, h, dh);
     cfg.kv_lora_rank = 8;
     cfg.qk_rope_head_dim = 4;
+    cfg.soft_cap = Some(10.0);
 
     let mla = MlaAttention::new(cfg, 0.02, &mut rng);
     let rope = Rope::new(4, 10000.0);
 
     let mut cache = MlaCache::new(8, 4);
 
-    // Генерируем 3 токена по одному через кэш
+    let tokens = [
+        Tensor::randn(&[1, 1, d], 0.5, &mut rng),
+        Tensor::randn(&[1, 1, d], 0.5, &mut rng),
+        Tensor::randn(&[1, 1, d], 0.5, &mut rng),
+    ];
+
+    let mut full_vec = Vec::new();
     let mut cached_outputs = Vec::new();
-    for _ in 0..3 {
-        let x_step = Tensor::randn(&[1, 1, d], 0.5, &mut rng);
-        let out_step = mla.forward_cached(&x_step, &rope, &mut cache);
+
+    for t in &tokens {
+        full_vec.extend_from_slice(&t.data());
+        let out_step = mla.forward_cached(t, &rope, &mut cache);
         assert_eq!(out_step.shape(), &[1, 1, d]);
         cached_outputs.push(out_step);
     }
 
     assert_eq!(cache.len(), 3);
+
+    // Сравниваем с полным forward проходом
+    let full_x = Tensor::from_vec(full_vec, &[1, 3, d]);
+    let full_out = mla.forward(&full_x, &rope);
+    let full_data = full_out.data();
+
+    for (step, cached_out) in cached_outputs.iter().enumerate() {
+        let cached_data = cached_out.data();
+        let expected = &full_data[step * d..(step + 1) * d];
+        for (i, (&actual, &exp)) in cached_data.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - exp).abs() < 1e-4,
+                "MLA cached output mismatch at step {step}, dim {i}: actual {actual}, expected {exp}"
+            );
+        }
+    }
 }

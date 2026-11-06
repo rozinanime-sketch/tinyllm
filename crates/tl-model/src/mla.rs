@@ -210,7 +210,7 @@ impl MlaAttention {
 
         // 4. Запросы текущего шага
         let q_c = self.w_q.forward(x).reshape(&[1, t, h, dh]).permute(&[0, 2, 1, 3]);
-        let q_r_raw = self.w_qr.forward(x).reshape(&[1, h, t, dr]);
+        let q_r_raw = self.w_qr.forward(x).reshape(&[1, t, h, dr]).permute(&[0, 2, 1, 3]);
         let cos_qh = cos.reshape(&[1, 1, t, dr]);
         let sin_qh = sin.reshape(&[1, 1, t, dr]);
         let q_r = q_r_raw.rope(&cos_qh, &sin_qh);
@@ -220,8 +220,11 @@ impl MlaAttention {
         let scores_rope = q_r.matmul(&full_kr.transpose());
         let scores = (&scores_content + &scores_rope).mul_scalar(scale);
 
-        // Для новых токенов: softmax по всем прошлым токенам кэша
-        let attn = scores.softmax();
+        // Для новых токенов: softmax по всем прошлым токенам кэша (с учетом soft_cap, как в forward)
+        let attn = match self.cfg.soft_cap {
+            Some(cap) if cap > 0.0 => scores.soft_cap(cap).softmax(),
+            _ => scores.softmax(),
+        };
         let out = attn.matmul(&v_c);
         let merged = out.permute(&[0, 2, 1, 3]).reshape(&[1, t, h * dh]);
         self.w_o.forward(&merged)

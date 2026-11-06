@@ -263,6 +263,25 @@ pub fn config_from_hf_json(json_str: &str) -> Result<Config, String> {
     let qkv_bias = v.get("attention_bias").and_then(|x| x.as_bool()).unwrap_or(false);
     let attn_logit_soft_cap = v.get("attn_logit_softcapping").and_then(|x| x.as_f64()).map(|x| x as f32);
     let final_logit_soft_cap = v.get("final_logit_softcapping").and_then(|x| x.as_f64()).map(|x| x as f32);
+    let rope_scaling = v.get("rope_scaling").and_then(|r| {
+        let type_str = r.get("rope_type").or_else(|| r.get("type")).and_then(|t| t.as_str())?;
+        let factor = r.get("factor").and_then(|f| f.as_f64()).map(|f| f as f32)?;
+        match type_str.to_lowercase().as_str() {
+            "linear" => Some(tl_model::RopeScaling::linear(factor)),
+            "yarn" => {
+                let orig = r
+                    .get("original_max_position_embeddings")
+                    .or_else(|| r.get("original_max_seq_len"))
+                    .and_then(|m| m.as_u64())
+                    .unwrap_or(2048) as usize;
+                let beta_fast = r.get("beta_fast").and_then(|b| b.as_f64()).map(|b| b as f32).unwrap_or(32.0);
+                let beta_slow = r.get("beta_slow").and_then(|b| b.as_f64()).map(|b| b as f32).unwrap_or(1.0);
+                let mscale = r.get("mscale").and_then(|m| m.as_f64()).map(|m| m as f32).unwrap_or(1.0);
+                Some(tl_model::RopeScaling::yarn_with_params(factor, orig, beta_fast, beta_slow, mscale))
+            }
+            _ => None,
+        }
+    });
 
     Ok(Config {
         vocab_size,
@@ -278,7 +297,7 @@ pub fn config_from_hf_json(json_str: &str) -> Result<Config, String> {
         qkv_bias,
         attn_logit_soft_cap,
         final_logit_soft_cap,
-        rope_scaling: None,
+        rope_scaling,
     })
 }
 
@@ -488,12 +507,18 @@ pub fn safetensors_to_tlm(
     let named_params = model.named_parameters();
 
     let mut parsed_remapped = HashMap::new();
+    let mut embed_tensor = None;
     for (name, (shape, data)) in parsed {
-        if let Some(mapped) = map_hf_to_tlm(&name) {
+        if name == "model.embed_tokens.weight" || name == "tok_emb.weight" || name == "tok_emb" {
+            embed_tensor = Some((shape, data));
+        } else if let Some(mapped) = map_hf_to_tlm(&name) {
             parsed_remapped.insert(mapped, (shape, data));
         } else {
             parsed_remapped.insert(name, (shape, data));
         }
+    }
+    if let Some((shape, data)) = embed_tensor {
+        parsed_remapped.insert("tok_emb".to_string(), (shape, data));
     }
 
     for (name, tensor) in named_params {

@@ -215,10 +215,11 @@ pub fn grpo_completion_loss(
         token_losses.push(-token_obj);
     }
 
-    // Дифференцируемая часть: используем cross_entropy среза ответа, взвешенную по -adv / completion_len
-    // Это дает точный градиент d/dz [ log_pi * A ] = (pi - delta) * A
+    // Дифференцируемая часть: используем cross_entropy среза ответа, взвешенную по -adv.
+    // Так как Tensor::cross_entropy уже делит сумму на число валидных токенов (completion_len),
+    // умножение на -adv дает точный средний градиент d/dz [ (1/|o|) sum log_pi * A ].
     let ce_tensor = model_logits.cross_entropy(&targets);
-    let scale_factor = -adv / (completion_len as f32).max(1.0);
+    let scale_factor = -adv;
     let loss_tensor = ce_tensor.mul_scalar(scale_factor);
 
     let avg_surrogate = total_surrogate / (completion_len as f32).max(1.0);

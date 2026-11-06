@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub struct ThreadPool {
     num_workers: usize,
+    caller_lock: Mutex<()>,
     state: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
 }
 
@@ -93,6 +94,7 @@ impl ThreadPool {
 
         ThreadPool {
             num_workers,
+            caller_lock: Mutex::new(()),
             state,
         }
     }
@@ -110,6 +112,9 @@ impl ThreadPool {
             f(0, total);
             return;
         }
+
+        // Защищаем глобальный пул от интерференции при одновременных вызовах из разных потоков
+        let _caller_guard = self.caller_lock.lock().unwrap();
 
         let total_threads = self.num_workers + 1;
         let chunk_size = total.div_ceil(total_threads);
@@ -163,6 +168,36 @@ mod tests {
 
         for (i, &val) in data.iter().enumerate() {
             assert_eq!(val, (i * 2) as f32);
+        }
+    }
+
+    #[test]
+    fn thread_pool_handles_concurrent_callers_safely() {
+        let pool = Arc::new(ThreadPool::new(2));
+        let mut handles = Vec::new();
+
+        for thread_idx in 0..4 {
+            let p = Arc::clone(&pool);
+            handles.push(std::thread::spawn(move || {
+                let n = 200;
+                let mut data = vec![0.0f32; n];
+                let ptr = data.as_mut_ptr() as usize;
+
+                p.par_for(n, |start, end| {
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
+                    for (offset, item) in slice[start..end].iter_mut().enumerate() {
+                        *item = ((start + offset) * 10 + thread_idx) as f32;
+                    }
+                });
+
+                for (i, &val) in data.iter().enumerate() {
+                    assert_eq!(val, (i * 10 + thread_idx) as f32);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
         }
     }
 }

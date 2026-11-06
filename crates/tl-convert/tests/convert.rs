@@ -133,3 +133,39 @@ fn test_gqa_conversion_and_preset_inference() {
     let _ = fs::remove_file(tlm_path2);
     let _ = fs::remove_dir(dir);
 }
+
+#[test]
+fn test_config_from_hf_json_parses_rope_scaling() {
+    let json_linear = r#"{
+        "vocab_size": 32000,
+        "hidden_size": 2048,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 16,
+        "rope_scaling": {
+            "type": "linear",
+            "factor": 4.0
+        }
+    }"#;
+    let cfg = tl_convert::config_from_hf_json(json_linear).unwrap();
+    assert_eq!(cfg.rope_scaling, Some(tl_model::RopeScaling::linear(4.0)));
+
+    let json_yarn = r#"{
+        "vocab_size": 32000,
+        "hidden_size": 2048,
+        "num_hidden_layers": 16,
+        "num_attention_heads": 16,
+        "rope_scaling": {
+            "rope_type": "yarn",
+            "factor": 8.0,
+            "original_max_position_embeddings": 4096,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "mscale": 1.2
+        }
+    }"#;
+    let cfg_yarn = tl_convert::config_from_hf_json(json_yarn).unwrap();
+    assert_eq!(
+        cfg_yarn.rope_scaling,
+        Some(tl_model::RopeScaling::yarn_with_params(8.0, 4096, 32.0, 1.0, 1.2))
+    );
+}
