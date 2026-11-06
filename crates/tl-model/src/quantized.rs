@@ -113,8 +113,7 @@ impl LoraAdapter {
         let mut h = vec![0.0f32; self.r];
 
         // 1. h = x * A: O(in_dim * r)
-        for i in 0..in_dim {
-            let xi = x[i];
+        for (i, &xi) in x.iter().enumerate().take(in_dim) {
             let a_row = &self.a[i * self.r..(i + 1) * self.r];
             for (hj, &aij) in h.iter_mut().zip(a_row) {
                 *hj += xi * aij;
@@ -122,8 +121,8 @@ impl LoraAdapter {
         }
 
         // 2. out += scale * (h * B): O(r * out_dim)
-        for j in 0..self.r {
-            let scaled_hj = h[j] * scale;
+        for (j, &hj) in h.iter().enumerate().take(self.r) {
+            let scaled_hj = hj * scale;
             let b_row = &self.b[j * out_dim..(j + 1) * out_dim];
             for (out_val, &b_val) in out.iter_mut().zip(b_row) {
                 *out_val += scaled_hj * b_val;
@@ -223,7 +222,7 @@ impl QuantizedModel {
         let cfg = model.cfg.clone();
         let d = cfg.d_model;
         let dh = cfg.head_dim();
-        let kv_dim = cfg.n_kv_heads * dh;
+        let kv_dim = cfg.actual_n_kv_heads() * dh;
 
         let tok_emb = model.tok_emb.weight.data().to_vec();
 
@@ -476,7 +475,7 @@ impl QuantizedModel {
         };
 
         let mut rope = Rope::new(cfg.head_dim(), cfg.rope_base);
-        rope.scaling = cfg.rope_scaling.clone();
+        rope.scaling = cfg.rope_scaling;
 
         Ok(QuantizedModel {
             cfg,

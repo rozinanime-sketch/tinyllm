@@ -232,11 +232,21 @@ impl Config {
         self.d_model / self.n_heads
     }
 
+    /// Фактическое число KV-голов с учётом fallback:
+    /// если `n_kv_heads == 0` или `n_kv_heads > n_heads`, используется стандартное MHA (`n_heads`).
+    pub fn actual_n_kv_heads(&self) -> usize {
+        if self.n_kv_heads == 0 || self.n_kv_heads > self.n_heads {
+            self.n_heads
+        } else {
+            self.n_kv_heads
+        }
+    }
+
     /// Число параметров модели с этим конфигом (без её создания).
     pub fn num_params(&self) -> usize {
         let (v, d, f) = (self.vocab_size, self.d_model, self.d_ff);
         let dh = self.head_dim();
-        let n_kv = if self.n_kv_heads == 0 || self.n_kv_heads > self.n_heads { self.n_heads } else { self.n_kv_heads };
+        let n_kv = self.actual_n_kv_heads();
         let kv_dim = n_kv * dh;
         let attn_weights = d * d + 2 * d * kv_dim + d * d;
         let bias_weights = if self.qkv_bias { d + 2 * kv_dim } else { 0 };
@@ -247,7 +257,7 @@ impl Config {
 
     pub fn validate(&self) {
         assert!(self.vocab_size > 0 && self.n_layers > 0, "empty model config: {self:?}");
-        let n_kv = if self.n_kv_heads == 0 || self.n_kv_heads > self.n_heads { self.n_heads } else { self.n_kv_heads };
+        let n_kv = self.actual_n_kv_heads();
         assert!(
             self.d_model.is_multiple_of(self.n_heads),
             "d_model {} is not divisible by n_heads {}",
@@ -282,7 +292,8 @@ impl Attention {
     fn new(cfg: &Config, out_std: f32, rng: &mut Rng) -> Attention {
         let d = cfg.d_model;
         let dh = cfg.head_dim();
-        let kv_dim = cfg.n_kv_heads * dh;
+        let n_kv = cfg.actual_n_kv_heads();
+        let kv_dim = n_kv * dh;
         let lin = |in_dim: usize, out_dim: usize, bias: bool, std: f32, rng: &mut Rng| {
             Linear::with_init(in_dim, out_dim, bias, std, rng)
         };
@@ -292,7 +303,7 @@ impl Attention {
             wv: lin(d, kv_dim, cfg.qkv_bias, INIT_STD, rng),
             wo: lin(d, d, false, out_std, rng),
             n_heads: cfg.n_heads,
-            n_kv_heads: cfg.n_kv_heads,
+            n_kv_heads: n_kv,
             attn_logit_soft_cap: cfg.attn_logit_soft_cap,
         }
     }
@@ -473,11 +484,12 @@ pub struct KvCache {
 
 impl KvCache {
     pub fn new(cfg: &Config) -> KvCache {
+        let n_kv = cfg.actual_n_kv_heads();
         let layer = || LayerCache {
-            heads: cfg.n_kv_heads,
+            heads: n_kv,
             head_dim: cfg.head_dim(),
-            k: vec![Vec::new(); cfg.n_kv_heads],
-            v: vec![Vec::new(); cfg.n_kv_heads],
+            k: vec![Vec::new(); n_kv],
+            v: vec![Vec::new(); n_kv],
             len: 0,
         };
         KvCache { layers: (0..cfg.n_layers).map(|_| layer()).collect(), copy: CopyCache::default() }
@@ -586,9 +598,7 @@ pub struct Model {
 
 impl Model {
     pub fn new(mut cfg: Config, rng: &mut Rng) -> Model {
-        if cfg.n_kv_heads == 0 || cfg.n_kv_heads > cfg.n_heads {
-            cfg.n_kv_heads = cfg.n_heads;
-        }
+        cfg.n_kv_heads = cfg.actual_n_kv_heads();
         cfg.validate();
         // выходные проекции блоков пишут в общий residual-поток; уменьшаем их разброс,
         // чтобы сумма вкладов 2·N слоёв не разрасталась (как в GPT-2)

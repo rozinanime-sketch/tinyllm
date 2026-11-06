@@ -439,3 +439,27 @@ fn save_and_load_roundtrip_with_yarn_rope_scaling() {
     }
 }
 
+#[test]
+fn n_kv_heads_zero_and_exceeding_defaults_to_mha() {
+    for bad_kv in [0, 999] {
+        let mut cfg = tiny();
+        cfg.n_kv_heads = bad_kv;
+        assert_eq!(cfg.actual_n_kv_heads(), cfg.n_heads);
+        cfg.validate();
+
+        // Проверяем создание кэшей напрямую по cfg
+        let mut cache = tl_model::KvCache::new(&cfg);
+        let paged_cache = tl_model::paged::PagedKvCache::new(&cfg, 4);
+        assert_eq!(paged_cache.layers.len(), cfg.n_layers);
+
+        let model = Model::new(cfg, &mut Rng::new(99));
+        assert_eq!(model.cfg.n_kv_heads, model.cfg.n_heads);
+
+        let ids = [1, 2, 3];
+        let logits = model.forward(&ids, 1);
+        assert_eq!(logits.shape(), &[1, 3, model.cfg.vocab_size]);
+        let cached_logits = model.forward_cached(&ids, &mut cache);
+        assert_eq!(cached_logits.len(), model.cfg.vocab_size);
+    }
+}
+

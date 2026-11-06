@@ -135,9 +135,10 @@ pub struct QuantizedKvCache {
 
 impl QuantizedKvCache {
     pub fn new(cfg: &Config) -> Self {
+        let n_kv = cfg.actual_n_kv_heads();
         Self {
             layers: (0..cfg.n_layers)
-                .map(|_| QuantizedLayerCache::new(cfg.n_kv_heads, cfg.head_dim()))
+                .map(|_| QuantizedLayerCache::new(n_kv, cfg.head_dim()))
                 .collect(),
         }
     }

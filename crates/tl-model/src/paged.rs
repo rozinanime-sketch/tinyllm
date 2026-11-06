@@ -220,8 +220,9 @@ pub struct PagedKvCache {
 
 impl PagedKvCache {
     pub fn new(cfg: &Config, block_size: usize) -> Self {
+        let n_kv = cfg.actual_n_kv_heads();
         let layers = (0..cfg.n_layers)
-            .map(|_| PagedLayerCache::new(cfg.n_kv_heads, cfg.head_dim(), block_size))
+            .map(|_| PagedLayerCache::new(n_kv, cfg.head_dim(), block_size))
             .collect();
         PagedKvCache { layers }
     }

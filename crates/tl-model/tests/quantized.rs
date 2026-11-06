@@ -103,7 +103,7 @@ fn adaptive_bypass_tau_works() {
     let qmodel_standard = QuantizedModel::from_model(&model);
     let qmodel_bypass = QuantizedModel::from_model(&model).with_bypass_tau(0.5);
 
-    let prompt = vec![1, 2, 3];
+    let prompt = [1, 2, 3];
     let mut cache_std = KvCache::new(&cfg);
     let mut cache_byp = KvCache::new(&cfg);
     let mut logits_std = vec![0.0f32; cfg.vocab_size];
