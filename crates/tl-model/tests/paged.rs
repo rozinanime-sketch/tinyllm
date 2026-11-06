@@ -631,3 +631,77 @@ fn copy_head_streaming_eviction_sync_on_incomplete_blocks() {
         assert!(!l.is_nan() && !l.is_infinite());
     }
 }
+
+#[test]
+fn rope_scaling_linear_and_yarn_equivalence_between_standard_and_paged() {
+    let mut rng = Rng::new(123);
+    let mut cfg = Config {
+        vocab_size: 50,
+        d_model: 64,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        d_ff: 128,
+        max_seq_len: 64,
+        norm_eps: 1e-5,
+        rope_base: 10000.0,
+        attn_logit_soft_cap: Some(15.0),
+        final_logit_soft_cap: Some(15.0),
+        qkv_bias: false,
+        copy_head: false,
+        rope_scaling: Some(tl_model::RopeScaling::linear(2.0)),
+    };
+    let model = Model::new(cfg.clone(), &mut rng);
+
+    let tokens = [3, 7, 12, 18, 25];
+
+    // 1. Стандартный forward_cached
+    let mut std_cache = tl_model::KvCache::new(&cfg);
+    let mut std_logits = Vec::new();
+    for &tok in &tokens {
+        std_logits = model.forward_cached(&[tok], &mut std_cache);
+    }
+
+    // 2. Paged forward_paged_step (использует LUT для pos < 2048)
+    let mut pool = BlockPool::new(100, 4, cfg.actual_n_kv_heads(), cfg.head_dim());
+    let mut paged_cache = tl_model::PagedKvCache::new(&cfg, 4);
+    let mut paged_logits = Vec::new();
+    for &tok in &tokens {
+        paged_logits = model.forward_paged_step(tok, &mut paged_cache, &mut pool);
+    }
+
+    assert_eq!(std_logits.len(), paged_logits.len());
+    for (i, (&a, &b)) in std_logits.iter().zip(&paged_logits).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "Linear RoPE scaling mismatch at logit {i}: standard {a} vs paged {b}"
+        );
+    }
+
+    // 3. YaRN scaling через set_rope_scaling
+    cfg.rope_scaling = None;
+    let mut model_yarn = Model::new(cfg.clone(), &mut Rng::new(456));
+    model_yarn.set_rope_scaling(Some(tl_model::RopeScaling::yarn(4.0, 16)));
+    let yarn_cfg = model_yarn.cfg.clone();
+
+    let mut std_cache_y = tl_model::KvCache::new(&yarn_cfg);
+    let mut std_logits_y = Vec::new();
+    for &tok in &tokens {
+        std_logits_y = model_yarn.forward_cached(&[tok], &mut std_cache_y);
+    }
+
+    let mut pool_y = BlockPool::new(100, 4, yarn_cfg.actual_n_kv_heads(), yarn_cfg.head_dim());
+    let mut paged_cache_y = tl_model::PagedKvCache::new(&yarn_cfg, 4);
+    let mut paged_logits_y = Vec::new();
+    for &tok in &tokens {
+        paged_logits_y = model_yarn.forward_paged_step(tok, &mut paged_cache_y, &mut pool_y);
+    }
+
+    assert_eq!(std_logits_y.len(), paged_logits_y.len());
+    for (i, (&a, &b)) in std_logits_y.iter().zip(&paged_logits_y).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "YaRN RoPE scaling mismatch at logit {i}: standard {a} vs paged {b}"
+        );
+    }
+}

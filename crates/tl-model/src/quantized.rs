@@ -9,12 +9,13 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use tl_nn::Rope;
-use tl_tensor::{QuantizedMatrixQ3_K, QuantizedMatrixQ4, QuantizedMatrixQ4_K, QuantizedMatrixQ6_K};
+use tl_nn::{Linear, Rope};
+use tl_tensor::{QuantizedMatrixQ3_K, QuantizedMatrixQ4, QuantizedMatrixQ4_K, QuantizedMatrixQ6_K, Tensor};
 
 use crate::checkpoint::{
     read_header, read_string, read_u32, CheckpointError, VERSION_MIXED, VERSION_Q3, VERSION_Q4,
 };
+use crate::copy::CopyHead;
 use crate::{Config, KvCache, Model};
 
 /// Универсальная квантованная матрица любого формата (Q4_0, Q4_K, Q3_K, Q6_K).
@@ -207,6 +208,7 @@ pub struct QuantizedModel {
     pub norm: Vec<f32>,
     pub lm_head: AnyQuantizedMatrix,
     pub rope: Rope,
+    pub copy: Option<CopyHead>,
     /// Порог энергии/жизнеспособности слоя (tau). Если вклад внимания в остаточный поток
     /// меньше tau, тяжелый блок FFN пропускается транзитом: x = x (динамический байпас).
     pub bypass_tau: f32,
@@ -273,8 +275,8 @@ impl QuantizedModel {
             }
         }
         let lm_head = AnyQuantizedMatrix::Q4(QuantizedMatrixQ4::from_f32(d, cfg.vocab_size, &tok_emb_t));
-        let mut rope = Rope::new(dh, cfg.rope_base);
-        rope.scaling = cfg.rope_scaling;
+        let rope = Rope::with_optional_scaling(dh, cfg.rope_base, cfg.rope_scaling);
+        let copy = model.copy.clone();
 
         QuantizedModel {
             cfg,
@@ -283,6 +285,7 @@ impl QuantizedModel {
             norm,
             lm_head,
             rope,
+            copy,
             bypass_tau: 0.0,
         }
     }
@@ -474,8 +477,29 @@ impl QuantizedModel {
             AnyQuantizedMatrix::Q4(QuantizedMatrixQ4::from_f32(cfg.d_model, cfg.vocab_size, &tok_emb_t))
         };
 
-        let mut rope = Rope::new(cfg.head_dim(), cfg.rope_base);
-        rope.scaling = cfg.rope_scaling;
+        let copy = if cfg.copy_head {
+            let wq_data = tensors_f32.remove("copy.wq").map(|(_, d)| d);
+            let wk_data = tensors_f32.remove("copy.wk").map(|(_, d)| d);
+            let gate_w_data = tensors_f32.remove("copy.gate.weight").map(|(_, d)| d);
+            let gate_b_data = tensors_f32.remove("copy.gate.bias").map(|(_, d)| d);
+            if let (Some(wq), Some(wk), Some(gw)) = (wq_data, wk_data, gate_w_data) {
+                let d = cfg.d_model;
+                let dc = cfg.head_dim();
+                let gate_bias = gate_b_data.map(|b| Tensor::from_vec(b, &[1]));
+                Some(CopyHead {
+                    wq: Linear { weight: Tensor::from_vec(wq, &[d, dc]), bias: None },
+                    wk: Linear { weight: Tensor::from_vec(wk, &[d, dc]), bias: None },
+                    gate: Linear { weight: Tensor::from_vec(gw, &[d, 1]), bias: gate_bias },
+                    dim: dc,
+                })
+            } else {
+                return Err(CheckpointError::Format("missing copy head weights in checkpoint".into()));
+            }
+        } else {
+            None
+        };
+
+        let rope = Rope::with_optional_scaling(cfg.head_dim(), cfg.rope_base, cfg.rope_scaling);
 
         Ok(QuantizedModel {
             cfg,
@@ -484,6 +508,7 @@ impl QuantizedModel {
             norm,
             lm_head,
             rope,
+            copy,
             bypass_tau: 0.0,
         })
     }
@@ -642,6 +667,14 @@ impl QuantizedModel {
                     }
                 }
             }
+
+            if let Some(copy) = &self.copy {
+                let h = Tensor::from_vec(sc.norm_buf.clone(), &[1, 1, d]);
+                let h_last = Tensor::from_vec(sc.norm_buf.clone(), &[1, d]);
+                copy.append(&h, &[tok], &mut cache.copy);
+                let mixed = copy.last(&h_last, out_logits, &cache.copy);
+                out_logits.copy_from_slice(&mixed);
+            }
         });
     }
 
@@ -685,7 +718,8 @@ impl QuantizedModel {
     }
 
     pub fn set_rope_scaling(&mut self, scaling: Option<tl_nn::RopeScaling>) {
-        self.rope.scaling = scaling;
+        self.cfg.rope_scaling = scaling;
+        self.rope.set_scaling(scaling);
     }
 
     #[inline]
@@ -719,20 +753,39 @@ impl<'m> QuantizedSession<'m> {
     pub fn rollback(&mut self, new_len: usize) {
         if new_len < self.tokens.len() {
             self.tokens.truncate(new_len);
+            self.last_logits = None;
+        }
+        if new_len < self.cache.len() {
             self.cache.truncate(new_len, self.model.cfg.head_dim());
+            self.last_logits = None;
+        }
+    }
+
+    /// Применяет политику StreamingLLM (Attention Sinks) к KV-кэшу и истории сессии,
+    /// синхронно вытесняя токены для поддержания строго O(1) памяти.
+    pub fn evict_streaming(&mut self, sink_tokens: usize, window_tokens: usize) {
+        let before_len = self.cache.len();
+        self.cache.evict_streaming(sink_tokens, window_tokens);
+        let evicted = before_len.saturating_sub(self.cache.len());
+        if evicted > 0 && sink_tokens < self.tokens.len() {
+            let evict_end = (sink_tokens + evicted).min(self.tokens.len());
+            self.tokens.drain(sink_tokens..evict_end);
         }
     }
 
     pub fn feed(&mut self, new_tokens: &[usize]) -> Vec<f32> {
         let mut logits = vec![0.0f32; self.model.cfg.vocab_size];
         for &tok in new_tokens {
-            let pos = self.tokens.len();
+            let pos = self.cache.layers.first().map_or(self.tokens.len(), |l| l.absolute_position);
             self.tokens.push(tok);
             self.model.forward_step(tok, &mut self.cache, pos, &mut logits);
 
             // Защита от переполнения памяти: StreamingLLM Attention Sinks (O(1) RAM 24/7)
             if self.cache.len() >= self.model.cfg.max_seq_len {
-                self.cache.evict_streaming(4, self.model.cfg.max_seq_len.saturating_sub(64));
+                let max = self.model.cfg.max_seq_len;
+                let sink = 4.min(max / 4);
+                let window = max.saturating_sub(64).max(max.saturating_sub(sink + 1));
+                self.evict_streaming(sink, window);
             }
         }
         self.last_logits = Some(logits.clone());

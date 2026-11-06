@@ -133,13 +133,80 @@ fn quantized_session_attention_sinks_evicts_streaming() {
     assert_eq!(session.cache.len(), 30);
 
     // Применяем Attention Sinks (4 якоря + 10 токенов окно = 14)
-    session.cache.evict_streaming(4, 10);
+    session.evict_streaming(4, 10);
     assert_eq!(session.cache.len(), 14);
+    assert_eq!(session.tokens().len(), 14);
 
     // Модель продолжает работать корректно после вытеснения
     let logits = session.feed(&[42]);
+    assert_eq!(session.cache.len(), 15);
+    assert_eq!(session.tokens().len(), 15);
     assert_eq!(logits.len(), cfg.vocab_size);
     assert!(!logits.iter().any(|v| v.is_nan()));
+}
+
+#[test]
+fn quantized_session_bounds_tokens_and_clears_logits_on_rollback() {
+    let mut cfg = test_config();
+    cfg.max_seq_len = 16;
+    let model = Model::new(cfg.clone(), &mut Rng::new(42));
+    let qmodel = QuantizedModel::from_model(&model);
+    let mut session = tl_model::QuantizedSession::new(&qmodel);
+
+    // Скармливаем 40 токенов при max_seq_len = 16
+    for i in 0..40 {
+        session.feed(&[i % 50]);
+    }
+
+    // История сессии и KV-кэш должны оставаться строго ограниченными O(1) памяти
+    assert!(session.tokens().len() <= 16, "tokens len must be <= 16, got {}", session.tokens().len());
+    assert_eq!(session.tokens().len(), session.cache.len(), "tokens and cache must be synchronized");
+    assert!(session.last_logits.is_some(), "last_logits must be populated after feed");
+
+    // Откат должен сбросить last_logits и синхронно сократить токены и кэш
+    let target_len = session.tokens().len() - 3;
+    session.rollback(target_len);
+    assert_eq!(session.tokens().len(), target_len);
+    assert_eq!(session.cache.len(), target_len);
+    assert!(session.last_logits.is_none(), "rollback must clear last_logits to None");
+
+    // Последующий feed должен выполняться корректно
+    let logits = session.feed(&[17]);
+    assert_eq!(logits.len(), cfg.vocab_size);
+    assert!(!logits.iter().any(|v| v.is_nan()));
+}
+
+#[test]
+fn quantized_model_preserves_and_applies_copy_head() {
+    let mut cfg = test_config();
+    cfg.copy_head = true;
+    let model = Model::new(cfg.clone(), &mut Rng::new(123));
+    let qmodel = QuantizedModel::from_model(&model);
+
+    assert!(qmodel.cfg.copy_head);
+    assert!(qmodel.copy.is_some(), "QuantizedModel must retain CopyHead from Model");
+
+    // Инференс через QuantizedSession с CopyHead
+    let mut session = tl_model::QuantizedSession::new(&qmodel);
+    let prompt = vec![1, 2, 3, 4, 1, 2];
+    let logits = session.feed(&prompt);
+    assert_eq!(logits.len(), cfg.vocab_size);
+    assert!(!logits.iter().any(|v| v.is_nan()));
+    assert_eq!(session.cache.copy_cache().len(), prompt.len());
+
+    // Сохранение и загрузка через save_quantized / load_stream
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("quantized-copy.tlm");
+    model.save_quantized_q4(&path).unwrap();
+    let loaded_qmodel = QuantizedModel::load(&path).unwrap();
+    assert!(loaded_qmodel.cfg.copy_head);
+    assert!(loaded_qmodel.copy.is_some());
+
+    let mut loaded_session = tl_model::QuantizedSession::new(&loaded_qmodel);
+    let loaded_logits = loaded_session.feed(&prompt);
+    assert_eq!(loaded_logits.len(), cfg.vocab_size);
+    for (&a, &b) in logits.iter().zip(&loaded_logits) {
+        assert!((a - b).abs() < 1e-4, "CopyHead quantized save/load logits mismatch: {a} vs {b}");
+    }
 }
 
 #[test]

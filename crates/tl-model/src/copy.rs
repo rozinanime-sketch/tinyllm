@@ -30,11 +30,12 @@ const GATE_BIAS: f32 = 2.0;
 /// Защита от log(0).
 pub(crate) const EPS: f32 = 1e-9;
 
+#[derive(Clone, Debug)]
 pub struct CopyHead {
     pub wq: Linear,
     pub wk: Linear,
     pub gate: Linear,
-    dim: usize,
+    pub(crate) dim: usize,
 }
 
 impl CopyHead {

@@ -631,8 +631,7 @@ impl Model {
         let tok_emb = Embedding::new(cfg.vocab_size, cfg.d_model, rng);
         // голова создаётся последней: веса остальных частей при том же сиде не меняются
         let copy = cfg.copy_head.then(|| CopyHead::new(&cfg, rng));
-        let mut rope = Rope::new(cfg.head_dim(), cfg.rope_base);
-        rope.scaling = cfg.rope_scaling;
+        let rope = Rope::with_optional_scaling(cfg.head_dim(), cfg.rope_base, cfg.rope_scaling);
         Model {
             tok_emb,
             blocks,
@@ -646,7 +645,7 @@ impl Model {
     /// Устанавливает динамическое масштабирование контекста RoPE (Linear или YaRN).
     pub fn set_rope_scaling(&mut self, scaling: Option<RopeScaling>) {
         self.cfg.rope_scaling = scaling;
-        self.rope.scaling = scaling;
+        self.rope.set_scaling(scaling);
     }
 
     /// Переносит параметры на видеокарту: дальше прямой и обратный проходы и шаг
@@ -889,10 +888,13 @@ impl<'m> Session<'m> {
     }
 
     /// Откатывает сессию и KV-кэш до `new_len` токенов.
+    /// Корректно учитывает смещение кэша после переполнения контекста (rebuilding tail).
     pub fn rollback(&mut self, new_len: usize) {
         if new_len < self.tokens.len() {
+            let cache_start = self.tokens.len().saturating_sub(self.cache.len());
             self.tokens.truncate(new_len);
-            self.cache.truncate(new_len, self.model.cfg.head_dim());
+            let new_cache_len = new_len.saturating_sub(cache_start);
+            self.cache.truncate(new_cache_len, self.model.cfg.head_dim());
             self.last_logits = None;
         }
     }
@@ -901,7 +903,7 @@ impl<'m> Session<'m> {
     pub fn feed(&mut self, ids: &[usize]) -> Vec<f32> {
         self.tokens.extend_from_slice(ids);
         let max = self.model.cfg.max_seq_len;
-        let logits = if self.cache.len() + ids.len() <= max {
+        let logits = if !self.cache.is_empty() && self.cache.len() + ids.len() <= max {
             self.model.forward_cached(ids, &mut self.cache)
         } else {
             let keep = if ids.len() > max * 3 / 4 { max } else { max * 3 / 4 }.min(self.tokens.len());

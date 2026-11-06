@@ -75,7 +75,7 @@ impl RopeScaling {
 pub struct Rope {
     pub head_dim: usize,
     pub base: f32,
-    pub scaling: Option<RopeScaling>,
+    scaling: Option<RopeScaling>,
     /// Таблица предрассчитанных тригонометрических коэффициентов (LUT cos/sin).
     lut: Vec<(f32, f32)>,
     max_cached_pos: usize,
@@ -118,29 +118,28 @@ impl Rope {
     }
 
     pub fn new(head_dim: usize, base: f32) -> Rope {
+        Self::with_optional_scaling(head_dim, base, None)
+    }
+
+    pub fn with_scaling(head_dim: usize, base: f32, scaling: RopeScaling) -> Rope {
+        Self::with_optional_scaling(head_dim, base, Some(scaling))
+    }
+
+    pub fn with_optional_scaling(head_dim: usize, base: f32, scaling: Option<RopeScaling>) -> Rope {
         assert!(head_dim.is_multiple_of(2), "RoPE needs an even head dimension, got {head_dim}");
         let max_cached_pos = 2048;
-        let lut = Self::build_lut(head_dim, base, None, max_cached_pos);
+        let lut = Self::build_lut(head_dim, base, scaling, max_cached_pos);
         Rope {
             head_dim,
             base,
-            scaling: None,
+            scaling,
             lut,
             max_cached_pos,
         }
     }
 
-    pub fn with_scaling(head_dim: usize, base: f32, scaling: RopeScaling) -> Rope {
-        assert!(head_dim.is_multiple_of(2), "RoPE needs an even head dimension, got {head_dim}");
-        let max_cached_pos = 2048;
-        let lut = Self::build_lut(head_dim, base, Some(scaling), max_cached_pos);
-        Rope {
-            head_dim,
-            base,
-            scaling: Some(scaling),
-            lut,
-            max_cached_pos,
-        }
+    pub fn scaling(&self) -> Option<RopeScaling> {
+        self.scaling
     }
 
     pub fn set_scaling(&mut self, scaling: Option<RopeScaling>) {

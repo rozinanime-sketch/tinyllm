@@ -338,6 +338,41 @@ fn session_survives_context_overflow() {
 }
 
 #[test]
+fn session_rollback_after_context_overflow_correctly_truncates_cache_and_clears_logits() {
+    let model = Model::new(tiny(), &mut Rng::new(10)); // max_seq_len = 6
+    let mut s = tl_model::Session::new(&model);
+
+    // 1. Заполняем историю так, чтобы произошел overflow:
+    for t in 0..10 {
+        s.feed(&[t]);
+    }
+    assert_eq!(s.tokens().len(), 10);
+
+    // 2. Симулируем спекулятивное декодирование: добавляем 2 драфт-токена
+    s.feed(&[7, 8]);
+    assert_eq!(s.tokens().len(), 12);
+
+    // 3. Откат 2 отклонённых драфт-токенов:
+    // rollback(10) должен откатить tokens до 10 и кэш до 4 (а не игнорировать из-за 10 > 6!)
+    s.rollback(10);
+    assert_eq!(s.tokens().len(), 10);
+    assert_eq!(s.tokens(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    // 4. Проверяем, что следующий feed дает ровно тот же результат, что чистый проход без драфт-токенов
+    let mut clean_session = tl_model::Session::new(&model);
+    for t in 0..10 {
+        clean_session.feed(&[t]);
+    }
+    let clean_logits = clean_session.feed(&[5]);
+    let rolled_back_logits = s.feed(&[5]);
+
+    assert_eq!(
+        clean_logits, rolled_back_logits,
+        "Rollback after context overflow must produce identical logits without draft residue!"
+    );
+}
+
+#[test]
 fn copy_head_is_added_to_a_trained_model() {
     let model = Model::new(tiny(), &mut Rng::new(11));
     let before = model.forward(&[1, 2, 3], 1).softmax().to_vec();

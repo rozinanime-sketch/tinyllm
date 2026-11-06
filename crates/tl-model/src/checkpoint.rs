@@ -229,8 +229,8 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            // Квантуются 2D+ матрицы весов; 1D векторы (нормы, смещения) остаются в точном FP32
-            if t.ndim() > 1 && data.len() >= tl_tensor::Q8_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q8_BLOCK_SIZE) {
+            // Квантуются 2D+ матрицы весов; 1D векторы (нормы, смещения) и CopyHead остаются в точном FP32
+            if t.ndim() > 1 && !name.starts_with("copy.") && data.len() >= tl_tensor::Q8_BLOCK_SIZE && data.len().is_multiple_of(tl_tensor::Q8_BLOCK_SIZE) {
                 // тип 1: Q8_0
                 write_u32(&mut w, 1)?;
                 let num_blocks = data.len() / tl_tensor::Q8_BLOCK_SIZE;
@@ -276,7 +276,7 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            let is_matrix = t.ndim() > 1 && name != "tok_emb";
+            let is_matrix = t.ndim() > 1 && name != "tok_emb" && !name.starts_with("copy.");
             if is_matrix && data.len() >= tl_tensor::Q4_BLOCK_SIZE && t.shape()[0].is_multiple_of(tl_tensor::Q4_BLOCK_SIZE) {
                 // тип 2: Q4_0
                 write_u32(&mut w, 2)?;
@@ -318,7 +318,7 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            let is_matrix = t.ndim() > 1 && name != "tok_emb";
+            let is_matrix = t.ndim() > 1 && name != "tok_emb" && !name.starts_with("copy.");
             if is_matrix && data.len() >= tl_tensor::QK_K && t.shape()[0].is_multiple_of(tl_tensor::QK_K) {
                 write_u32(&mut w, 4)?;
                 let qmat = tl_tensor::QuantizedMatrixQ3_K::from_f32(t.shape()[0], t.shape()[1], &data);
@@ -361,7 +361,7 @@ impl Model {
                 write_u32(&mut w, d as u32)?;
             }
             let data = t.data();
-            let is_matrix = t.ndim() > 1 && name != "tok_emb";
+            let is_matrix = t.ndim() > 1 && name != "tok_emb" && !name.starts_with("copy.");
             let is_ffn = name.contains(".ffn.") || name.contains(".w1.") || name.contains(".w2.") || name.contains(".w3.");
 
             if is_matrix && is_ffn && t.shape()[0].is_multiple_of(tl_tensor::QK_K) {

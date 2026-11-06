@@ -23,6 +23,7 @@ pub trait Module {
 // ---------------------------------------------------------------------------
 
 /// Полносвязный слой: y = x · W + b. Веса хранятся как [in, out].
+#[derive(Clone, Debug)]
 pub struct Linear {
     pub weight: Tensor,
     pub bias: Option<Tensor>,
