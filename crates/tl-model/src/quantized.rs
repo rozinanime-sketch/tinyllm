@@ -16,7 +16,7 @@ use crate::checkpoint::{
     read_header, read_string, read_u32, CheckpointError, VERSION_MIXED, VERSION_Q3, VERSION_Q4,
 };
 use crate::copy::CopyHead;
-use crate::{Config, KvCache, Model};
+use crate::{CachedModelId, Config, KvCache, Model};
 
 /// Универсальная квантованная матрица любого формата (Q4_0, Q4_K, Q3_K, Q6_K).
 #[allow(non_camel_case_types)]
@@ -216,6 +216,7 @@ pub struct QuantizedModel {
     pub bypass_tau: f32,
     /// Предварительно вычисленный или зафиксированный идентификатор модели для префиксного кэша.
     pub precomputed_model_id: Option<u64>,
+    cached_model_id: CachedModelId,
 }
 
 impl QuantizedModel {
@@ -226,14 +227,33 @@ impl QuantizedModel {
 
     /// Предварительно вычисляет и кэширует идентификатор модели, исключая повторный обход весов при инференсе.
     pub fn with_precomputed_model_id(mut self) -> Self {
-        self.precomputed_model_id = Some(self.model_id());
+        let id = self.model_id();
+        self.precomputed_model_id = Some(id);
+        self.cached_model_id.set(id);
         self
+    }
+
+    /// Подготавливает квантованную модель для высокопроизводительного инференса (кэширует идентификатор модели).
+    pub fn prepare_for_inference(self) -> Self {
+        self.with_precomputed_model_id()
     }
 
     /// Явно задаёт идентификатор модели для префиксного кэша.
     pub fn with_model_id(mut self, model_id: u64) -> Self {
         self.precomputed_model_id = Some(model_id);
+        self.cached_model_id.set(model_id);
         self
+    }
+
+    /// Сбрасывает закэшированный идентификатор модели при изменении весов или конфигурации.
+    pub fn invalidate_model_id(&mut self) {
+        self.precomputed_model_id = None;
+        self.cached_model_id.clear();
+    }
+
+    /// Сбрасывает динамический кэш отпечатка (доступно по &self).
+    pub fn reset_cached_model_id(&self) {
+        self.cached_model_id.clear();
     }
     /// Создает квантованную модель из существующей модели `Model`.
     pub fn from_model(model: &Model) -> Self {
@@ -306,7 +326,7 @@ impl QuantizedModel {
             }
         });
 
-        QuantizedModel {
+        let mut qm = QuantizedModel {
             cfg,
             tok_emb,
             blocks,
@@ -316,7 +336,10 @@ impl QuantizedModel {
             copy,
             bypass_tau: 0.0,
             precomputed_model_id: None,
-        }
+            cached_model_id: CachedModelId::new(),
+        };
+        qm = qm.with_precomputed_model_id();
+        qm
     }
 
     /// Загружает квантованную модель из файла `.tlm`.
@@ -325,12 +348,14 @@ impl QuantizedModel {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CheckpointError> {
         let mut r = BufReader::new(File::open(&path)?);
         let (cfg, version) = read_header(&mut r)?;
-        if version == VERSION_Q4 || version == VERSION_Q3 || version == VERSION_MIXED {
-            Self::load_stream(&mut r, cfg)
+        let mut qm = if version == VERSION_Q4 || version == VERSION_Q3 || version == VERSION_MIXED {
+            Self::load_stream(&mut r, cfg)?
         } else {
             let model = Model::load(&path)?;
-            Ok(Self::from_model(&model))
-        }
+            Self::from_model(&model)
+        };
+        qm = qm.with_precomputed_model_id();
+        Ok(qm)
     }
 
     fn load_stream(r: &mut impl Read, cfg: Config) -> Result<Self, CheckpointError> {
@@ -530,7 +555,7 @@ impl QuantizedModel {
 
         let rope = Rope::with_optional_scaling(cfg.head_dim(), cfg.rope_base, cfg.rope_scaling);
 
-        Ok(QuantizedModel {
+        let mut qm = QuantizedModel {
             cfg,
             tok_emb,
             blocks,
@@ -540,7 +565,10 @@ impl QuantizedModel {
             copy,
             bypass_tau: 0.0,
             precomputed_model_id: None,
-        })
+            cached_model_id: CachedModelId::new(),
+        };
+        qm = qm.with_precomputed_model_id();
+        Ok(qm)
     }
 
     /// Один шаг инференса для одного токена: вычисляет логиты следующего токена напрямую из 4/3 бит без аллокаций в куче.
@@ -841,15 +869,21 @@ impl QuantizedModel {
     }
 
     /// Уникальный 64-битный идентификатор квантованной модели (архитектура + веса).
+    /// Результат автоматически кэшируется в атомарном поле при первом вызове.
     pub fn model_id(&self) -> u64 {
         if let Some(id) = self.precomputed_model_id {
+            return id;
+        }
+        if let Some(id) = self.cached_model_id.get() {
             return id;
         }
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.cfg.model_id().hash(&mut hasher);
         self.weights_fingerprint().hash(&mut hasher);
-        hasher.finish()
+        let id = hasher.finish();
+        self.cached_model_id.set(id);
+        id
     }
 
     #[inline]

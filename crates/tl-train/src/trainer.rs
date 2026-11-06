@@ -248,6 +248,7 @@ pub fn train(
         }
     }
     println!("done in {}, best val loss {best_val:.4}", fmt_duration(started.elapsed().as_secs_f32()));
+    model.reset_cached_model_id();
     Ok(best_val)
 }
 
@@ -412,5 +413,6 @@ pub fn train_grpo(
     }
 
     println!("GRPO training finished in {}", fmt_duration(started.elapsed().as_secs_f32()));
+    model.reset_cached_model_id();
     Ok(last_loss)
 }

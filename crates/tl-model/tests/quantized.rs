@@ -411,6 +411,7 @@ fn prefix_cache_isolates_models_differing_only_in_deep_layers() {
     } else {
         panic!("expected Q4 matrix in quantized block");
     }
+    qmodel_b.invalidate_model_id();
 
     // Отпечатки весов и model_id обязаны измениться!
     assert_ne!(
@@ -681,4 +682,48 @@ fn test_model_id_caching_and_session_performance() {
     let l1 = fp32_session.feed_with_prefix_cache(&mut cache, &prompt);
     assert_eq!(l1.len(), cfg.vocab_size);
     assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn test_model_id_auto_memoization_and_invalidation() {
+    let cfg = test_config();
+    let mut model = Model::new(cfg.clone(), &mut Rng::new(123));
+
+    // 1. При создании модели через Model::new precomputed_model_id отсутствует
+    assert_eq!(model.precomputed_model_id, None);
+
+    // 2. Первый вызов model_id() вычисляет и атомарно кэширует значение
+    let id1 = model.model_id();
+    assert_ne!(id1, 0);
+
+    // Повторные вызовы возвращают кэшированный id мгновенно
+    let id2 = model.model_id();
+    assert_eq!(id1, id2);
+
+    // 3. Сессия Session::new() переиспользует закэшированный id
+    let session = tl_model::Session::new(&model);
+    assert_eq!(session.model_id(), id1);
+
+    // 4. QuantizedModel::from_model сразу подготавливает precomputed_model_id
+    let mut qmodel = QuantizedModel::from_model(&model);
+    assert!(qmodel.precomputed_model_id.is_some());
+    let q_id = qmodel.model_id();
+    assert_eq!(qmodel.precomputed_model_id, Some(q_id));
+
+    // 5. Изменение RoPE scaling инвалидирует model_id
+    let old_id = model.model_id();
+    model.set_rope_scaling(Some(tl_model::RopeScaling::linear(2.0)));
+    let new_id = model.model_id();
+    assert_ne!(old_id, new_id, "Изменение RoPE scaling должно менять model_id");
+
+    // 6. Добавление copy head инвалидирует model_id
+    let mut rng = Rng::new(999);
+    let model_with_copy = model.clone().with_copy_head(&mut rng);
+    assert_ne!(model.model_id(), model_with_copy.model_id(), "Добавление CopyHead должно менять model_id");
+
+    // 7. Ручная инвалидация сбрасывает кэш
+    qmodel.invalidate_model_id();
+    assert_eq!(qmodel.precomputed_model_id, None);
+    let recomputed_q_id = qmodel.model_id();
+    assert_eq!(recomputed_q_id, q_id);
 }

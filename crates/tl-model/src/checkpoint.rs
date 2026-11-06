@@ -487,6 +487,7 @@ impl Model {
                 t.set_data(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect());
             }
         }
+        let model = model.with_precomputed_model_id();
         Ok(model)
     }
 }

@@ -611,6 +611,48 @@ impl Block {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CachedModelId(std::sync::atomic::AtomicU64);
+
+impl CachedModelId {
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<u64> {
+        let v = self.0.load(std::sync::atomic::Ordering::Acquire);
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    #[inline]
+    pub fn set(&self, val: u64) {
+        let v = if val == 0 { 1 } else { val };
+        self.0.store(v, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Clone for CachedModelId {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(self.0.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
+impl Default for CachedModelId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Model {
     pub cfg: Config,
@@ -619,6 +661,7 @@ pub struct Model {
     pub norm: RMSNorm,
     pub copy: Option<CopyHead>,
     pub precomputed_model_id: Option<u64>,
+    cached_model_id: CachedModelId,
     rope: Rope,
 }
 
@@ -647,6 +690,7 @@ impl Model {
             norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
             copy,
             precomputed_model_id: None,
+            cached_model_id: CachedModelId::new(),
             rope,
             cfg,
         }
@@ -656,6 +700,7 @@ impl Model {
     pub fn set_rope_scaling(&mut self, scaling: Option<RopeScaling>) {
         self.cfg.rope_scaling = scaling;
         self.rope.set_scaling(scaling);
+        self.invalidate_model_id();
     }
 
     /// 64-битный отпечаток (fingerprint) весов модели.
@@ -722,26 +767,52 @@ impl Model {
     }
 
     /// Уникальный 64-битный идентификатор модели, объединяющий архитектуру и фактические веса.
+    /// Результат автоматически мемоизируется в атомарном кэше при первом обращении,
+    /// исключая повторный дорогостоящий обход весов при создании сессий.
     pub fn model_id(&self) -> u64 {
         if let Some(id) = self.precomputed_model_id {
+            return id;
+        }
+        if let Some(id) = self.cached_model_id.get() {
             return id;
         }
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.cfg.model_id().hash(&mut hasher);
         self.weights_fingerprint().hash(&mut hasher);
-        hasher.finish()
+        let id = hasher.finish();
+        self.cached_model_id.set(id);
+        id
+    }
+
+    /// Сбрасывает закэшированный идентификатор модели при изменении весов или конфигурации.
+    pub fn invalidate_model_id(&mut self) {
+        self.precomputed_model_id = None;
+        self.cached_model_id.clear();
+    }
+
+    /// Сбрасывает динамический кэш отпечатка (доступно по неизменяемой ссылке &self).
+    pub fn reset_cached_model_id(&self) {
+        self.cached_model_id.clear();
     }
 
     /// Предварительно вычисляет и кэширует идентификатор модели, исключая повторный обход весов.
     pub fn with_precomputed_model_id(mut self) -> Self {
-        self.precomputed_model_id = Some(self.model_id());
+        let id = self.model_id();
+        self.precomputed_model_id = Some(id);
+        self.cached_model_id.set(id);
         self
+    }
+
+    /// Подготавливает модель для высокопроизводительного инференса (кэширует идентификатор модели).
+    pub fn prepare_for_inference(self) -> Self {
+        self.with_precomputed_model_id()
     }
 
     /// Явно задаёт фиксированный идентификатор модели для префиксного кэша.
     pub fn with_model_id(mut self, model_id: u64) -> Self {
         self.precomputed_model_id = Some(model_id);
+        self.cached_model_id.set(model_id);
         self
     }
 
@@ -761,6 +832,7 @@ impl Model {
         if self.copy.is_none() {
             self.cfg.copy_head = true;
             self.copy = Some(CopyHead::new(&self.cfg, rng));
+            self.invalidate_model_id();
         }
         self
     }

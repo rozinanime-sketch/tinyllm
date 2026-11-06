@@ -7,6 +7,7 @@ pub struct ThreadPool {
     num_workers: usize,
     caller_lock: Mutex<()>,
     state: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 struct PoolState {
@@ -46,9 +47,10 @@ impl ThreadPool {
             Condvar::new(), // all done
         ));
 
+        let mut workers = Vec::with_capacity(num_workers);
         for worker_id in 0..num_workers {
             let state_clone = Arc::clone(&state);
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name(format!("tl-worker-{worker_id}"))
                 .spawn(move || {
                     // Привязка потока к физическому ядру CPU (Core Affinity) для предотвращения инвалидации L1/L2 кэша
@@ -100,12 +102,27 @@ impl ThreadPool {
                     }
                 })
                 .expect("failed to spawn worker thread");
+            workers.push(handle);
         }
 
         ThreadPool {
             num_workers,
             caller_lock: Mutex::new(()),
             state,
+            workers,
+        }
+    }
+
+    /// Останавливает рабочие потоки пула и ожидает их завершения.
+    pub fn shutdown(&mut self) {
+        {
+            let (lock, cvar_work, _) = &*self.state;
+            let mut s = lock.lock().unwrap();
+            s.shutdown = true;
+            cvar_work.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
         }
     }
 
@@ -171,6 +188,12 @@ impl ThreadPool {
         if let Some(payload) = worker_panic {
             std::panic::resume_unwind(payload);
         }
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -274,6 +297,17 @@ mod tests {
             *g += 1;
         });
         assert!(*sum.lock().unwrap() > 0);
+    }
+
+    #[test]
+    fn thread_pool_drops_and_joins_workers_cleanly() {
+        let mut pool = ThreadPool::new(3);
+        assert_eq!(pool.workers.len(), 3);
+        pool.par_for(30, |_, _| {});
+        // Ручной или автоматический shutdown очищает список воркеров и останавливает потоки
+        pool.shutdown();
+        assert!(pool.workers.is_empty());
+        drop(pool);
     }
 }
 
