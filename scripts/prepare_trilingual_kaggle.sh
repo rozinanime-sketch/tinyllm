@@ -19,8 +19,15 @@ cp -v "data/tokens-trilingual/val.bin" "$OUT_DIR/"
 # 3. Книга 《大地巡旅》 (Terra: A Journey)
 cp -v "data/raw/terra_a_journey_cn.jsonl" "$OUT_DIR/"
 
-# 4. SFT датасет пар
-if [ -d "data/sft-v13" ]; then
+# 4. SFT датасет пар (приоритет sft-v14-ru на русском языке)
+if [ -d "data/sft-v14-ru" ]; then
+    echo "Копирование русского SFT датасета sft-v14-ru..."
+    cp -v "data/sft-v14-ru/train.jsonl" "$OUT_DIR/sft-train.jsonl"
+    cp -v "data/sft-v14-ru/eval.jsonl" "$OUT_DIR/sft-eval.jsonl"
+    mkdir -p "$OUT_DIR/sft-v14-ru"
+    cp -v "data/sft-v14-ru/train.jsonl" "$OUT_DIR/sft-v14-ru/train.jsonl"
+    cp -v "data/sft-v14-ru/eval.jsonl" "$OUT_DIR/sft-v14-ru/eval.jsonl"
+elif [ -d "data/sft-v13" ]; then
     cp -v "data/sft-v13/train.jsonl" "$OUT_DIR/sft-train.jsonl"
     cp -v "data/sft-v13/eval.jsonl" "$OUT_DIR/sft-eval.jsonl"
 fi
