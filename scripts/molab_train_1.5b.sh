@@ -148,11 +148,11 @@ if [[ " $STAGES " =~ " pretrain " ]] && [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm"
         --ctx "$CTX" \
         --batch "$BATCH" \
         --accum "$ACCUM" \
-        --steps 3000 \
-        --lr 3e-4 \
-        --warmup 200 \
+        --steps 1500 \
+        --lr 1.8e-4 \
+        --warmup 250 \
         --eval-every 250 \
-        --fp16 true \
+        --fp16 false \
         --out "$OUT_ROOT/pretrain-xxl"
 fi
 
@@ -183,12 +183,12 @@ if [[ " $STAGES " =~ " sft " ]]; then
         --ctx "$CTX" \
         --batch "$BATCH" \
         --accum "$ACCUM" \
-        --steps 4000 \
-        --lr 1.2e-4 \
+        --steps 2000 \
+        --lr 1.0e-4 \
         --warmup 100 \
         --eval-every 250 \
         --eval-qa 50 \
-        --fp16 true \
+        --fp16 false \
         --out "$OUT_ROOT/sft-xxl"
 fi
 
