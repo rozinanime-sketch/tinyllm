@@ -32,6 +32,7 @@ env["KAGGLE_USERNAME"] = kaggle_user
 env["KAGGLE_KEY"] = kaggle_token
 env["KAGGLE_API_TOKEN"] = kaggle_token
 env["STAGES"] = os.environ.get("STAGES", "pretrain sft quantize upload")
+env["FROM_SCRATCH"] = os.environ.get("FROM_SCRATCH", "1")
 env["BATCH"] = os.environ.get("BATCH", "1")
 env["ACCUM"] = os.environ.get("ACCUM", "32")
 env["CTX"] = os.environ.get("CTX", "1024")

@@ -137,23 +137,27 @@ elif [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm" ] && [ ! -f "$OUT_ROOT/pretrain-xx
     fi
 fi
 
-# --- ЭТАП 1: PRETRAINING 1.53B (если весов все еще нет или этап задан явно) ---
-if [[ " $STAGES " =~ " pretrain " ]] && [ ! -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
-    log "== [ЭТАП 1] Запуск полного претрейнинга 1.53B модели (Config::xxl) на GPU..."
-    ./target/release/tl-train train \
-        --config xxl \
-        --tokenizer "$TOKENIZER" \
-        --data "$TOKENS_DIR" \
-        --gpu true \
-        --ctx "$CTX" \
-        --batch "$BATCH" \
-        --accum "$ACCUM" \
-        --steps 1500 \
-        --lr 1.8e-4 \
-        --warmup 250 \
-        --eval-every 250 \
-        --fp16 false \
-        --out "$OUT_ROOT/pretrain-xxl"
+# --- ЭТАП 1: PRETRAINING 1.53B ---
+if [[ " $STAGES " =~ " pretrain " ]]; then
+    if [ -f "$OUT_ROOT/pretrain-xxl/best.tlm" ]; then
+        log "Найден существующий $OUT_ROOT/pretrain-xxl/best.tlm. Пропуск этапа pretrain (для обучения с нуля задайте FROM_SCRATCH=1)."
+    else
+        log "== [ЭТАП 1] Запуск полного претрейнинга 1.53B модели (Config::xxl) на GPU..."
+        ./target/release/tl-train train \
+            --config xxl \
+            --tokenizer "$TOKENIZER" \
+            --data "$TOKENS_DIR" \
+            --gpu true \
+            --ctx "$CTX" \
+            --batch "$BATCH" \
+            --accum "$ACCUM" \
+            --steps 1500 \
+            --lr 1.8e-4 \
+            --warmup 250 \
+            --eval-every 250 \
+            --fp16 false \
+            --out "$OUT_ROOT/pretrain-xxl"
+    fi
 fi
 
 # Определение весов pretrain для SFT
