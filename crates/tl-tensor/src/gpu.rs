@@ -820,13 +820,8 @@ pub(crate) fn backward_step(t: &Tensor) {
                 let e = (*start + *len) * row_size;
                 let mut full_g = vec![0.0f32; a.numel()];
                 full_g[s..e].copy_from_slice(&g_vec);
-                if let Some(s_slot) = slot(a) {
-                    let buf_up = upload(&full_g);
-                    record(|r| r.add(&s_slot.buf, &buf_up, &s_slot.buf));
-                    s_slot.done();
-                } else {
-                    a.accum_grad(&full_g);
-                }
+                let buf_up = upload(&full_g);
+                accum_grad(a, &buf_up);
             }
         }
         Op::Leaf => {}

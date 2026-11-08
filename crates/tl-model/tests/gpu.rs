@@ -190,3 +190,43 @@ fn hybrid_layer_split_zero_layers_runs_on_cpu() {
     let logits = model.forward(&[1, 2, 3], 1);
     assert_eq!(logits.shape(), &[1, 3, 20]);
 }
+
+#[test]
+fn gpu_chunked_loss_matches_full_loss_and_cpu() {
+    if let Err(e) = tl_tensor::gpu::available() {
+        assert!(std::env::var("TL_GPU_REQUIRE").is_err(), "no GPU: {e}");
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let c = cfg(false);
+    let cpu = Model::new(c.clone(), &mut Rng::new(5));
+    let gpu = Model::new(c, &mut Rng::new(5));
+    gpu.to_gpu().unwrap();
+
+    let mut rng = Rng::new(6);
+    let (batch, t) = (2, 16);
+    let ids: Vec<usize> = (0..batch * t).map(|_| rng.gen_range(50)).collect();
+    let targets: Vec<usize> = (0..batch * t).map(|_| rng.gen_range(50)).collect();
+
+    let opt_cfg = AdamWConfig { lr: 1e-2, ..AdamWConfig::default() };
+    let (mut opt_c, mut opt_g) = (AdamW::new(cpu.parameters(), opt_cfg.clone()), AdamW::new(gpu.parameters(), opt_cfg));
+
+    for step in 0..5 {
+        opt_c.zero_grad();
+        opt_g.zero_grad();
+        let lc = cpu.loss(&ids, &targets, batch);
+        let lg = gpu.chunked_loss(&ids, &targets, batch, 8);
+
+        close(&[lg.item()], &[lc.item()], &format!("chunked loss item step {step}"));
+
+        lc.backward();
+        lg.backward();
+
+        for ((name, pc), (_, pg)) in cpu.named_parameters().iter().zip(gpu.named_parameters()) {
+            close(&pg.grad().unwrap(), &pc.grad().unwrap(), &format!("chunked grad {name} step {step}"));
+        }
+        opt_c.step();
+        opt_g.step();
+    }
+}
+

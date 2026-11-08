@@ -124,8 +124,8 @@ fn test_gqa_conversion_and_preset_inference() {
     assert_eq!(xxl_cfg.n_heads, 16);
     assert_eq!(xxl_cfg.n_kv_heads, 2);
     assert_eq!(xxl_cfg.vocab_size, 128);
-    assert_eq!(xxl_cfg.attn_logit_soft_cap, Some(15.0));
-    assert_eq!(xxl_cfg.final_logit_soft_cap, Some(30.0));
+    assert_eq!(xxl_cfg.attn_logit_soft_cap, None);
+    assert_eq!(xxl_cfg.final_logit_soft_cap, None);
 
     // Очистка
     let _ = fs::remove_file(tlm_path1);

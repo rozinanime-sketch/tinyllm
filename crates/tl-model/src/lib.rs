@@ -198,7 +198,7 @@ impl Config {
     }
 
     /// ~1.53B параметров при словаре 8192: флагманский собеседник (уровень Qwen 2.5 1.5B).
-    /// Контекст 2048 токенов, GQA 8:1 (16:2) и Gemma 2 Soft-Capping. Идеально для RTX 5090 (32GB) в Molab.
+    /// Контекст 2048 токенов, GQA 8:1 (16:2) и нативный FlashAttention causal. Идеально для RTX 5090 (32GB) и RTX PRO 6000 (96GB) в Molab.
     pub fn xxl(vocab_size: usize) -> Config {
         Config {
             vocab_size,
@@ -212,8 +212,8 @@ impl Config {
             norm_eps: 1e-5,
             copy_head: false,
             qkv_bias: false,
-            attn_logit_soft_cap: Some(15.0),
-            final_logit_soft_cap: Some(30.0),
+            attn_logit_soft_cap: None,
+            final_logit_soft_cap: None,
             rope_scaling: None,
         }
     }
@@ -973,8 +973,8 @@ impl Model {
     /// Chunked Cross-Entropy, предотвращая материализацию гигантского тензора логитов.
     pub fn loss(&self, ids: &[usize], targets: &[usize], batch: usize) -> Tensor {
         assert_eq!(ids.len(), targets.len(), "ids and targets must have the same length");
-        if ids.len() > 512 && self.copy.is_none() {
-            return self.chunked_loss(ids, targets, batch, 256);
+        if ids.len() > 4096 && self.copy.is_none() {
+            return self.chunked_loss(ids, targets, batch, 1024);
         }
         let logits = self.forward(ids, batch);
         logits.reshape(&[ids.len(), self.cfg.vocab_size]).cross_entropy(targets)
