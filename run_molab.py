@@ -9,22 +9,29 @@ import subprocess
 import shutil
 
 # 1. Авторизация Kaggle
-os.makedirs(os.path.expanduser("~/.kaggle"), exist_ok=True)
-token_path = os.path.expanduser("~/.kaggle/access_token")
-with open(token_path, "w") as f:
-    f.write("KGAT_e085ef9f0ae6d6e0c4a2191597e5e87a")
-os.chmod(token_path, 0o600)
+kaggle_user = os.environ.get("KAGGLE_USERNAME", "arksok")
+kaggle_token = os.environ.get("KAGGLE_KEY", os.environ.get("KAGGLE_API_TOKEN", ""))
+if not kaggle_token and os.path.exists(os.path.expanduser("~/.kaggle/access_token")):
+    with open(os.path.expanduser("~/.kaggle/access_token")) as f:
+        kaggle_token = f.read().strip()
 
-with open(os.path.expanduser("~/.kaggle/kaggle.json"), "w") as f:
-    f.write('{"username": "arksok", "key": "KGAT_e085ef9f0ae6d6e0c4a2191597e5e87a"}')
-os.chmod(os.path.expanduser("~/.kaggle/kaggle.json"), 0o600)
+if kaggle_token:
+    os.makedirs(os.path.expanduser("~/.kaggle"), exist_ok=True)
+    token_path = os.path.expanduser("~/.kaggle/access_token")
+    with open(token_path, "w") as f:
+        f.write(kaggle_token)
+    os.chmod(token_path, 0o600)
+
+    with open(os.path.expanduser("~/.kaggle/kaggle.json"), "w") as f:
+        f.write(f'{{"username": "{kaggle_user}", "key": "{kaggle_token}"}}')
+    os.chmod(os.path.expanduser("~/.kaggle/kaggle.json"), 0o600)
 
 # 2. Настройка PATH и системного окружения
 env = os.environ.copy()
-env["KAGGLE_USERNAME"] = "arksok"
-env["KAGGLE_KEY"] = "KGAT_e085ef9f0ae6d6e0c4a2191597e5e87a"
-env["KAGGLE_API_TOKEN"] = "KGAT_e085ef9f0ae6d6e0c4a2191597e5e87a"
-env["STAGES"] = os.environ.get("STAGES", "sft quantize upload")
+env["KAGGLE_USERNAME"] = kaggle_user
+env["KAGGLE_KEY"] = kaggle_token
+env["KAGGLE_API_TOKEN"] = kaggle_token
+env["STAGES"] = os.environ.get("STAGES", "pretrain sft quantize upload")
 env["BATCH"] = os.environ.get("BATCH", "1")
 env["ACCUM"] = os.environ.get("ACCUM", "32")
 env["CTX"] = os.environ.get("CTX", "1024")
@@ -81,7 +88,7 @@ else:
 run_cmd(f"git clone {clone_url} {repo_dir}")
 
 # 5. Запуск обучения
-script = os.environ.get("SCRIPT", "scripts/molab_train.sh")
+script = os.environ.get("SCRIPT", "scripts/molab_train_1.5b.sh")
 print("\n" + "=" * 65)
 print(f"Запуск в Molab: {script} (stages: {env.get('STAGES', 'all')})")
 print("=" * 65 + "\n", flush=True)

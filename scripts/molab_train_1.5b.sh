@@ -20,10 +20,16 @@ log "================================================================="
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/cuda/bin:$PATH"
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
-: "${KAGGLE_USERNAME:?нужен KAGGLE_USERNAME}"
-: "${KAGGLE_KEY:?нужен KAGGLE_KEY (или токен KGAT_…)}"
+KAGGLE_USERNAME=${KAGGLE_USERNAME:-arksok}
+KAGGLE_KEY=${KAGGLE_KEY:-${KAGGLE_API_TOKEN:-}}
+if [ -z "$KAGGLE_KEY" ] && [ -f "$HOME/.kaggle/access_token" ]; then
+    KAGGLE_KEY=$(cat "$HOME/.kaggle/access_token")
+fi
+[ -n "$KAGGLE_KEY" ] || { echo "ошибка: нужен KAGGLE_KEY, KAGGLE_API_TOKEN или файл ~/.kaggle/access_token"; exit 1; }
 
 case "$KAGGLE_KEY" in KGAT_*) export KAGGLE_API_TOKEN="$KAGGLE_KEY" ;; esac
+export KAGGLE_USERNAME
+export KAGGLE_KEY
 export DATA=${DATA:-/root/data}
 OUT_ROOT=${OUT_ROOT:-/root/out}
 STAGES=${STAGES:-"pretrain sft quantize upload"}
