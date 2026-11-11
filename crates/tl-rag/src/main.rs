@@ -26,6 +26,7 @@ use tl_rag::{
 
 const DEFAULT_STORE: &str = "data/store";
 const USAGE: &str = "usage:
+  tl-rag mcp [--collection C]           runs MCP (Model Context Protocol) server over stdio
   tl-rag index [collection=arknights]   builds the search index and prints its size
   tl-rag search <query...> [--collection C] [--k N]
   tl-rag ask <question...> [--dry-run] [--show-prompt] [--k N (6)] [--collection C]
@@ -185,6 +186,10 @@ fn run(args: Vec<String>) -> Result<()> {
     }
 
     match cmd.as_str() {
+        "mcp" => {
+            let store = env_or("TL_STORE", DEFAULT_STORE);
+            tl_rag::mcp::run_mcp_server(&store, &collection)?;
+        }
         "index" => {
             let coll = if text.is_empty() { collection } else { text };
             let t0 = Instant::now();

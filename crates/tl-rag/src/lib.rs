@@ -21,6 +21,7 @@ pub mod tools;
 pub mod memory;
 pub mod swarm;
 pub mod translate;
+pub mod mcp;
 
 pub use chunk::{chunk_document, ChunkConfig};
 pub use graph::{LoreGraph, Relation, CANONICAL_GRAPH};
