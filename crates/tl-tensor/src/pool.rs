@@ -139,14 +139,46 @@ impl ThreadPool {
             f(0, total);
             return;
         }
+        // Отравленный мьютекс (паника в прошлом вызове) не должен ломать пул.
+        let guard = self.caller_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = self.run(total, &f);
+        drop(guard); // отпускаем ДО возобновления паники, иначе мьютекс отравится
+        if let Some(payload) = payload {
+            std::panic::resume_unwind(payload);
+        }
+    }
 
-        // Защищаем глобальный пул от интерференции при одновременных вызовах из разных потоков
-        let _caller_guard = self.caller_lock.lock().unwrap();
+    /// То же, но **не ждёт**: если пул уже занят другим вызывающим, возвращает false
+    /// и ничего не считает. Нужно для одновременных умножений из разных потоков —
+    /// вызывающий сам решит, как посчитать (например, через `std::thread::scope`).
+    pub fn try_par_for<F>(&self, total: usize, f: F) -> bool
+    where
+        F: Fn(usize, usize) + Send + Sync,
+    {
+        if total == 0 {
+            return true;
+        }
+        if self.num_workers == 0 {
+            f(0, total);
+            return true;
+        }
+        let Ok(guard) = self.caller_lock.try_lock() else {
+            return false;
+        };
+        let payload = self.run(total, &f);
+        drop(guard);
+        if let Some(payload) = payload {
+            std::panic::resume_unwind(payload);
+        }
+        true
+    }
 
+    /// Тело параллельного запуска. Вызывающий обязан держать `caller_lock`.
+    /// Панику не возобновляет, а возвращает: иначе блокировка осталась бы отравленной.
+    fn run(&self, total: usize, f: &(dyn Fn(usize, usize) + Send + Sync)) -> Option<Box<dyn std::any::Any + Send>> {
         let total_threads = self.num_workers + 1;
         let chunk_size = total.div_ceil(total_threads);
-        let f_ref: &(dyn Fn(usize, usize) + Send + Sync) = &f;
-        let static_ref: &'static (dyn Fn(usize, usize) + Send + Sync) = unsafe { std::mem::transmute(f_ref) };
+        let static_ref: &'static (dyn Fn(usize, usize) + Send + Sync) = unsafe { std::mem::transmute(f) };
         let (lock, cvar_work, cvar_done) = &*self.state;
 
         // 1. Активируем воркеров
@@ -179,15 +211,12 @@ impl ThreadPool {
         s.task = None;
         let worker_panic = s.worker_panic.take();
         drop(s);
-        drop(_caller_guard);
 
-        // 4. Безопасно возобновляем панику: стек мастера чист, воркеры уже не обращаются к f
+        // 4. Панику отдаём наверх: возобновит вызывающий, уже отпустив блокировку.
         if let Err(payload) = master_res {
-            std::panic::resume_unwind(payload);
+            return Some(payload);
         }
-        if let Some(payload) = worker_panic {
-            std::panic::resume_unwind(payload);
-        }
+        worker_panic
     }
 }
 

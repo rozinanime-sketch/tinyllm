@@ -5,6 +5,7 @@ pub mod dpo;
 pub mod grpo;
 pub mod lora;
 pub mod orpo;
+pub mod resume;
 pub mod sample;
 pub mod sft;
 pub mod trainer;
@@ -21,6 +22,7 @@ pub use orpo::{
 };
 pub use sample::{generate, Sampler};
 pub use sft::{eval_qa, load_jsonl, QaMetrics, SftData, SftExample};
+pub use resume::{load_state, save_state, TrainState};
 pub use trainer::{train, train_grpo, GrpoTrainConfig, TrainConfig};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

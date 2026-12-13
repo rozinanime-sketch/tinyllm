@@ -1,5 +1,5 @@
 use std::fs;
-use tl_convert::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, parse_safetensors, safetensors_to_tlm, serialize_safetensors, tlm_to_safetensors};
+use tl_convert::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, parse_safetensors, safetensors_to_tlm, serialize_safetensors, serialize_safetensors_as, tlm_to_safetensors, SafeTensorDType};
 use tl_model::{Config, Model};
 use tl_tensor::Rng;
 
@@ -38,6 +38,53 @@ fn test_safetensors_serialization_and_parsing() {
     for (a, b) in d2.iter().zip(&[0.1f32, 0.2, 0.3]) {
         assert!((a - b).abs() < 1e-6);
     }
+}
+
+#[test]
+fn test_bf16_export_halves_size_and_stays_readable() {
+    let tensors = vec![
+        ("w".to_string(), vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ("b".to_string(), vec![2], vec![0.5, -2.5]),
+    ];
+    let f32_bytes = serialize_safetensors(&tensors);
+    let bf16_bytes = serialize_safetensors_as(&tensors, SafeTensorDType::Bf16);
+
+    // Заголовок дополнен пробелами до кратности 8 (требование спецификации SafeTensors).
+    for bytes in [&f32_bytes, &bf16_bytes] {
+        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        assert_eq!((8 + header_len) % 8, 0, "заголовок не выровнен по 8 байт");
+        let header = std::str::from_utf8(&bytes[8..8 + header_len]).unwrap();
+        assert!(header.trim_end().starts_with('{'), "заголовок не JSON: {header:?}");
+    }
+
+    let f32_header = u64::from_le_bytes(f32_bytes[0..8].try_into().unwrap()) as usize;
+    let bf16_header = u64::from_le_bytes(bf16_bytes[0..8].try_into().unwrap()) as usize;
+    // 6 + 2 значения: 32 байта против 16
+    assert_eq!(f32_bytes.len() - 8 - f32_header, 8 * 4);
+    assert_eq!(bf16_bytes.len() - 8 - bf16_header, 8 * 2);
+
+    // Обратное чтение: значения, представимые в bf16 точно, совпадают побитово.
+    let parsed = parse_safetensors(&bf16_bytes).expect("bf16 не читается обратно");
+    assert_eq!(parsed["w"].0, vec![2, 3]);
+    assert_eq!(parsed["w"].1, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(parsed["b"].1, vec![0.5, -2.5]);
+}
+
+#[test]
+fn test_bf16_rounding_is_nearest_even_not_truncation() {
+    // В bf16 у мантиссы 7 бит, поэтому около 1.0 шаг сетки равен 1/128.
+    let step = 1.0f32 / 128.0;
+    let round = |v: f32| bf16_to_f32(f32_to_bf16(v));
+
+    // 1 + 0.5·шага — ровно посередине между 1.0 и 1+шага; чётная мантисса у 1.0.
+    assert_eq!(round(1.0 + 0.5 * step), 1.0);
+    // 1 + 1.5·шага — посередине между 1+шага (нечётная) и 1+2·шага (чётная).
+    assert_eq!(round(1.0 + 1.5 * step), 1.0 + 2.0 * step);
+    // 1 + 0.75·шага округляется вверх: прежнее усечение оставило бы ровно 1.0.
+    assert!(round(1.0 + 0.75 * step) > 1.0, "округление потеряло младший бит");
+    // NaN остаётся NaN, переполнение уходит в бесконечность.
+    assert!(round(f32::NAN).is_nan());
+    assert_eq!(round(f32::MAX), f32::INFINITY);
 }
 
 #[test]

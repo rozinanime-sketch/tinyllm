@@ -13,4 +13,6 @@ data/kaggle-data-ready/
 # codebase-index cache (machine-local; do not commit)
 .claude/cache/codebase-index/
 .codex/
+.cursor/
+.mcp.json
 mutants.out*

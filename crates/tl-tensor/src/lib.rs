@@ -18,6 +18,7 @@ mod profile;
 pub mod quant;
 mod rng;
 mod shape;
+mod strassen;
 mod tensor;
 
 pub use gemm::{gemm, num_threads};
@@ -31,4 +32,5 @@ pub use quant::{
 };
 pub use rng::Rng;
 pub use shape::{broadcast_shape, numel};
+pub use strassen::gemm_strassen;
 pub use tensor::{graph_memory, no_grad, Tensor};

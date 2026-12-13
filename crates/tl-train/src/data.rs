@@ -233,9 +233,12 @@ impl Batches for CopyTask<'_> {
         let mut ids = Vec::with_capacity(batch * self.seq_len);
         let mut targets = Vec::with_capacity(batch * self.seq_len);
         for _ in 0..batch {
-            // кусок от 8 токенов до половины окна; повтор идёт сразу за ним, сколько влезет
-            let span = 8 + rng.gen_range(self.seq_len / 2 - 7);
-            let start = rng.gen_range(self.data.len() - span);
+            // Кусок от 8 токенов до половины окна; повтор идёт сразу за ним, сколько влезет.
+            // Короткое окно (< 14) или короткие данные не должны давать вычитание через ноль.
+            let half = self.seq_len / 2;
+            let span = if half > 8 { 8 + rng.gen_range(half - 7) } else { 8 };
+            let span = span.min(self.data.len().saturating_sub(1)).max(1);
+            let start = rng.gen_range(self.data.len() - span + 1);
             let piece = &self.data.tokens[start..start + span];
             let full: Vec<usize> = piece.iter().cycle().take(self.seq_len + 1).map(|&t| t as usize).collect();
             ids.extend(&full[..self.seq_len]);

@@ -4,13 +4,13 @@ use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
-use tl_convert::{parse_safetensors, safetensors_to_tlm, tlm_to_safetensors};
+use tl_convert::{parse_safetensors, safetensors_to_tlm, tlm_to_safetensors_as, SafeTensorDType};
 
 const USAGE: &str = "\
 tl-convert: HuggingFace SafeTensors <-> tinyllm (.tlm) weight converter
 
 USAGE:
-  tl-convert tlm-to-safetensors <model.tlm> <model.safetensors>
+  tl-convert tlm-to-safetensors <model.tlm> <model.safetensors> [--bf16]
   tl-convert safetensors-to-tlm <model.safetensors> <model.tlm> [--config <preset|config.json>]
   tl-convert inspect <model.safetensors>
 
@@ -32,12 +32,17 @@ fn main() -> ExitCode {
             }
             let tlm_path = Path::new(&args[1]);
             let sf_path = Path::new(&args[2]);
-            println!("Converting '{:?}' to SafeTensors '{:?}'...", tlm_path, sf_path);
-            if let Err(e) = tlm_to_safetensors(tlm_path, sf_path) {
+            let dtype = if args.iter().skip(3).any(|a| a == "--bf16") {
+                SafeTensorDType::Bf16
+            } else {
+                SafeTensorDType::F32
+            };
+            println!("Converting '{:?}' to SafeTensors '{:?}' ({})...", tlm_path, sf_path, dtype.tag());
+            if let Err(e) = tlm_to_safetensors_as(tlm_path, sf_path, dtype) {
                 eprintln!("conversion failed: {e}");
                 return ExitCode::FAILURE;
             }
-            println!("Done! Successfully exported to SafeTensors.");
+            println!("Done! Successfully exported to SafeTensors ({}).", dtype.tag());
             ExitCode::SUCCESS
         }
         "safetensors-to-tlm" => {

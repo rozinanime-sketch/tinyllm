@@ -530,7 +530,10 @@ fn model_from_args(a: &mut Args, tok: &Tokenizer) -> Result<Model> {
     let model = match a.opt("init") {
         Some(path) => {
             let mut m = Model::load(&path)?;
-            println!("continuing from {path} (optimizer state starts fresh)");
+            println!(
+                "continuing from {path}: только веса. Чтобы продолжить прогон, не теряя \
+                 состояние оптимизатора и расписание lr, передай --resume-state <run>/train-state.bin"
+            );
             if let Some(ctx) = a.opt("ctx") {
                 let ctx_val: usize = ctx.parse().map_err(|_| "bad value for --ctx")?;
                 println!("overriding model max_seq_len: {} -> {ctx_val}", m.cfg.max_seq_len);
@@ -605,6 +608,7 @@ fn train_config(a: &mut Args, d: TrainConfig) -> Result<TrainConfig> {
         out_dir: PathBuf::from(a.get("out", d.out_dir.display().to_string())?),
         seed: a.get("seed", d.seed)?,
         fp16: a.get("fp16", d.fp16)?,
+        resume_state: a.opt("resume-state").map(PathBuf::from),
     })
 }
 

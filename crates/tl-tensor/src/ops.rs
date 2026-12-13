@@ -409,6 +409,13 @@ impl Tensor {
     /// Сумма по последнему измерению, ось сохраняется: [.., d] -> [.., 1].
     pub fn sum_last(&self) -> Tensor {
         let d = *self.shape().last().expect("sum_last on a 0-dim tensor");
+        if d == 0 {
+            // Пустое последнее измерение: сумма по нему — нули, а делить numel на d нельзя.
+            let mut shape = self.shape().to_vec();
+            *shape.last_mut().unwrap() = 1;
+            let rows: usize = shape.iter().product();
+            return Tensor::from_vec(vec![0.0; rows], &shape);
+        }
         if self.is_gpu() {
             let mut shape = self.shape().to_vec();
             *shape.last_mut().unwrap() = 1;
@@ -770,9 +777,13 @@ impl Tensor {
     pub fn slice_rows(&self, start: usize, len: usize) -> Tensor {
         let n = self.shape()[0];
         assert!(start + len <= n, "slice_rows: start {start} + len {len} > n {n}");
-        let row_size = self.numel() / n;
         let mut new_shape = self.shape().to_vec();
         new_shape[0] = len;
+        if n == 0 {
+            // Срез пустого тензора: делить numel на n нельзя, результат пуст.
+            return Tensor::from_vec(Vec::new(), &new_shape);
+        }
+        let row_size = self.numel() / n;
 
         let data = self.data();
         let s = start * row_size;
@@ -833,6 +844,10 @@ impl Tensor {
     pub fn rms_norm(&self, gamma: &Tensor, eps: f32) -> Tensor {
         let d = *self.shape().last().expect("rms_norm needs [.., D]");
         assert_eq!(gamma.shape(), [d], "rms_norm: gamma must be [{d}]");
+        if d == 0 {
+            // Нормировать нечего: результат той же формы, без деления на d.
+            return Tensor::from_vec(Vec::new(), self.shape());
+        }
         let rows = self.numel() / d;
         if crate::gpu::any(&[self, gamma]) {
             return crate::gpu::rms_norm(self, gamma, eps);
@@ -1241,7 +1256,8 @@ impl Tensor {
             Op::ScatterCols(a, ids) => {
                 if a.requires_grad() {
                     let (b, t, s) = (a.shape()[0], a.shape()[1], a.shape()[2]);
-                    let v = g.len() / (b * t);
+                    // Пустой батч: делить на b·t нельзя, а собирать нечего.
+                    let v = g.len().checked_div(b * t).unwrap_or(0);
                     let mut ga = vec![0.0f32; a.numel()];
                     for bi in 0..b {
                         let cols = &ids[bi * s..(bi + 1) * s];

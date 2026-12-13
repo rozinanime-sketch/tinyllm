@@ -53,6 +53,36 @@ impl AdamW {
         self.t
     }
 
+    /// Моменты первого и второго порядка — для сохранения состояния обучения.
+    pub fn moments(&self) -> (&[Tensor], &[Tensor]) {
+        (&self.m, &self.v)
+    }
+
+    /// Восстанавливает моменты и счётчик шага из сохранённого состояния.
+    /// Формы сверяются с параметрами: несовпадение — ошибка, а не молчаливая порча обучения.
+    pub fn set_state(&mut self, t: i32, m: &[Vec<f32>], v: &[Vec<f32>]) -> Result<(), String> {
+        if m.len() != self.m.len() || v.len() != self.v.len() {
+            return Err(format!(
+                "состояние оптимизатора для {} тензоров, у модели {}",
+                m.len(),
+                self.m.len()
+            ));
+        }
+        for (i, ((mi, vi), (sm, sv))) in self.m.iter().zip(&self.v).zip(m.iter().zip(v)).enumerate() {
+            if sm.len() != mi.numel() || sv.len() != vi.numel() {
+                return Err(format!(
+                    "момент {i}: {} значений, у параметра {}",
+                    sm.len(),
+                    mi.numel()
+                ));
+            }
+            mi.set_data(sm.clone());
+            vi.set_data(sv.clone());
+        }
+        self.t = t;
+        Ok(())
+    }
+
     pub fn set_lr(&mut self, lr: f32) {
         self.cfg.lr = lr;
     }

@@ -87,9 +87,18 @@ pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-/// Преобразует standard f32 в bfloat16.
+/// Преобразует standard f32 в bfloat16 с округлением к ближайшему чётному.
+///
+/// Так же округляют PyTorch и Hugging Face. Прежнее усечение (просто старшие 16 бит)
+/// систематически уменьшало по модулю каждый вес: суммарная ошибка одного знака.
 pub fn f32_to_bf16(val: f32) -> u16 {
-    (val.to_bits() >> 16) as u16
+    let bits = val.to_bits();
+    if val.is_nan() {
+        // сохраняем NaN и выставляем тихий бит мантиссы
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
 }
 
 pub type SafeTensorMap = HashMap<String, (Vec<usize>, Vec<f32>)>;
@@ -249,15 +258,47 @@ pub fn map_hf_to_tlm(hf_name: &str) -> Option<String> {
     None
 }
 
-/// Экспортирует список тензоров в бинарный формат SafeTensors.
-pub fn serialize_safetensors(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+/// Тип хранения весов в файле SafeTensors при экспорте.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SafeTensorDType {
+    /// 4 байта на вес, без потерь.
+    #[default]
+    F32,
+    /// 2 байта на вес: диапазон как у f32, но 8 бит мантиссы (~3 знака).
+    Bf16,
+}
+
+impl SafeTensorDType {
+    /// Метка типа в заголовке SafeTensors.
+    pub fn tag(self) -> &'static str {
+        match self {
+            SafeTensorDType::F32 => "F32",
+            SafeTensorDType::Bf16 => "BF16",
+        }
+    }
+
+    /// Байт на один вес.
+    pub fn width(self) -> usize {
+        match self {
+            SafeTensorDType::F32 => 4,
+            SafeTensorDType::Bf16 => 2,
+        }
+    }
+}
+
+/// Экспортирует список тензоров в бинарный формат SafeTensors с выбранным типом хранения.
+pub fn serialize_safetensors_as(
+    tensors: &[(String, Vec<usize>, Vec<f32>)],
+    dtype: SafeTensorDType,
+) -> Vec<u8> {
+    let width = dtype.width();
     let mut meta_map = serde_json::Map::new();
     let mut offset = 0usize;
 
     for (name, shape, data) in tensors {
-        let byte_len = data.len() * 4;
+        let byte_len = data.len() * width;
         let mut t_meta = serde_json::Map::new();
-        t_meta.insert("dtype".into(), serde_json::Value::String("F32".into()));
+        t_meta.insert("dtype".into(), serde_json::Value::String(dtype.tag().into()));
         t_meta.insert(
             "shape".into(),
             serde_json::Value::Array(shape.iter().map(|&s| serde_json::Value::from(s)).collect()),
@@ -273,7 +314,11 @@ pub fn serialize_safetensors(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<
         offset += byte_len;
     }
 
-    let header_json = serde_json::to_string(&meta_map).unwrap();
+    // Спецификация SafeTensors: заголовок дополняется пробелами так, чтобы данные
+    // начинались с адреса, кратного 8 (8 + длина заголовка ≡ 0 mod 8).
+    let mut header_json = serde_json::to_string(&meta_map).unwrap();
+    let padding = (8 - (8 + header_json.len()) % 8) % 8;
+    header_json.extend(std::iter::repeat_n(' ', padding));
     let header_bytes = header_json.as_bytes();
     let header_len = header_bytes.len() as u64;
 
@@ -282,12 +327,26 @@ pub fn serialize_safetensors(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<
     out.extend_from_slice(header_bytes);
 
     for (_, _, data) in tensors {
-        for &val in data {
-            out.extend_from_slice(&val.to_le_bytes());
+        match dtype {
+            SafeTensorDType::F32 => {
+                for &val in data {
+                    out.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+            SafeTensorDType::Bf16 => {
+                for &val in data {
+                    out.extend_from_slice(&f32_to_bf16(val).to_le_bytes());
+                }
+            }
         }
     }
 
     out
+}
+
+/// Экспортирует список тензоров в SafeTensors без потерь (F32).
+pub fn serialize_safetensors(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+    serialize_safetensors_as(tensors, SafeTensorDType::F32)
 }
 
 /// Парсит конфигурацию HuggingFace config.json в tinyllm Config.
@@ -538,6 +597,17 @@ pub fn infer_config_from_safetensors(
 
 /// Загружает модель из формата .tlm и сохраняет в SafeTensors.
 pub fn tlm_to_safetensors(tlm_path: &Path, safetensors_path: &Path) -> Result<(), String> {
+    tlm_to_safetensors_as(tlm_path, safetensors_path, SafeTensorDType::F32)
+}
+
+/// Экспортирует .tlm в SafeTensors с выбранным типом хранения: f32 без потерь
+/// или bf16 — вдвое меньше файл, точность ~3 значащие цифры (формат, в котором
+/// публикуют веса Hugging Face).
+pub fn tlm_to_safetensors_as(
+    tlm_path: &Path,
+    safetensors_path: &Path,
+    dtype: SafeTensorDType,
+) -> Result<(), String> {
     let model = Model::load(tlm_path).map_err(|e| e.to_string())?;
     let named_params = model.named_parameters();
 
@@ -546,7 +616,7 @@ pub fn tlm_to_safetensors(tlm_path: &Path, safetensors_path: &Path) -> Result<()
         .map(|(name, t)| (name, t.shape().to_vec(), t.data().to_vec()))
         .collect();
 
-    let bytes = serialize_safetensors(&tensors);
+    let bytes = serialize_safetensors_as(&tensors, dtype);
     let mut file = File::create(safetensors_path).map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
     Ok(())

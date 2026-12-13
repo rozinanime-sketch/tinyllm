@@ -368,12 +368,15 @@ impl Attention {
             .collect();
         let mask = Tensor::from_vec(mask, &[t, total]);
         let scale = 1.0 / (dh as f32).sqrt();
-        let scores = &q.matmul(&keys.transpose()).mul_scalar(scale) + &mask;
+        // Мягкое ограничение применяется ДО маски, как в обучающем пути (cap, затем причинная
+        // softmax). Иначе tanh(−inf) = −1 превращал закрытые позиции в −cap, и при t > 1
+        // будущие токены получали вес exp(−cap) вместо нуля.
+        let scores = q.matmul(&keys.transpose()).mul_scalar(scale);
         let scores = match self.attn_logit_soft_cap {
             Some(cap) if cap > 0.0 => scores.soft_cap(cap),
             _ => scores,
         };
-        let out = scores.softmax().matmul(&values);
+        let out = (&scores + &mask).softmax().matmul(&values);
         self.wo.forward(&out.permute(&[0, 2, 1, 3]).reshape(&[1, t, d]))
     }
 
@@ -694,7 +697,9 @@ pub struct Model {
     pub blocks: Vec<Block>,
     pub norm: RMSNorm,
     pub copy: Option<CopyHead>,
-    pub precomputed_model_id: Option<u64>,
+    /// Зафиксированный идентификатор весов (после загрузки чекпоинта). `Cell`, чтобы
+    /// обучение могло сбрасывать его через `&Model`: веса меняются на каждом шаге.
+    pub precomputed_model_id: std::cell::Cell<Option<u64>>,
     cached_model_id: CachedModelId,
     rope: Rope,
 }
@@ -723,7 +728,7 @@ impl Model {
             blocks,
             norm: RMSNorm::new(cfg.d_model, cfg.norm_eps),
             copy,
-            precomputed_model_id: None,
+            precomputed_model_id: std::cell::Cell::new(None),
             cached_model_id: CachedModelId::new(),
             rope,
             cfg,
@@ -804,7 +809,7 @@ impl Model {
     /// Результат автоматически мемоизируется в атомарном кэше при первом обращении,
     /// исключая повторный дорогостоящий обход весов при создании сессий.
     pub fn model_id(&self) -> u64 {
-        if let Some(id) = self.precomputed_model_id {
+        if let Some(id) = self.precomputed_model_id.get() {
             return id;
         }
         if let Some(id) = self.cached_model_id.get() {
@@ -820,8 +825,8 @@ impl Model {
     }
 
     /// Сбрасывает закэшированный идентификатор модели при изменении весов или конфигурации.
-    pub fn invalidate_model_id(&mut self) {
-        self.precomputed_model_id = None;
+    pub fn invalidate_model_id(&self) {
+        self.precomputed_model_id.set(None);
         self.cached_model_id.clear();
     }
 
@@ -831,9 +836,9 @@ impl Model {
     }
 
     /// Предварительно вычисляет и кэширует идентификатор модели, исключая повторный обход весов.
-    pub fn with_precomputed_model_id(mut self) -> Self {
+    pub fn with_precomputed_model_id(self) -> Self {
         let id = self.model_id();
-        self.precomputed_model_id = Some(id);
+        self.precomputed_model_id.set(Some(id));
         self.cached_model_id.set(id);
         self
     }
@@ -844,8 +849,8 @@ impl Model {
     }
 
     /// Явно задаёт фиксированный идентификатор модели для префиксного кэша.
-    pub fn with_model_id(mut self, model_id: u64) -> Self {
-        self.precomputed_model_id = Some(model_id);
+    pub fn with_model_id(self, model_id: u64) -> Self {
+        self.precomputed_model_id.set(Some(model_id));
         self.cached_model_id.set(model_id);
         self
     }

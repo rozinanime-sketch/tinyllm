@@ -11,6 +11,7 @@ use tl_tensor::Rng;
 use tl_tokenizer::Tokenizer;
 
 use crate::data::Batches;
+use crate::resume::save_state;
 use crate::sample::{generate, Sampler};
 use crate::Result;
 
@@ -36,6 +37,9 @@ pub struct TrainConfig {
     pub seed: u64,
     /// Умножение матриц в fp16 на видеокарте (с масштабированием loss, см. [`LossScale`]).
     pub fp16: bool,
+    /// Файл состояния (`train-state.bin` прогона): моменты AdamW, счётчик шага и лучший val.
+    /// Продолжает прерванный прогон без перезапуска расписания.
+    pub resume_state: Option<PathBuf>,
 }
 
 impl Default for TrainConfig {
@@ -57,6 +61,7 @@ impl Default for TrainConfig {
             out_dir: PathBuf::from("data/models/run"),
             seed: 1,
             fp16: false,
+            resume_state: None,
         }
     }
 }
@@ -105,6 +110,11 @@ impl Default for LossScale {
 
 /// Средний loss на `n` батчах val. Батчи всегда одни и те же, чтобы оценки были сравнимы между собой.
 pub fn evaluate(model: &Model, data: &dyn Batches, batch: usize, n: usize) -> f32 {
+    if n == 0 {
+        // Нечего считать: пусть оценка не выглядит улучшением (было NaN, из-за чего
+        // `val < best` всегда ложно и best.tlm не сохранялся ни разу).
+        return f32::INFINITY;
+    }
     let mut rng = Rng::new(0xE7A1);
     let mut total = 0.0;
     for _ in 0..n {
@@ -127,6 +137,16 @@ pub fn train(
     fs::create_dir_all(&cfg.out_dir)?;
     let mut log = File::create(cfg.out_dir.join("log.csv"))?;
     writeln!(log, "step,lr,train_loss,val_loss,grad_norm,tokens_per_s")?;
+
+    if cfg.steps == 0 {
+        return Err("steps must be at least 1: иначе прогон ничего не делает".into());
+    }
+    if cfg.accum == 0 {
+        return Err("accum must be at least 1: иначе шаги оптимизатора идут по нулевым градиентам".into());
+    }
+    if cfg.eval_batches == 0 {
+        return Err("eval-batches must be at least 1: иначе val loss не считается".into());
+    }
 
     let opt_cfg = AdamWConfig { lr: cfg.lr, weight_decay: cfg.weight_decay, ..AdamWConfig::default() };
     let mut opt = AdamW::new(model.parameters(), opt_cfg);
@@ -155,8 +175,28 @@ pub fn train(
     let mut window_steps = 0usize;
     let mut window_tokens = 0usize;
     let mut best_val = f32::INFINITY;
+    let mut start_step = 0usize;
 
-    for step in 0..cfg.steps {
+    // Продолжение прерванного прогона: номер шага, счётчик AdamW и моменты восстанавливаются,
+    // поэтому расписание lr продолжается, а не начинается предразогретым заново с нуля.
+    if let Some(state_path) = &cfg.resume_state {
+        let state = crate::resume::load_state(state_path)
+            .map_err(|e| format!("{}: {e}", state_path.display()))?;
+        opt.set_state(state.adam_t, &state.moments_m, &state.moments_v)
+            .map_err(|e| format!("{}: {e}", state_path.display()))?;
+        start_step = state.step.min(cfg.steps);
+        best_val = state.best_val;
+        println!(
+            "resumed from {}: step {} of {}, adam t {}, best val loss {:.4}",
+            state_path.display(),
+            state.step,
+            cfg.steps,
+            state.adam_t,
+            state.best_val
+        );
+    }
+
+    for step in start_step..cfg.steps {
         let lr = cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr);
         opt.set_lr(lr);
         opt.zero_grad();
@@ -190,6 +230,9 @@ pub fn train(
         };
         if finite {
             opt.step();
+            // Веса изменились: закэшированный идентификатор модели больше их не описывает,
+            // иначе префиксный кэш принял бы KV от старых весов за свои.
+            model.invalidate_model_id();
         }
 
         window_loss += step_loss;
@@ -224,6 +267,8 @@ pub fn train(
                 best_val = val;
                 model.save(cfg.out_dir.join("best.tlm"))?;
             }
+            let (m, v) = opt.moments();
+            save_state(&cfg.out_dir.join("train-state.bin"), done, opt.step_count(), best_val, opt.params(), (m, v))?;
             writeln!(log, "{done},{lr},,{val},,")?;
             log.flush()?;
             println!(
@@ -353,7 +398,8 @@ pub fn train_grpo(
             // Для вычисления KL дивергенции получаем лог-вероятности опорной модели
             let ref_log_probs = if let Some(ref_m) = ref_model {
                 if grpo_cfg.kl_coeff > 0.0 {
-                    let ref_logits = ref_m.forward(&rollout.token_ids, 1);
+                    // Опорная модель только читается: граф ей не нужен и стоил бы памяти.
+                    let ref_logits = tl_tensor::no_grad(|| ref_m.forward(&rollout.token_ids, 1));
                     let logits_d = ref_logits.data();
                     let vocab = ref_logits.shape()[1];
                     let mut r_probs = Vec::with_capacity(rollout.token_ids.len().saturating_sub(rollout.prompt_len));

@@ -30,6 +30,14 @@ pub(crate) fn merge_pair(ids: &[u32], pair: Pair, new: u32) -> Vec<u32> {
 /// символы (иероглиф в одной реплике) не тратим слияния.
 const MIN_CHAR_COUNT: i64 = 20;
 
+/// Какую долю бюджета словаря разрешено потратить на предпроход «соберём каждую букву целиком».
+///
+/// Каждый иероглиф стоит два слияния, поэтому на большом словаре CJK-предпроход съедал весь
+/// бюджет: в словаре на 32k 22% токенов оказывались мёртвыми (их нет в тексте), а на слияния
+/// слов ничего не оставалось. Ограничение в четверть бюджета оставляет словам основное.
+/// Для чисто китайского корпуса делитель стоит увеличить (или убрать ограничение).
+const CHAR_BUDGET_DIV: usize = 4;
+
 /// Возвращает до `n_merges` слияний. Останавливается раньше, если пар,
 /// встречающихся хотя бы дважды, больше нет.
 ///
@@ -65,11 +73,12 @@ pub(crate) fn learn_merges(texts: &[&str], n_merges: usize, verbose: bool) -> Ve
     chars.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     // id токена для каждого префикса байтов буквы: общие префиксы (E2 96 у «■» и «▲») — один раз
     let mut prefix: HashMap<Vec<u8>, u32> = (0..=255u8).map(|b| (vec![b], b as u32)).collect();
+    let char_budget = (n_merges / CHAR_BUDGET_DIV).max(1);
     for &(ch, _) in &chars {
         let mut buf = [0u8; 4];
         let enc = ch.encode_utf8(&mut buf).as_bytes();
         let need = (1..enc.len()).filter(|&k| !prefix.contains_key(&enc[..=k])).count();
-        if merges.len() + need > n_merges {
+        if merges.len() + need > char_budget {
             break;
         }
         for k in 1..enc.len() {

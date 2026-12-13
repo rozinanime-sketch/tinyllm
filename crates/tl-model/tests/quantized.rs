@@ -690,7 +690,7 @@ fn test_model_id_auto_memoization_and_invalidation() {
     let mut model = Model::new(cfg.clone(), &mut Rng::new(123));
 
     // 1. При создании модели через Model::new precomputed_model_id отсутствует
-    assert_eq!(model.precomputed_model_id, None);
+    assert_eq!(model.precomputed_model_id.get(), None);
 
     // 2. Первый вызов model_id() вычисляет и атомарно кэширует значение
     let id1 = model.model_id();
