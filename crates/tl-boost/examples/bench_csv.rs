@@ -192,11 +192,14 @@ fn main() {
         return tune(&dir);
     }
     let use_goss = std::env::args().any(|a| a == "goss");
+    let use_mvs = std::env::args().any(|a| a == "mvs");
     let use_sym = std::env::args().any(|a| a == "sym");
     let params = Params {
         trees: 300,
         depth: 5,
         learning_rate: 0.1,
+        subsample: if use_mvs { 0.3 } else { 1.0 },
+        mvs: use_mvs,
         goss_top: if use_goss { 0.2 } else { 1.0 },
         goss_other: if use_goss { 0.1 } else { 1.0 },
         symmetric: use_sym,
