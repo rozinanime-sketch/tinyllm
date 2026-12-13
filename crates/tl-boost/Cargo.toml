@@ -3,5 +3,10 @@ name = "tl-boost"
 version = "0.1.0"
 edition = "2021"
 
-# Градиентный бустинг на деревьях без сторонних зависимостей.
+# Градиентный бустинг на деревьях (по умолчанию без сторонних зависимостей; опционально --features rayon).
+[features]
+default = []
+rayon = ["dep:rayon"]
+
 [dependencies]
+rayon = { version = "1.10", optional = true }

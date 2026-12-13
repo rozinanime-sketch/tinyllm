@@ -139,7 +139,7 @@ fn tune(dir: &str) {
                 a + b / 1000.0
             }
             Objective::Logistic => -clf_score(m, set).1,
-            Objective::Regression | Objective::Huber | Objective::Multiclass => unreachable!(),
+            Objective::Regression | Objective::Huber | Objective::Multiclass | Objective::Quantile => unreachable!(),
         };
         let mut best: Option<(f64, Params)> = None;
         for p in &grid {
@@ -179,7 +179,7 @@ fn tune(dir: &str) {
                 let (a, b) = clf_score(&m, &te);
                 println!("{name}: best {} -> held out accuracy {a:.2}%, logloss {b:.4}, train {secs:.1}s", show(&p));
             }
-            Objective::Regression | Objective::Huber | Objective::Multiclass => unreachable!(),
+            Objective::Regression | Objective::Huber | Objective::Multiclass | Objective::Quantile => unreachable!(),
         }
     }
 }
