@@ -206,29 +206,31 @@ fn main() {
         ..Default::default()
     };
 
-    let (tr, _) = load(&format!("{dir}/rerank-train.csv"), false);
-    let (te, groups) = load(&format!("{dir}/rerank-test.csv"), true);
-    let names: Vec<String> = (0..tr.d).map(|i| format!("f{i}")).collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let t0 = Instant::now();
-    let m = train(&tr, Objective::LambdaRank, &params, &refs);
-    let secs = t0.elapsed().as_secs_f64();
-    let (mut top1, mut top3, mut start) = (0, 0, 0);
-    for &len in &groups {
-        let mut order: Vec<usize> = (start..start + len).collect();
-        let s: Vec<f32> = (start..start + len).map(|i| m.predict(te.row(i))).collect();
-        order.sort_by(|&a, &b| s[b - start].total_cmp(&s[a - start]).then(a.cmp(&b)));
-        top1 += (te.y[order[0]] >= 2.0) as usize;
-        top3 += order.iter().take(3).any(|&i| te.y[i] >= 2.0) as usize;
-        start += len;
+    if !std::env::args().any(|a| a == "gate") {
+        let (tr, _) = load(&format!("{dir}/rerank-train.csv"), false);
+        let (te, groups) = load(&format!("{dir}/rerank-test.csv"), true);
+        let names: Vec<String> = (0..tr.d).map(|i| format!("f{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let t0 = Instant::now();
+        let m = train(&tr, Objective::LambdaRank, &params, &refs);
+        let secs = t0.elapsed().as_secs_f64();
+        let (mut top1, mut top3, mut start) = (0, 0, 0);
+        for &len in &groups {
+            let mut order: Vec<usize> = (start..start + len).collect();
+            let s: Vec<f32> = (start..start + len).map(|i| m.predict(te.row(i))).collect();
+            order.sort_by(|&a, &b| s[b - start].total_cmp(&s[a - start]).then(a.cmp(&b)));
+            top1 += (te.y[order[0]] >= 2.0) as usize;
+            top3 += order.iter().take(3).any(|&i| te.y[i] >= 2.0) as usize;
+            start += len;
+        }
+        let n = groups.len() as f64;
+        println!(
+            "reranker: {} rows -> top-1 {:.1}%, top-3 {:.1}%, train {secs:.1}s",
+            tr.n(),
+            100.0 * top1 as f64 / n,
+            100.0 * top3 as f64 / n
+        );
     }
-    let n = groups.len() as f64;
-    println!(
-        "reranker: {} rows -> top-1 {:.1}%, top-3 {:.1}%, train {secs:.1}s",
-        tr.n(),
-        100.0 * top1 as f64 / n,
-        100.0 * top3 as f64 / n
-    );
 
     let (tr, _) = load(&format!("{dir}/gate-train.csv"), false);
     let (te, _) = load(&format!("{dir}/gate-test.csv"), true);
