@@ -139,6 +139,7 @@ fn tune(dir: &str) {
                 a + b / 1000.0
             }
             Objective::Logistic => -clf_score(m, set).1,
+            Objective::Regression => unreachable!(),
         };
         let mut best: Option<(f64, Params)> = None;
         for p in &grid {
@@ -178,6 +179,7 @@ fn tune(dir: &str) {
                 let (a, b) = clf_score(&m, &te);
                 println!("{name}: best {} -> held out accuracy {a:.2}%, logloss {b:.4}, train {secs:.1}s", show(&p));
             }
+            Objective::Regression => unreachable!(),
         }
     }
 }
@@ -189,10 +191,13 @@ fn main() {
     if std::env::args().any(|a| a == "tune") {
         return tune(&dir);
     }
+    let use_goss = std::env::args().any(|a| a == "goss");
     let params = Params {
         trees: 300,
         depth: 5,
         learning_rate: 0.1,
+        goss_top: if use_goss { 0.2 } else { 1.0 },
+        goss_other: if use_goss { 0.1 } else { 1.0 },
         ..Default::default()
     };
 

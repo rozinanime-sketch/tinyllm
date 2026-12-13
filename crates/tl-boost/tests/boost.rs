@@ -89,3 +89,41 @@ fn subsampling_still_learns_and_repeats_with_the_seed() {
         assert_eq!(short.predict(te.row(i)), m.truncated(40).predict(te.row(i)));
     }
 }
+
+#[test]
+fn regression_learns_nonlinear_function_and_roundtrips() {
+    let mut r = Lcg(42);
+    let mut make = |n: usize| -> Dataset {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for _ in 0..n {
+            let (a, b) = (r.next(), r.next());
+            x.extend([a, b]);
+            y.push(2.0 * a + (b > 0.5) as u8 as f32 * 3.0);
+        }
+        Dataset { x, d: 2, y, groups: Vec::new() }
+    };
+    let (tr, te) = (make(1500), make(300));
+    let p = Params { trees: 80, depth: 4, alpha: 0.05, min_split_gain: 1e-3, ..Params::default() };
+    let m = train(&tr, Objective::Regression, &p, &["a", "b"]);
+    let mse: f32 = (0..te.n()).map(|i| (m.predict(te.row(i)) - te.y[i]).powi(2)).sum::<f32>() / te.n() as f32;
+    assert!(mse < 0.05, "mse {mse}");
+    let back = Model::load(&m.save()).unwrap();
+    assert_eq!(back.predict(te.row(0)), m.predict(te.row(0)));
+}
+
+#[test]
+fn goss_learns_xor_and_ranking() {
+    let (tr, te) = (xor(2000, 10), xor(500, 11));
+    let p = Params { trees: 80, depth: 3, goss_top: 0.3, goss_other: 0.2, seed: 7, ..Params::default() };
+    let m = train(&tr, Objective::Logistic, &p, &["a", "b", "noise"]);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.92, "goss accuracy {acc}");
+
+    let (rtr, rte) = (ranking(400, 12), ranking(200, 13));
+    let rp = Params { trees: 100, depth: 4, goss_top: 0.3, goss_other: 0.2, seed: 8, ..Params::default() };
+    let rm = train(&rtr, Objective::LambdaRank, &rp, &["a", "b", "noise"]);
+    let scores: Vec<f32> = (0..rte.n()).map(|i| rm.predict(rte.row(i))).collect();
+    let ndcg = ndcg_at(&scores, &rte.y, &rte.groups, 1);
+    assert!(ndcg > 0.8, "goss ndcg {ndcg}");
+}
