@@ -1,4 +1,4 @@
-use tl_boost::{ndcg_at, train, Dataset, Model, Objective, Params};
+use tl_boost::{ndcg_at, train, train_with_early_stopping, Dataset, Model, Objective, Params};
 
 /// Простой генератор (LCG), чтобы тесты не зависели от других крейтов.
 struct Lcg(u64);
@@ -126,4 +126,42 @@ fn goss_learns_xor_and_ranking() {
     let scores: Vec<f32> = (0..rte.n()).map(|i| rm.predict(rte.row(i))).collect();
     let ndcg = ndcg_at(&scores, &rte.y, &rte.groups, 1);
     assert!(ndcg > 0.8, "goss ndcg {ndcg}");
+}
+
+#[test]
+fn missing_values_nan_learn_default_direction_and_save() {
+    let mut r = Lcg(99);
+    let mut make = |n: usize| -> Dataset {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for i in 0..n {
+            let a = r.next();
+            let v = if i % 4 == 0 { f32::NAN } else { a };
+            // Когда NaN, цель = 1.0 (как при a > 0.7), иначе 0 при a <= 0.7
+            let label = if v.is_nan() || v > 0.7 { 1.0 } else { 0.0 };
+            x.extend([v, r.next()]);
+            y.push(label);
+        }
+        Dataset { x, d: 2, y, groups: Vec::new() }
+    };
+    let (tr, te) = (make(1200), make(300));
+    let p = Params { trees: 40, depth: 3, ..Params::default() };
+    let m = train(&tr, Objective::Logistic, &p, &["x0", "noise"]);
+    let acc = (0..te.n()).filter(|&i| (m.probability(te.row(i)) > 0.5) == (te.y[i] > 0.5)).count() as f32 / te.n() as f32;
+    assert!(acc > 0.95, "nan accuracy {acc}");
+
+    let back = Model::load(&m.save()).unwrap();
+    for i in 0..te.n() {
+        assert_eq!(back.predict(te.row(i)), m.predict(te.row(i)));
+    }
+}
+
+#[test]
+fn early_stopping_truncates_before_max_trees() {
+    let (tr, val) = (xor(1000, 21), xor(400, 22));
+    let p = Params { trees: 200, depth: 3, ..Params::default() };
+    let m = train_with_early_stopping(&tr, &val, Objective::Logistic, &p, &["a", "b", "noise"], 10);
+    assert!(m.n_trees() <= 200);
+    let acc = (0..val.n()).filter(|&i| (m.probability(val.row(i)) > 0.5) == (val.y[i] > 0.5)).count() as f32 / val.n() as f32;
+    assert!(acc > 0.94, "early stopping acc {acc}");
 }

@@ -99,8 +99,8 @@ impl Default for Params {
 
 #[derive(Clone, Debug)]
 enum Node {
-    /// x[feature] <= threshold → left, иначе right.
-    Split { feature: usize, threshold: f32, left: usize, right: usize },
+    /// x[feature] <= threshold (или NaN при default_left) → left, иначе right.
+    Split { feature: usize, threshold: f32, left: usize, right: usize, default_left: bool },
     Leaf(f32),
 }
 
@@ -115,7 +115,11 @@ impl Tree {
         loop {
             match self.nodes[i] {
                 Node::Leaf(v) => return v,
-                Node::Split { feature, threshold, left, right } => i = if row[feature] <= threshold { left } else { right },
+                Node::Split { feature, threshold, left, right, default_left } => {
+                    let v = row[feature];
+                    let go_left = if v.is_nan() { default_left } else { v <= threshold };
+                    i = if go_left { left } else { right };
+                }
             }
         }
     }
@@ -179,7 +183,9 @@ impl Model {
                 .iter()
                 .map(|n| match n {
                     Node::Leaf(v) => format!("L{v}"),
-                    Node::Split { feature, threshold, left, right } => format!("S{feature},{threshold},{left},{right}"),
+                    Node::Split { feature, threshold, left, right, default_left } => {
+                        format!("S{feature},{threshold},{left},{right},{}", *default_left as u8)
+                    }
                 })
                 .collect();
             writeln!(s, "tree {}", nodes.join(" ")).unwrap();
@@ -215,7 +221,7 @@ impl Model {
                     Node::Leaf(v.parse().map_err(|_| bad(l))?)
                 } else {
                     let p: Vec<&str> = tok.strip_prefix('S').ok_or_else(|| bad(l))?.split(',').collect();
-                    if p.len() != 4 {
+                    if p.len() != 4 && p.len() != 5 {
                         return Err(bad(l));
                     }
                     Node::Split {
@@ -223,6 +229,7 @@ impl Model {
                         threshold: p[1].parse().map_err(|_| bad(l))?,
                         left: p[2].parse().map_err(|_| bad(l))?,
                         right: p[3].parse().map_err(|_| bad(l))?,
+                        default_left: p.get(4).is_none_or(|&v| v != "0"),
                     }
                 });
             }
@@ -258,8 +265,10 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// Пороги корзин признака: значения ≤ edges[0] — корзина 0, и т. д.; последняя — всё выше.
+/// Пороги корзин признака: значения ≤ edges[0] — корзина 0, и т. д.; последняя обычная — все
+/// конечные значения выше, а `edges.len() + 1` зарезервирована под `NaN`.
 fn bin_edges(values: &mut Vec<f32>, bins: usize) -> Vec<f32> {
+    values.retain(|v| !v.is_nan());
     values.sort_by(f32::total_cmp);
     values.dedup();
     if values.len() <= 1 {
@@ -274,7 +283,11 @@ fn bin_edges(values: &mut Vec<f32>, bins: usize) -> Vec<f32> {
 }
 
 fn bin_of(edges: &[f32], v: f32) -> u8 {
-    edges.partition_point(|&e| e < v) as u8
+    if v.is_nan() {
+        (edges.len() + 1) as u8
+    } else {
+        edges.partition_point(|&e| e < v) as u8
+    }
 }
 
 /// Предвычисленные таблицы для LambdaRank (зависят только от y и groups).
@@ -384,6 +397,52 @@ fn lambdarank_part(
 
 /// Обучает модель. `feature_names` — для важности и сохранения.
 pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_names: &[&str]) -> Model {
+    train_inner(data, None, objective, params, feature_names, 0)
+}
+
+/// Обучает модель с ранней остановкой (`patience` деревьев без улучшения на `val`).
+pub fn train_with_early_stopping(
+    data: &Dataset,
+    val: &Dataset,
+    objective: Objective,
+    params: &Params,
+    feature_names: &[&str],
+    patience: usize,
+) -> Model {
+    train_inner(data, Some(val), objective, params, feature_names, patience.max(1))
+}
+
+fn eval_loss(objective: Objective, val: &Dataset, pred: &[f32]) -> f32 {
+    match objective {
+        Objective::Logistic => {
+            let eps = 1e-7f32;
+            let sum: f32 = val
+                .y
+                .iter()
+                .zip(pred.iter())
+                .map(|(&y, &s)| {
+                    let p = sigmoid(s);
+                    -(y * (p + eps).ln() + (1.0 - y) * (1.0 - p + eps).ln())
+                })
+                .sum();
+            sum / val.n().max(1) as f32
+        }
+        Objective::Regression => {
+            let sum: f32 = val.y.iter().zip(pred.iter()).map(|(&y, &p)| (p - y).powi(2)).sum();
+            sum / val.n().max(1) as f32
+        }
+        Objective::LambdaRank => -ndcg_at(pred, &val.y, &val.groups, 3),
+    }
+}
+
+fn train_inner(
+    data: &Dataset,
+    val: Option<&Dataset>,
+    objective: Objective,
+    params: &Params,
+    feature_names: &[&str],
+    patience: usize,
+) -> Model {
     let (n, d) = (data.n(), data.d);
     assert_eq!(data.x.len(), n * d, "x must hold n × d values");
     assert_eq!(feature_names.len(), d, "one name per feature");
@@ -391,7 +450,8 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
         assert_eq!(data.groups.iter().sum::<usize>(), n, "group sizes must add up to n");
     }
 
-    // корзины: x_bin[i * d + f] — номер корзины признака f у примера i
+    // корзины: x_bin[i * d + f] — номер корзины признака f у примера i (последняя корзина — NaN)
+    let max_bins = params.bins.min(254);
     let edges: Vec<Vec<f32>> = if d >= 4 && n >= 4096 {
         let mut out: Vec<Option<Vec<f32>>> = vec![None; d];
         let t = threads().min(d);
@@ -406,7 +466,7 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
                     for (k, dst) in slot.iter_mut().enumerate() {
                         let f = start_f + k;
                         let mut col: Vec<f32> = (0..n).map(|i| data.x[i * d + f]).collect();
-                        *dst = Some(bin_edges(&mut col, params.bins.min(255)));
+                        *dst = Some(bin_edges(&mut col, max_bins));
                     }
                 });
             }
@@ -414,7 +474,7 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
         out.into_iter().map(|e| e.unwrap()).collect()
     } else {
         (0..d)
-            .map(|f| bin_edges(&mut (0..n).map(|i| data.x[i * d + f]).collect(), params.bins.min(255)))
+            .map(|f| bin_edges(&mut (0..n).map(|i| data.x[i * d + f]).collect(), max_bins))
             .collect()
     };
     let mut x_bin = vec![0u8; n * d];
@@ -462,7 +522,7 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
             *dst = x_bin[(k % n) * d + k / n];
         }
     }
-    let n_bins: Vec<usize> = edges.iter().map(|e| e.len() + 1).collect();
+    let n_bins: Vec<usize> = edges.iter().map(|e| e.len() + 2).collect();
     let bins = Bins::new(&n_bins);
 
     let base = match objective {
@@ -488,6 +548,10 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
     let mut unit_order: Vec<usize> = (0..units.len()).collect();
     let mut unit_scores: Vec<f32> = vec![0.0; units.len()];
     let rank_tables = (objective == Objective::LambdaRank).then(|| RankTables::new(&data.y, &data.groups));
+    let mut val_pred = val.map(|v| vec![base; v.n()]);
+    let mut best_loss = f32::INFINITY;
+    let mut best_trees = 0usize;
+    let mut stale = 0usize;
 
     for _ in 0..params.trees {
         match objective {
@@ -583,6 +647,27 @@ pub fn train(data: &Dataset, objective: Objective, params: &Params, feature_name
             }
         }
         trees.push(tree);
+        if let (Some(vdata), Some(vp)) = (val, val_pred.as_mut()) {
+            let last_tree = trees.last().unwrap();
+            for (i, p_dst) in vp.iter_mut().enumerate() {
+                *p_dst += last_tree.predict(vdata.row(i));
+            }
+            let loss = eval_loss(objective, vdata, vp);
+            if loss < best_loss - 1e-6 {
+                best_loss = loss;
+                best_trees = trees.len();
+                stale = 0;
+            } else {
+                stale += 1;
+                if stale >= patience {
+                    trees.truncate(best_trees.max(1));
+                    break;
+                }
+            }
+        }
+    }
+    if val.is_some() && best_trees > 0 && trees.len() > best_trees {
+        trees.truncate(best_trees);
     }
     Model {
         objective,
@@ -713,7 +798,7 @@ fn grow(
         let mut split = Vec::new();
         for (node, a, b, hist) in frontier {
             let (gt, ht) = totals(bins, &hist);
-            let Some((f, bin, gain)) = best_split(bins, &hist, gt, ht, p, features) else {
+            let Some((f, bin, default_left, gain)) = best_split(bins, &hist, gt, ht, p, features) else {
                 let v = leaf(gt, ht);
                 nodes[node] = Node::Leaf(v);
                 add(pred, &rows[a..b], v);
@@ -722,10 +807,13 @@ fn grow(
             gain_by_feature[f] += gain;
             // устойчивое разбиение отрезка: левые — в начало rows, правые — через spare
             let col = &c.x_col[f * n..(f + 1) * n];
+            let nan_bin = bins.n_bins[f] - 1;
             let (mut m, mut k) = (a, 0);
             for t in a..b {
                 let i = rows[t];
-                if col[i as usize] as usize <= bin {
+                let cb = col[i as usize] as usize;
+                let go_left = if cb == nan_bin { default_left } else { cb <= bin };
+                if go_left {
                     rows[m] = i;
                     m += 1;
                 } else {
@@ -736,12 +824,16 @@ fn grow(
             rows[m..b].copy_from_slice(&spare[..k]);
             // суммы детей — из гистограммы родителя по признаку разбиения
             let row = &hist[bins.offset[f]..bins.offset[f] + bins.n_bins[f]];
-            let (gl, hl) = row[..=bin].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1));
+            let (mut gl, mut hl) = row[..=bin].iter().fold((0.0, 0.0), |(a, b), c| (a + c.0, b + c.1));
+            if default_left {
+                gl += row[nan_bin].0;
+                hl += row[nan_bin].1;
+            }
             let (li, ri) = (nodes.len(), nodes.len() + 1);
             let (vl, vr) = (leaf(gl, hl), leaf(gt - gl, ht - hl));
             nodes.push(Node::Leaf(vl));
             nodes.push(Node::Leaf(vr));
-            nodes[node] = Node::Split { feature: f, threshold: c.edges[f][bin], left: li, right: ri };
+            nodes[node] = Node::Split { feature: f, threshold: c.edges[f][bin], left: li, right: ri, default_left };
             if last {
                 add(pred, &rows[a..m], vl);
                 add(pred, &rows[m..b], vr);
@@ -788,30 +880,45 @@ fn soft_thresh(g: f64, alpha: f64) -> f64 {
     }
 }
 
-/// Лучшее разбиение узла по его гистограмме: (признак, последняя корзина левой части, выигрыш).
-fn best_split(bins: &Bins, hist: &[(f64, f64)], gt: f64, ht: f64, p: &Params, features: &[bool]) -> Option<(usize, usize, f64)> {
+/// Лучшее разбиение узла по его гистограмме: (признак, последняя корзина левой части, default_left, выигрыш).
+fn best_split(
+    bins: &Bins,
+    hist: &[(f64, f64)],
+    gt: f64,
+    ht: f64,
+    p: &Params,
+    features: &[bool],
+) -> Option<(usize, usize, bool, f64)> {
     let (lambda, alpha, gamma) = (p.lambda as f64, p.alpha as f64, p.min_split_gain as f64);
+    let min_h = p.min_child_hessian as f64;
     let gt_s = soft_thresh(gt, alpha);
     let parent = gt_s * gt_s / (ht + lambda);
-    let mut best: Option<(usize, usize, f64)> = None;
+    let mut best: Option<(usize, usize, bool, f64)> = None;
     for f in 0..bins.n_bins.len() {
         let nb = bins.n_bins[f];
-        if nb < 2 || !features[f] {
+        // nb - 1 — корзина NaN, поэтому для сплита нужно минимум 2 обычных корзины (nb >= 3)
+        if nb < 3 || !features[f] {
             continue;
         }
         let row = &hist[bins.offset[f]..bins.offset[f] + nb];
-        let (mut gl, mut hl) = (0f64, 0f64);
-        for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 1) {
-            gl += bg;
-            hl += bh;
-            let (gr, hr) = (gt - gl, ht - hl);
-            if hl < p.min_child_hessian as f64 || hr < p.min_child_hessian as f64 {
-                continue;
-            }
-            let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
-            let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
-            if gain > 1e-9 && best.is_none_or(|(_, _, b)| gain > b) {
-                best = Some((f, bin, gain));
+        let (nan_g, nan_h) = row[nb - 1];
+        let (mut gl_base, mut hl_base) = (0f64, 0f64);
+        for (bin, &(bg, bh)) in row.iter().enumerate().take(nb - 2) {
+            gl_base += bg;
+            hl_base += bh;
+            // Проверяем NaN -> лево (и если NaN есть в узле, также NaN -> право)
+            let dirs: &[bool] = if nan_h > 0.0 { &[true, false] } else { &[true] };
+            for &def_left in dirs {
+                let (gl, hl) = if def_left { (gl_base + nan_g, hl_base + nan_h) } else { (gl_base, hl_base) };
+                let (gr, hr) = (gt - gl, ht - hl);
+                if hl < min_h || hr < min_h {
+                    continue;
+                }
+                let (gls, grs) = (soft_thresh(gl, alpha), soft_thresh(gr, alpha));
+                let gain = gls * gls / (hl + lambda) + grs * grs / (hr + lambda) - parent - gamma;
+                if gain > 1e-9 && best.is_none_or(|(_, _, _, b)| gain > b) {
+                    best = Some((f, bin, def_left, gain));
+                }
             }
         }
     }
